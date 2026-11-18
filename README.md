@@ -28,8 +28,8 @@ make ios        # build/ios/libwhittle_engine.a, for the iOS app
 
 ## Model files
 
-Whittle 9B, internal for now: the [whittle-9b folder](https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) on the Literal Labs Share drive
-(1. Engineering / Research / Whittle / whittle-9b). Download into `~/whittle-bench/models/`, then check them:
+Whittle 9B, internal for now: the [whittle-qwen3.5-9b folder](https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) on the Literal Labs Share drive
+(1. Engineering / Research / Whittle / whittle-qwen3.5-9b). Download into `~/whittle-bench/models/`, then check them:
 
 | File | Size | For | sha256 |
 |---|---|---|---|
