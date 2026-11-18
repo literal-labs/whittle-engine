@@ -3,13 +3,15 @@
 
     python3 tools/bench_csv.py device_bench_<Mac>_<date>/    [--by "Your Name"]
     python3 tools/bench_csv.py ios_bench_<iPhone>_<date>/    [--by "Your Name"]
+    python3 tools/bench_csv.py mlx_bench_<Mac>_<date>/       [--by "Your Name"]
 
-tools/device_bench/tg_device_bench.py and ios/ios_bench.py call this at the end of a run; run it by hand to
+tools/device_bench/tg_device_bench.py, ios/ios_bench.py and tools/mlx_bench/mlx_bench.py call this at the end of
+a run; run it by hand to
 redo the CSVs of an older results folder. It writes <folder>/csv/:
 
 - throughput.csv  tok/s: decode (tg128, at a depth, served chat) and prefill (pp512)
 - ttft.csv        time to first token, ms, by prompt length
-- energy.csv      mWh per generated token
+- energy.csv      J per generated token (the results table's unit; its charts show tokens per joule)
 - memory.csv      GB: the model file, which the GPU maps and reads in place (and, for llama.cpp, the process's peak)
 - device.csv      the machine: one row with its spec, the engine, the model file and the parity result
 
@@ -119,7 +121,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             en = x.get("energy")
             if en and en["idle_w"] <= IDLE_MAX_W:
                 rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
-                                       "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"],
+                                       "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"] * 3.6,
                                        "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, "
                                                        f"not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                        f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
@@ -146,7 +148,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                    "engine": engine, "basis": "", "value": a["tps"], "source": src})
         if "mwh_per_tok" in a:
             rows["energy"].append({**base(), "setting": setting, "decoding": dec, "sampler": "", "engine": engine,
-                                   "basis": "", "value": a["mwh_per_tok"],
+                                   "basis": "", "value": a["mwh_per_tok"] * 3.6,
                                    "source": src + f"; macmon all_power {a['all_w']:.2f} W over each reply's decode"})
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
@@ -221,7 +223,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     if en and "missing" not in en:
         e = res["energy"]
         rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode" + suf, "decoding": "plain",
-                               "sampler": "", "engine": engine, "basis": "", "value": en["J_per_token"] / 3.6,
+                               "sampler": "", "engine": engine, "basis": "", "value": en["J_per_token"],
                                "source": f"{where}: {e['method']}, {e['covers']}, battery {e['battery_wh']} Wh, unplugged; "
                                          f"{en['W']:.2f} W over {en['tps']:.1f} tok/s, display at "
                                          f"{en['brightness']:.0f}% brightness{th(en)}"})
@@ -265,7 +267,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     if lb and el and "missing" not in el:
         e = res["energy"]
         rows["energy"].append({**base(), "engine": leng, "setting": f"New chat, {e['tokens']:,}-token decode, llama.cpp" + suf,
-                               "decoding": "plain", "sampler": "", "basis": "", "value": el["J_per_token"] / 3.6,
+                               "decoding": "plain", "sampler": "", "basis": "", "value": el["J_per_token"],
                                "source": f"{lsrc}, -p 0 -n {e['tokens']}: {e['method']}, {e['covers']}, battery "
                                          f"{e['battery_wh']} Wh, unplugged; {el['W']:.2f} W over {el['tps']:.1f} tok/s, "
                                          f"display at {el['brightness']:.0f}% brightness{th(el)}"})
@@ -281,6 +283,79 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     return rows, True
 
 
+# ------------------------------------------------------------------ MLX (tools/mlx_bench/mlx_bench.py)
+
+MLX_ARMS = {"whittle": (", MLX", "with Whittle's MLX kernels (decode GEMV and activation coder)"),
+            "stock": (", MLX stock", "on stock MLX operations only (WHITTLE_MLX_STOCK=1)")}
+
+
+def mlx_rows(res, by, folder, model_id=MODEL_ID):
+    m, eng, at = res["machine"], res["engine"], res["date"]
+    dev = m["device"]
+    spec = f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}"
+    where = f"on the {dev} ({spec}), on mains ({m['power']})"
+    pv = res.get("parity_verdict") or {}
+    par = f"; parity {pv['result']}" if pv.get("result") else ""
+    runs = res.get("runs") or []
+    clean = bool(runs) and all(r["power"].startswith("AC Power") and r.get("power_after", "").startswith("AC Power")
+                               and not r.get("smoke") for r in runs)
+    rows = {k: [] for k in COLS}
+    mod = res["model"]
+    for arm, b in (res.get("bench") or {}).items() if clean else ():
+        suf, what = MLX_ARMS[arm]
+        engine = f"{res['mlx']}, {mod['file']} {what}, bf16 KV cache"
+        src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: mlx-lm stream_generate in a fresh process "
+               f"per measurement after a warm-up, greedy, random-token prompts, end of sequence suppressed, GPU below "
+               f"50 C before each{par}")
+        base = {"device": dev, "model": model_id, "at": at, "by": by, "engine": engine}
+        t = rows["throughput"]
+
+        def reps(x):
+            return f"median of {x['reps']}" if x["reps"] > 1 else "one run"
+
+        x = b["tg128"]
+        t.append({**base, "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "", "basis": "",
+                  "value": x["tps"], "source": f"{src}: 1-token prompt, 128-token decode, {reps(x)}"})
+        x = b["pp512"]
+        t.append({**base, "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "basis": "",
+                  "value": x["tps"], "source": f"{src}: a 512-token prompt's prefill rate (mlx-lm prompt_tps), {reps(x)}"})
+        for d, x in (b.get("depth") or {}).items():
+            t.append({**base, "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
+                      "sampler": "", "basis": "", "value": x["tps"],
+                      "source": f"{src}: a {int(d):,}-token prompt, then a 128-token decode, {reps(x)}"})
+        for P, x in (b.get("ttft") or {}).items():
+            rows["ttft"].append({**base, "prompt": P, "setting": suf[2:], "value": x["s"] * 1000,
+                                 "source": f"{src}: a {int(P):,}-token prompt through to the first token, {reps(x)}"})
+        en = b.get("energy")
+        if en and not en["busy"]:
+            rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
+                                   "sampler": "", "basis": "", "value": en["j_per_tok"],
+                                   "source": f"{src}: 1-token prompt, 1,024-token decode, macmon all_power "
+                                             f"{en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, not wall power; no idle "
+                                             f"subtracted, idle {en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, "
+                                             f"GPU {en['gpu_mhz']:.0f} MHz"})
+        mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")]
+        if (b.get("depth") or {}).get(4096) or (b.get("depth") or {}).get("4096"):
+            mem.append(("4k", (b["depth"].get(4096) or b["depth"].get("4096")), "4,096-token prompt, 128-token decode"))
+        for ctx, x, how in mem:
+            mb = {"device": dev, "context": ctx + suf, "model": model_id, "engine": engine, "at": at, "by": by}
+            rows["memory"].append({**mb, "part": "file", "value": mod["bytes"] / 1e9,
+                                   "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes, loaded by mlx-lm, {where}"})
+            if x.get("peak_bytes"):
+                rows["memory"].append({**mb, "part": "process", "value": x["peak_bytes"] / 1e9,
+                                       "source": f"{how}, /usr/bin/time -l peak memory footprint {x['peak_bytes']:,} "
+                                                 f"bytes, {where}"})
+    rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
+                           "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
+                           "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "),
+                           "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"), "os": m.get("os"),
+                           "os_build": "", "power": m.get("power"), "low_power": "",
+                           "engine": f"whittle-engine {eng} tools/mlx_bench, {res['mlx']}", "model_file": mod["file"],
+                           "model_sha256": mod["sha256"], "model_gb": mod["bytes"] / 1e9, "parity": pv.get("result", ""),
+                           "date": at, "by": by})
+    return rows, clean
+
+
 # ------------------------------------------------------------------ write
 
 
@@ -294,8 +369,11 @@ def write(folder, by=None, model_id=MODEL_ID):
     elif (folder / "ios_bench.json").exists():
         res = json.loads((folder / "ios_bench.json").read_text())
         rows, clean = ios_rows(res, by, folder, model_id)
+    elif (folder / "mlx_bench.json").exists():
+        res = json.loads((folder / "mlx_bench.json").read_text())
+        rows, clean = mlx_rows(res, by, folder, model_id)
     else:
-        sys.exit(f"{folder}: no device_bench.json or ios_bench.json")
+        sys.exit(f"{folder}: no device_bench.json, ios_bench.json or mlx_bench.json")
     d = folder / "csv"
     d.mkdir(exist_ok=True)
     for name, rs in rows.items():
@@ -315,7 +393,7 @@ def write(folder, by=None, model_id=MODEL_ID):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("folder", help="a device_bench_* or ios_bench_* results folder")
+    ap.add_argument("folder", help="a device_bench_*, ios_bench_* or mlx_bench_* results folder")
     ap.add_argument("--by", help="who ran it (default: git config user.name)")
     ap.add_argument("--model-id", default=MODEL_ID, help=f"the model column (default {MODEL_ID})")
     a = ap.parse_args()

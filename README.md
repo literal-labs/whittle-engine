@@ -35,9 +35,11 @@ Whittle 9B, internal for now: the [whittle-qwen3.5-9b folder](https://drive.goog
 |---|---|---|---|
 | `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `10983aac71a78452dae9380f161e6a3a9adb54a9d2afc9aece42ede6d2a09331` |
 | `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `ae3e5afda6c3788643553b6b838082b4813f98e041582ae71ac8f0e7bfd86b4c` |
+| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `bf2b522979ca05acb0f290ddbf1529a8a297901bd4f2291ad05e285661d51d9f` |
 
 ```sh
-cd ~/whittle-bench/models && shasum -a 256 -c SHA256SUMS    # SHA256SUMS is in the same folder
+cd ~/whittle-bench/models && shasum -a 256 -c SHA256SUMS                     # SHA256SUMS is in the same folder
+cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS      # the MLX folder has its own
 ```
 
 The benches' parity references are for exactly these files: another file reports "no reference".
@@ -115,17 +117,37 @@ token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `b
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers.
 
+## MLX bench
+
+The same model as an MLX folder (`whittle-9b-mlx`, see [Model files](#model-files)) runs on stock
+`mlx-lm` with `trust_remote_code`: its model code ships in the folder. The bench measures it twice,
+with Whittle's MLX kernels (the default) and on stock MLX operations only (`WHITTLE_MLX_STOCK=1`), the
+like-for-like comparison with other MLX packs.
+
+```sh
+tools/mlx_bench/setup.sh                                  # once: ~/whittle-bench/venv-mlx with mlx 0.32.4, mlx-lm 0.32.2; macmon
+~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke   # minutes
+~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx           # about 30 min, on mains
+```
+
+It checks parity first (the argmax over the engine's fixed text and a greedy chat reply, against the
+engine's reference for the same weights; MLX sums in its own order, so it passes within 2 positions
+rather than bit for bit). Then, for each version, in a fresh process each: tg128, time to first token
+from 128 to 4k tokens (pp512 from the 512-token prompt), decode at 4k (`--full`: 16k and 32k), peak
+memory, and energy per token with `macmon`. Results land in `mlx_bench_<Mac>_<date>/`, with the
+settings ending in `, MLX` and `, MLX stock`.
+
 ## Results as CSV
 
-Both benches end by writing `csv/` in their results folder (`tools/bench_csv.py <folder>` redoes it for
-an older one):
+All three benches (the Mac, the iPhone and MLX) end by writing `csv/` in their results folder
+(`tools/bench_csv.py <folder>` redoes it for an older one):
 
 | File | One row per | Value |
 |---|---|---|
 | `throughput.csv` | decode (tg128, at a depth, served or chat requests) and prefill (pp512) | tok/s |
 | `ttft.csv` | prompt length | time to first token, ms |
-| `energy.csv` | decode run | mWh per generated token |
-| `memory.csv` | context | GB (the model file, mapped and read in place by the GPU) |
+| `energy.csv` | decode run | J per generated token |
+| `memory.csv` | context | GB: the model file (mapped and read in place by the GPU), and for llama.cpp and MLX the process's peak |
 | `device.csv` | run | the device's spec: chip, CPU and GPU cores, RAM, GPU memory budget, OS, power state, the engine commit, the model file's sha256, the parity result |
 
 Every row names the device, the setting, the engine and commit, where the number came from (`source`,
@@ -154,7 +176,7 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `tg_cli.c`, `tg_server.c`, `tg_tools.c`, `tg_ui.html` | command-line tool, server, its built-in tools, chat UI |
 | `ios/` | WhittleBench and its drivers |
 | `tests/` | server soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
-| `tools/` | the Mac bench, its setup, the CSV writer (`bench_csv.py`) and the build helpers |
+| `tools/` | the Mac bench, the MLX bench (`mlx_bench/`), their setup, the CSV writer (`bench_csv.py`) and the build helpers |
 
 ## Licence
 

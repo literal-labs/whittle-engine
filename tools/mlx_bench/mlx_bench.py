@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Whittle 9B on MLX, on any Apple-silicon Mac: a parity check against the Whittle engine, then the standard
+numbers for the MLX pack twice, with Whittle's MLX kernels and with stock MLX operations only.
+
+    tools/mlx_bench/setup.sh                                                   # once: a venv with mlx and mlx-lm
+    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke
+    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx
+
+What it runs:
+
+- parity: the argmax at every position of the Whittle engine's fixed text, and a greedy chat reply, against
+  the engine's reference for the same model (tools/device_bench/refs/, found through refs/<model.safetensors
+  sha256[:12]>.json). Within 2 positions passes: MLX sums in its own order, so it is not bit-identical.
+- bench (on mains), for each version: tg128 (a 128-token decode from a new chat), time to first token at 128,
+  512, 1,024 and 4,096 prompt tokens (pp512 is the 512-token prompt's prefill rate), decode at depth 4k
+  (--full: 16k and 32k too), the process's peak memory, and with macmon (brew install macmon) the chip's
+  energy per token over a 1,024-token decode. Every measurement is a fresh process (mlx-lm's
+  stream_generate, greedy, random-token prompts, end of sequence suppressed), after a warm-up, and starts
+  with the GPU below 50 C when macmon is there.
+
+Results land in mlx_bench_<Mac>_<date>/: mlx_bench.json, summary.md, and csv/ (tools/bench_csv.py's columns, so
+rows from the engine's, the port's and this bench append to one table; the settings end in ", MLX" and
+", MLX stock"). Send the whole folder back.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+REPO = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(TOOLS / "device_bench"))
+import bench_csv  # noqa: E402
+import tg_bench_std as bs  # noqa: E402  (Power, idle, power_source)
+import tg_device_bench as dbm  # noqa: E402  (machine, gpu_budget, sha256, the parity text and prompts)
+
+REFS = HERE / "refs"
+ENGINE_REFS = TOOLS / "device_bench" / "refs"
+TTFT_P = (128, 512, 1024, 4096)
+DEPTHS, DEPTHS_FULL = (4096,), (4096, 16384, 32768)
+ARMS = {  # name: (environment, setting suffix, what it runs)
+    "whittle": ({}, ", MLX", "with Whittle's MLX kernels (decode GEMV and activation coder)"),
+    "stock": ({"WHITTLE_MLX_STOCK": "1"}, ", MLX stock", "on stock MLX operations only (WHITTLE_MLX_STOCK=1)"),
+}
+SHORT = dbm.PARITY[0]  # ("short", prompt, thinking, new tokens)
+
+
+def log(m):
+    print(m, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ one measurement, in its own process
+
+
+def child(job):
+    import mlx.core as mx
+    import numpy as np
+    from mlx_lm import load, stream_generate
+    from mlx_lm.sample_utils import make_sampler
+
+    model, tok = load(job["model"], trust_remote_code=True)
+    if job["kind"] == "parity":
+        ids = tok.encode(dbm.DUMP_TEXT, add_special_tokens=False)
+        argmax = mx.argmax(model(mx.array(ids)[None])[0], axis=-1).tolist()
+        prompt = tok.apply_chat_template([{"role": "user", "content": SHORT[1]}], add_generation_prompt=True,
+                                         enable_thinking=SHORT[2])
+        out = [r.token for r in stream_generate(model, tok, prompt, max_tokens=SHORT[3], sampler=make_sampler(0.0))]
+        return {"ids": ids, "argmax": argmax, "short": out}
+    sampler = make_sampler(0.0)
+    eos = mx.array(sorted(set(getattr(tok, "eos_token_ids", None) or [tok.eos_token_id])))
+    rng = np.random.default_rng(job["P"])
+
+    def no_eos(tokens, logits):  # every run decodes exactly N tokens: one that stopped early would time less
+        return logits.at[..., eos].add(-mx.inf)
+
+    def run(P, N):
+        prompt = rng.integers(1000, 100000, P).tolist()
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        t0 = time.perf_counter()
+        first, last = None, None
+        for r in stream_generate(model, tok, prompt, max_tokens=N, sampler=sampler, logits_processors=[no_eos]):
+            first = first or time.perf_counter() - t0
+            last = r
+        return {"ttft_s": first, "pp_tps": last.prompt_tps, "tg_tps": last.generation_tps, "tokens": last.generation_tokens,
+                "t_end": time.time(), "mlx_peak_gb": last.peak_memory}
+
+    run(64, 16)  # warm-up: the kernels' first compile
+    return [run(job["P"], job["N"]) for _ in range(job["reps"])]
+
+
+def measure(model, arm, kind, P=1, N=1, reps=1, power=None):
+    """Run one job in a fresh process under /usr/bin/time -l; the GPU cooled first."""
+    if power:
+        bs.POWER = power
+        bs.cool()
+    env = {**os.environ, **ARMS[arm][0]}
+    job = json.dumps({"model": str(model), "kind": kind, "P": P, "N": N, "reps": reps})
+    t0 = time.time()
+    p = subprocess.run(["/usr/bin/time", "-l", sys.executable, __file__, "--child", job], capture_output=True, text=True,
+                       env=env)
+    t1 = time.time()
+    if p.returncode:
+        raise RuntimeError(f"{arm} {kind} P={P} N={N} failed:\n{p.stderr[-3000:]}")
+    res = json.loads(p.stdout.strip().splitlines()[-1])
+    peak = next((int(line.split()[0]) for line in p.stderr.splitlines() if "peak memory footprint" in line), None)
+    w = power.window(t0, t1) if power else []
+    return {"runs": res, "peak_bytes": peak, "t0": t0, "t1": t1, "gpu_temp_max": max((s[3] for s in w), default=None)}
+
+
+def med(x, k):
+    return statistics.median(r[k] for r in x["runs"])
+
+
+def bench(model, arm, power, full, smoke):
+    b = {}
+    reps = 1 if smoke else 3
+    x = measure(model, arm, "gen", 1, 128, reps, power)
+    b["tg128"] = {"tps": med(x, "tg_tps"), "reps": reps, "peak_bytes": x["peak_bytes"]}
+    log(f"  {arm} tg128: {b['tg128']['tps']:.1f} tok/s, peak memory {x['peak_bytes'] / 1e9:.2f} GB")
+    b["ttft"] = {}
+    for P in (512,) if smoke else TTFT_P:
+        r = 1 if smoke or P > 1024 else 3
+        x = measure(model, arm, "gen", P, 1, r, power)
+        b["ttft"][P] = {"s": med(x, "ttft_s"), "pp_tps": med(x, "pp_tps"), "reps": r}
+        log(f"  {arm} ttft {P}: {b['ttft'][P]['s'] * 1000:.0f} ms ({b['ttft'][P]['pp_tps']:.0f} tok/s prefill)")
+    b["pp512"] = {"tps": b["ttft"][512]["pp_tps"], "reps": b["ttft"][512]["reps"]}
+    if smoke:
+        return b
+    b["depth"] = {}
+    for d in DEPTHS_FULL if full else DEPTHS:
+        x = measure(model, arm, "gen", d, 128, 1, power)
+        b["depth"][d] = {"tps": med(x, "tg_tps"), "reps": 1, "peak_bytes": x["peak_bytes"]}
+        log(f"  {arm} decode at {d}: {b['depth'][d]['tps']:.1f} tok/s, peak memory {x['peak_bytes'] / 1e9:.2f} GB")
+    if power:
+        bs.POWER = power
+        bs.cool()
+        base = bs.idle(power)
+        x = measure(model, arm, "gen", 1, 1024, 1, None)
+        r = x["runs"][0]
+        # the decode is the last 1024/tps seconds of the child; the rest is load, warm-up and the first token
+        w = power.window(r["t_end"] - 1024 / r["tg_tps"], r["t_end"])
+        if w:
+            watts = statistics.mean(s[1] for s in w)
+            b["energy"] = {"tps": r["tg_tps"], "all_w": watts, "idle_w": base["w"], "j_per_tok": watts / r["tg_tps"],
+                           "gpu_mhz": statistics.mean(s[4] for s in w), "busy": base["w"] > dbm.IDLE_MAX_W}
+            log(f"  {arm} energy: {r['tg_tps']:.1f} tok/s at {watts:.2f} W (idle {base['w']:.2f} W): "
+                f"{b['energy']['j_per_tok']:.3f} J/token")
+    return b
+
+
+# ------------------------------------------------------------------ parity
+
+
+def parity(model, sha):
+    ref_path = REFS / f"{sha[:12]}.json"
+    if not ref_path.exists():
+        return None, {"result": "no reference for this model.safetensors: nothing to compare with"}
+    ref = json.loads(ref_path.read_text())
+    eng = json.loads((ENGINE_REFS / f"{ref['engine_ref']}.json").read_text())
+    p = measure(model, "whittle", "parity")["runs"]
+    want = eng["parity"]["dump"]["argmax"]
+    n = len(want)
+    if len(p["argmax"]) != n:
+        return p, {"result": f"FAIL (the text tokenized to {len(p['argmax'])} tokens, the engine's to {n})"}
+    agree = sum(a == b for a, b in zip(p["argmax"], want))
+    short = eng["parity"]["generations"]["short_mtp0"]["tokens"]
+    diff = next((i for i, (a, b) in enumerate(zip(p["short"], short)) if a != b), None)
+    v = {"engine_ref": ref["engine_ref"], "ref_device": eng["machine"]["device"], "argmax_vs_engine": f"{agree}/{n}",
+         "greedy_short": "identical" if diff is None and len(p["short"]) == len(short) else f"first difference at token {diff}"}
+    if ref.get("argmax"):
+        v["argmax_vs_ref_mlx"] = f"{sum(a == b for a, b in zip(p['argmax'], ref['argmax']))}/{n}"
+    v["result"] = (f"PASS (argmax {agree}/{n} against the Whittle engine on the {v['ref_device']})" if agree >= n - 2
+                   else f"FAIL (argmax {agree}/{n} against the Whittle engine on the {v['ref_device']})")
+    return p, v
+
+
+# ------------------------------------------------------------------ summary
+
+
+def summary(res):
+    m = res["machine"]
+    L = [f"# Whittle on MLX, {m['device']}", "",
+         f"{m['chip']}, {bench_csv.cpu_cores(m.get('cpu_cores'))} CPU cores, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB "
+         f"(GPU may use {m['gpu_budget_gb']:.1f} GB), macOS {m['os']}; {m['power']}. {res['mlx']}, whittle-engine "
+         f"{res['engine']}, {res['date']}." + (" Smoke check: the numbers are only a check." if res["smoke"] else ""), "",
+         f"## {res['model']['file']} ({res['model']['bytes'] / 1e9:.2f} GB, model.safetensors sha256 "
+         f"{res['model']['sha256'][:12]})", ""]
+    v = res.get("parity_verdict")
+    if v:
+        L += [f"**Parity: {v['result']}**" + (f"; greedy chat reply {v['greedy_short']}" if v.get("greedy_short") else "") + ".", ""]
+    arms = [a for a in ARMS if (res.get("bench") or {}).get(a)]
+    if arms:
+        L += ["| Measure | " + " | ".join(f"MLX{ARMS[a][1][5:]}" for a in arms) + " |", "|---|" + "---|" * len(arms)]
+
+        def row(name, f):
+            vals = []
+            for a in arms:
+                try:
+                    vals.append(f(res["bench"][a]))
+                except (KeyError, TypeError):
+                    vals.append("")
+            if any(vals):
+                L.append(f"| {name} | " + " | ".join(vals) + " |")
+
+        row("tg128", lambda b: f"{b['tg128']['tps']:.1f} tok/s")
+        row("pp512", lambda b: f"{b['pp512']['tps']:.0f} tok/s")
+        for P in TTFT_P:
+            row(f"time to first token, {P:,} tokens", lambda b, P=P: f"{b['ttft'][P]['s'] * 1000:.0f} ms")
+        for d in DEPTHS_FULL:
+            row(f"decode at {d // 1024}k", lambda b, d=d: f"{b['depth'][d]['tps']:.1f} tok/s")
+        row("peak memory, new chat", lambda b: f"{b['tg128']['peak_bytes'] / 1e9:.2f} GB")
+        row("energy, 1,024-token decode", lambda b: f"{b['energy']['j_per_tok']:.3f} J/token"
+            + (" (BUSY: re-run with the Mac idle)" if b["energy"]["busy"] else ""))
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------------ main
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", help="the MLX pack folder (whittle-9b-mlx)")
+    ap.add_argument("--smoke", action="store_true", help="parity, tg128 and a 512-token prompt once per version (minutes)")
+    ap.add_argument("--full", action="store_true", help="decode at 16k and 32k too")
+    ap.add_argument("--only", default="parity,bench", help="comma list of parity,bench")
+    ap.add_argument("--arms", default="whittle,stock", help="comma list of whittle (Whittle's MLX kernels), stock (stock MLX)")
+    ap.add_argument("--allow-battery", action="store_true", help="bench on battery (no CSV rows)")
+    ap.add_argument("--make-ref", metavar="ENGINE_SHA12", help="write refs/<sha>.json for --model, pointing at the engine's "
+                                                               "tools/device_bench/refs/<ENGINE_SHA12>.json for the same weights")
+    ap.add_argument("--by", default=bench_csv.default_by(), help="who ran it, for the CSVs' by column")
+    ap.add_argument("--out", help="result directory (default mlx_bench_<Mac>_<date>)")
+    ap.add_argument("--child", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.child:
+        print(json.dumps(child(json.loads(a.child))))
+        return
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        sys.exit("needs an Apple-silicon Mac")
+    if not a.model:
+        ap.error("--model is required")
+    try:
+        import importlib.metadata as md
+        mlx_ver = f"mlx-lm {md.version('mlx-lm')}, mlx {md.version('mlx')}"
+    except Exception:  # noqa: BLE001
+        sys.exit(f"{sys.executable} has no mlx-lm: run tools/mlx_bench/setup.sh, then use the python it prints")
+    model = Path(a.model).expanduser()
+    weights = model / "model.safetensors"
+    if not weights.exists():
+        sys.exit(f"{weights} not found: --model is the whittle-9b-mlx folder")
+    only = set(a.only.split(","))
+    if "bench" in only and not a.smoke and not bs.power_source().startswith("AC Power") and not a.allow_battery:
+        sys.exit(f"on battery ({bs.power_source()}): plug in (or --smoke, or --allow-battery)")
+    if "bench" in only and not shutil.which("macmon"):
+        log("macmon not found (brew install macmon): no energy, and no cool-down between measurements")
+
+    m = dbm.machine()
+    m["gpu_budget_gb"] = dbm.gpu_budget() / 2**30
+    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}" + ("_smoke" if a.smoke else ""))
+    out.mkdir(parents=True, exist_ok=True)
+    log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}. "
+        f"{mlx_ver}. Results go to {out}")
+    log(f"hashing {weights.name} ...")
+    res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "date": str(datetime.date.today()),
+           "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke}],
+           "model": {"file": model.name, "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
+                     "sha256": dbm.sha256(weights)}}
+    path = out / "mlx_bench.json"
+
+    def save():
+        path.write_text(json.dumps(res, indent=1, default=str))
+
+    save()
+    if "parity" in only:
+        if a.make_ref:
+            REFS.mkdir(exist_ok=True)
+            (REFS / f"{res['model']['sha256'][:12]}.json").write_text(json.dumps(
+                {"model": res["model"], "engine_ref": a.make_ref, "machine": m["device"], "mlx": mlx_ver, "date": res["date"]},
+                indent=1))
+        log("parity: argmax over the engine's fixed text, and a greedy chat reply ...")
+        p, res["parity_verdict"] = parity(model, res["model"]["sha256"])
+        if a.make_ref and p:
+            rp = REFS / f"{res['model']['sha256'][:12]}.json"
+            ref = json.loads(rp.read_text())
+            ref["argmax"] = p["argmax"]
+            rp.write_text(json.dumps(ref, indent=1))
+            log(f"wrote the reference {rp}")
+        res["parity"] = p
+        log(f"parity: {res['parity_verdict']['result']}")
+        save()
+    if "bench" in only:
+        budget = m["gpu_budget_gb"] * 2**30
+        if res["model"]["bytes"] + 1.5 * 2**30 > budget:
+            res["skipped"] = f"doesn't fit: the GPU may use {m['gpu_budget_gb']:.1f} GB"
+            log(res["skipped"])
+        else:
+            power = bs.Power() if shutil.which("macmon") else None
+            res["bench"] = {}
+            try:
+                for arm in a.arms.split(","):
+                    log(f"bench, {arm}: {ARMS[arm][2]} ...")
+                    res["bench"][arm] = bench(model, arm, power, a.full, a.smoke)
+                    save()
+            finally:
+                if power:
+                    power.close()
+    res["runs"][0]["power_after"] = bs.power_source()
+    save()
+    d = bench_csv.write(out, a.by)
+    text = summary(res)
+    (out / "summary.md").write_text(text)
+    print(text)
+    log(f"wrote {path}, {out / 'summary.md'} and {d}. Send the whole {out} folder back.")
+
+
+if __name__ == "__main__":
+    main()
