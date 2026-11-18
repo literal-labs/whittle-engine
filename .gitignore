@@ -1,0 +1,22 @@
+# build outputs
+*.o
+*.a
+*.dylib
+*.so
+tg_cli
+tg_server
+whittle_tg_fa_src.h
+tg_ui_src.h
+build/
+ios/WhittleBench.xcodeproj/
+ios/build/
+
+# models and results
+*.whittlebin
+*.gguf
+device_bench_*/
+ios_bench_*/
+iphone_bench_*/
+bench_std*/
+__pycache__/
+.DS_Store

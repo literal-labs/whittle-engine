@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""On-device LLM benchmark under the published standards, Whittle (tg_cli) on this machine,
+one arm at a time, interleaved round by round.
+
+What it measures (every figure is greedy, no sampling, random token prompts):
+
+- llama.cpp's llama-bench: tg128 and pp512 in tok/s, mean of reps.
+- MLPerf Client v2.0 LLM categories (ISL/OSL): TTFT (s) and TPS = tokens/s after the first
+  token, for 128/256 content generation, 512/512 creative writing, 830/256 structured text,
+  1856/128 code analysis, 3906/128 summarisation 4K, 7631/128 summarisation 8K (extended).
+  MLPerf's own prompts (OpenOrca, GovReport) are not used; lengths only.
+- Qualcomm AI Hub: prefill tok/s and the TTFT range, 128 tokens to a full 4096-token context.
+- Long context: decode tok/s at depths 0, 4k, 16k, 32k, 64k (OSL 128 after a depth-D prefill).
+- Energy: macmon's all_power (CPU + GPU + ANE + DRAM, IOReport; not the display,
+  the charger or the rest of the board) during a sustained 1,024-token decode, as mWh per
+  generated token, two ways: total (all_power / tok/s) and net (minus an idle baseline). The idle
+  baseline is taken per arm, right before its run, after the GPU has cooled, as the median over
+  IDLE_S seconds; its spread is recorded, since background work on the Mac moves it. Total is
+  the robust figure to compare; net isolates the inference itself. Power source and battery
+  state are recorded with the machine.
+
+Definitions match llama.cpp's llama-bench: TTFT = a P-token prompt through to the first token's logits
+(llama-bench -p P -n 0; tg_cli --time prompt:P). TPS at depth D = N decode steps after a D-token
+context (llama-bench -d D -n N -p 0; tg_cli --time decode:D:N), N / seconds.
+
+Usage: tg_bench_std.py --arm NAME=KIND:BIN:MODEL[:ENV=VAL,...] ... [--rounds 3] [--out DIR]
+  KIND is whittle (BIN = tg_cli). ENV sets environment variables (WHITTLE_KV=q8).
+"""
+
+import argparse
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+MLPERF = (("content_gen", 128, 256), ("creative", 512, 512), ("structured", 830, 256),
+          ("code_analysis", 1856, 128), ("summ_4k", 3906, 128), ("summ_8k", 7631, 128))
+DEPTHS = (0, 4096, 16384, 32768, 65536)
+TTFT_P = (128, 512, 1024, 4096, 16384, 32768)
+COOL_C = 50.0      # every measurement starts with the GPU below this (deg C), or after COOL_MAX_S
+COOL_MAX_S = 600
+IDLE_S = 15        # idle baseline window before each energy run (s)
+POWER = None       # the macmon sampler, always on: thermal state and clocks of every measurement
+META = []          # (label, seconds, mean GPU MHz, max GPU temp) per measurement
+
+
+def log(m):
+    print(m, file=sys.stderr, flush=True)
+
+
+def parse_arm(s):
+    name, rest = s.split("=", 1)
+    parts = rest.split(":")
+    kind, binp, model = parts[0], parts[1], parts[2]
+    extra = dict(kv.split("=", 1) for kv in parts[3].split(",")) if len(parts) > 3 and parts[3] else {}
+    return {"name": name, "kind": kind, "bin": binp, "model": model, "extra": extra}
+
+
+# ------------------------------------------------------------------ one measurement
+
+
+def cool():
+    """Wait for the GPU to cool below COOL_C: a fan-cooled laptop throttles under sustained load,
+    and a fixed pause leaves whichever arm runs later (or hotter) at a lower clock."""
+    t0 = time.time()
+    while POWER and time.time() - t0 < COOL_MAX_S:
+        s = POWER.samples[-5:]
+        if s and max(x[3] for x in s) < COOL_C:
+            break
+        time.sleep(2)
+
+
+def measured(label, fn):
+    cool()
+    t0 = time.time()
+    v = fn()
+    t1 = time.time()
+    if POWER:
+        w = POWER.window(t0, t1)
+        META.append({"label": label, "s": t1 - t0, "gpu_mhz": statistics.mean(x[4] for x in w) if w else None,
+                     "gpu_temp_max": max((x[3] for x in w), default=None)})
+    return v
+
+
+def whittle(arm, spec, ctx):
+    env = dict(os.environ, **arm["extra"])
+    cmd = [arm["bin"], arm["model"], "--metal", "--time", spec, "--reps", "1", "--ctx", str(ctx)]
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if p.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}\n{p.stderr[-2000:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1])["seconds"]
+
+
+def ttft(arm, P):
+    return measured(f"{arm['name']} ttft {P}", lambda: _ttft(arm, P))
+
+
+def tps(arm, D, N):
+    return measured(f"{arm['name']} tps d{D} n{N}", lambda: _tps(arm, D, N))
+
+
+def _ttft(arm, P):
+    return whittle(arm, f"prompt:{P}", P + 16)
+
+
+def _tps(arm, D, N):
+    """Decode tokens/s over N steps after a D-token context."""
+    return N / whittle(arm, f"decode:{D}:{N}", D + N + 16)
+
+
+# ------------------------------------------------------------------ energy
+
+
+class Power:
+    """macmon pipe sampler: all_power = CPU + GPU + ANE + DRAM (W)."""
+
+    def __init__(self, interval_ms=200):
+        self.p = subprocess.Popen(["macmon", "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)
+        self.samples = []
+        self.t = threading.Thread(target=self._read, daemon=True)
+        self.t.start()
+
+    def _read(self):
+        for line in self.p.stdout:
+            try:
+                d = json.loads(line)
+                self.samples.append((time.time(), d["all_power"], d["gpu_power"], d["temp"]["gpu_temp_avg"],
+                                     d["gpu_freq_mhz"], d["cpu_power"]))
+            except (ValueError, KeyError):
+                pass
+
+    def window(self, t0, t1):
+        s = [x for x in self.samples if t0 <= x[0] <= t1]
+        return s
+
+    def close(self):
+        self.p.terminate()
+
+
+def idle(power):
+    """Idle baseline (W): median all_power over IDLE_S seconds with nothing running, and its spread."""
+    t = time.time()
+    time.sleep(IDLE_S)
+    w = sorted(x[1] for x in power.window(t, time.time()))
+    if not w:
+        return {"w": float("nan"), "min": None, "max": None, "samples": 0}
+    return {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w)}
+
+
+def power_source():
+    """pmset's power source and battery line, e.g. "AC Power; 100%; charged"."""
+    out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout.splitlines()
+    src = out[0].split("'")[1] if out and "'" in out[0] else "?"
+    batt = out[1].split("\t")[-1].split(" present")[0] if len(out) > 1 else "?"
+    return f"{src}; {batt}"
+
+
+def energy(arm, power, N=1024):
+    """mWh per generated token over an N-token decode at depth 0 (sustained run), total and net of
+    an idle baseline taken just before it."""
+    cool()
+    base = idle(power)
+    idle_w = base["w"]
+    t0 = time.time()
+    rate = tps(arm, 0, N)
+    t1 = time.time()
+    s = power.window(t0, t1)
+    # the decode is the last N/rate seconds of the run; the rest is model load and warm-up
+    dec = [x for x in s if x[0] >= t1 - N / rate]
+    w = statistics.mean(x[1] for x in dec) if dec else float("nan")
+    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w,
+            "mwh_per_tok_total": w / rate / 3.6, "mwh_per_tok_net": (w - idle_w) / rate / 3.6,
+            "mwh_per_tok": (w - idle_w) / rate / 3.6,  # = net; the key earlier result files use
+            "power_source": power_source(),
+            "gpu_w": statistics.mean(x[2] for x in dec) if dec else None,
+            "cpu_w": statistics.mean(x[5] for x in dec) if dec else None,
+            "gpu_mhz": statistics.mean(x[4] for x in dec) if dec else None,
+            "gpu_temp_c": max((x[3] for x in dec), default=None), "samples": len(dec)}
+
+
+# ------------------------------------------------------------------ main
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arm", action="append", required=True)
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--out", default="bench_std")
+    ap.add_argument("--quick", action="store_true", help="one round, no 64k, no 16k/32k TTFT")
+    ap.add_argument("--skip", default="", help="comma list of sections to skip: basic,mlperf,qcom,depth,energy")
+    a = ap.parse_args()
+    arms = [parse_arm(s) for s in a.arm]
+    skip = set(filter(None, a.skip.split(",")))
+    rounds = 1 if a.quick else a.rounds
+    depths = DEPTHS[:-1] if a.quick else DEPTHS
+    ttft_p = TTFT_P[:4] if a.quick else TTFT_P
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    res = {"machine": {"chip": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
+                       "mem_gb": int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30,
+                       "os": platform.mac_ver()[0], "power": power_source()},
+           "arms": arms, "rounds": []}
+
+    def save():
+        res["meta"] = META
+        (out / "bench_std.json").write_text(json.dumps(res, indent=1))
+
+    global POWER
+    power = POWER = Power()
+    log(f"power: {res['machine']['power']}")
+
+    for r in range(rounds):
+        rr = {}
+        res["rounds"].append(rr)
+        for arm in (arms if r % 2 == 0 else arms[::-1]):  # alternate order each round
+            n = arm["name"]
+            x = rr.setdefault(n, {})
+            if "basic" not in skip:
+                x["tg128"] = tps(arm, 0, 128)
+                x["pp512"] = 512 / ttft(arm, 512)
+                log(f"[r{r}] {n}: tg128 {x['tg128']:.1f}  pp512 {x['pp512']:.0f}")
+            if "mlperf" not in skip:
+                x["mlperf"] = {}
+                for cat, isl, osl in MLPERF:
+                    t = ttft(arm, isl)
+                    v = tps(arm, isl, osl)
+                    x["mlperf"][cat] = {"isl": isl, "osl": osl, "ttft_s": t, "tps": v}
+                    log(f"[r{r}] {n}: {cat} {isl}/{osl}: ttft {t:.3f}s tps {v:.1f}")
+                save()
+            if "qcom" not in skip:
+                x["ttft_s"] = {p: ttft(arm, p) for p in ttft_p}
+                x["prefill_4096"] = 4096 / x["ttft_s"][4096]
+                log(f"[r{r}] {n}: ttft " + ", ".join(f"{p}:{s:.3f}s" for p, s in x["ttft_s"].items()))
+                save()
+            if "depth" not in skip:
+                x["decode_at_depth"] = {}
+                for d in depths:
+                    x["decode_at_depth"][d] = tps(arm, d, 128)
+                    log(f"[r{r}] {n}: decode d{d} {x['decode_at_depth'][d]:.1f}")
+                    save()
+            if "energy" not in skip and r == 0:
+                e = x["energy"] = energy(arm, power)
+                log(f"[r{r}] {n}: energy {e['tps']:.1f} tok/s, {e['all_w']:.2f} W total, idle {e['idle_w']:.2f} W "
+                    f"({e['idle']['min']:.2f}-{e['idle']['max']:.2f}), {e['mwh_per_tok_total']:.4f} mWh/tok total, "
+                    f"{e['mwh_per_tok_net']:.4f} net; GPU {e['gpu_mhz']:.0f} MHz {e['gpu_temp_c']:.0f} C; "
+                    f"{e['power_source']}")
+            save()
+    power.close()
+    save()
+    log(f"wrote {out / 'bench_std.json'}")
+
+
+if __name__ == "__main__":
+    main()

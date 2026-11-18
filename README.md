@@ -1,0 +1,118 @@
+# Whittle engine
+
+The engine that runs Whittle's ternary language models on Apple silicon: Macs (M1 to M5) and
+iPhones. Whittle 9B is Qwen3.5-9B with every linear layer's weights in {-1, 0, +1} (with a level per
+group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head. The whole model is one 2.5 GB
+`.whittlebin` file.
+
+- **Metal kernels written for ternary weights.** Activations are rotated and coded as int8, so
+  every weight product is an exact integer sum read from bit-planes. On Apple10 GPUs (M5, A19 Pro)
+  the prefill runs on the matrix units.
+- **Lossless speculative decoding.** The MTP head drafts tokens and one verify pass checks them;
+  greedy output is the same token for token with MTP on or off.
+- **Bit-identical across paths.** The CPU, the GPU's decode and its prefill give the same logits,
+  and a Mac and an iPhone give the same tokens (`tools/device_bench/refs/` holds a reference).
+- **In-place weights.** The GPU reads the memory-mapped file directly, so the model's weights cost
+  no allocated memory beyond the file's pages.
+- **An OpenAI-compatible server with a bundled chat UI**, a command-line tool, an iOS app, and the
+  benches to measure all of it.
+
+## Build
+
+Needs an Apple-silicon Mac with the Xcode command-line tools (`xcode-select --install`).
+
+```sh
+make            # tg_cli and tg_server
+make ios        # build/ios/libwhittle_engine.a, for the iOS app
+```
+
+## Run
+
+You need a Whittle model file (`.whittlebin`).
+
+```sh
+./tg_cli model.whittlebin --metal --chat -p "Explain why the sky is blue." -n 256
+./tg_cli model.whittlebin --metal --chat --mtp 2 -p "Write a haiku about rivers."
+WHITTLE_KV=q8 ./tg_cli model.whittlebin --metal --chat -p "..."   # 8-bit KV cache, for long contexts
+```
+
+`tg_cli` with no arguments lists its options: sampling (`--temp`, `--top-p`, `--top-k`, `--seed`),
+`--no-think`, `--dump` (every position's logits), `--greedy-ids` and `--time` (the standard
+on-device measures: `prompt:P` for time to first token, `decode:D:N` for decode after a D-token
+context).
+
+### Server and chat UI
+
+```sh
+./tg_server model.whittlebin --port 8080
+open http://localhost:8080
+```
+
+Any OpenAI client works with `base_url="http://localhost:8080/v1"`: chat completions (streaming
+or not), completions, tool calls. MTP is on by default, at the draft count measured fastest on
+this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
+`--api-key`.
+
+## iPhone
+
+`ios/` is WhittleBench, an app that runs the engine on an attached iPhone, driven from the Mac.
+Any iPhone on iOS 17 or later; the A19 Pro (iPhone 17 Pro and Pro Max) runs the same Metal
+kernels as an M5. It needs the full Xcode app and an Apple ID signed in to Xcode (a free account
+works).
+
+1. **Prepare the phone (once).** Plug it in by cable, unlock it, and tap **Trust**. Turn on
+   **Settings > Privacy & Security > Developer Mode** (the phone restarts). Set **Settings >
+   Display & Brightness > Auto-Lock** to **Never** while measuring.
+2. **Set up the Mac (once):** `ios/iphone_setup.sh`, then put the model in
+   `~/whittle-bench/models/`.
+3. **Check it works (about 5 minutes):** `python3 ios/iphone_bench.py --smoke`. The first time,
+   trust the app on the phone (**Settings > General > VPN & Device Management**) and run it again.
+   Look for `parity: PASS`.
+4. **Measure (30–60 minutes):** `python3 ios/iphone_bench.py`. Leave the phone unlocked, still and
+   cool. Each timed job waits for iOS to report the thermal state as nominal. Add
+   `--battery-wh WH` with the phone unplugged to measure energy per token (the iPhone 17 Pro's
+   battery is 16.56 Wh in regulatory filings).
+
+Results land in `iphone_bench_<phone>_<date>/`, with `summary.md` the readable part.
+`ios/ios_bench.py` has every option for running the steps by hand.
+
+## Mac bench
+
+```sh
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # minutes
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 1–1.5 h
+```
+
+It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
+1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
+token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
+macmon`). Plug in and leave the Mac alone while it runs. Results land in
+`device_bench_<Mac>_<date>/`.
+
+## Settings
+
+| Variable | Effect |
+|---|---|
+| `WHITTLE_KV=q8` | 8-bit KV cache (llama.cpp's q8_0 layout): less memory, faster decode at long context |
+| `WHITTLE_TG_MM=0` | prefill on the bit-plane GEMM instead of the matrix units (the M1–M4 path) |
+| `WHITTLE_FA_MM=0` | prefill attention on the simdgroup flash attention instead of the matrix units |
+| `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage |
+| `WHITTLE_DELTANET_SNAP_CAP=N` | rollback depth of a session made with `whittle_session_new` (default 32) |
+
+## Layout
+
+| Path | What |
+|---|---|
+| `whittle_engine.{c,h}` | loader, CPU path, session API (KV cache, DeltaNet state, rollback ring, MTP) |
+| `whittle_engine_metal.{m,h}` | the Metal backend and its kernels |
+| `whittle_tg_fa.metal` | prefill flash attention (from llama.cpp, MIT) |
+| `whittle_gen.{c,h}` | sampler and MTP speculative decoding |
+| `whittle_bpe.c`, `whittle_unicode.h` | byte-level BPE tokeniser |
+| `tg_cli.c`, `tg_server.c`, `tg_tools.c`, `tg_ui.html` | command-line tool, server, its built-in tools, chat UI |
+| `ios/` | WhittleBench and its drivers |
+| `tests/` | server soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
+| `tools/` | the Mac bench and the build helpers |
+
+## Licence
+
+Apache-2.0 (`LICENSE`). Parts derived from llama.cpp are under its MIT licence; see `NOTICE`.

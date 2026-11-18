@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""One command for Whittle's numbers on any Apple-silicon Mac: parity against the reference Mac,
+served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
+
+  make tg                                                              # once
+  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # ~1-1.5 h, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model ... --only parity      # ~2 min, battery is fine
+  tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
+
+What it runs, in order (--only picks a subset):
+
+- parity: greedy generations of three prompts (short, thinking on, a ~3k-token prompt) with MTP off
+  and with 2 drafts, and every position's logits over a fixed text (tg_cli --dump). Against the
+  reference in refs/<model sha256[:12]>.json, on both prefill paths (the M5's and the M1-M4's): the
+  dump's sha256 (equal = bit-identical logits), argmax agreement, and each generation token for
+  token. Within this Mac, MTP 2 must give the same tokens as MTP off.
+- served (the headline): tg_server with MTP off, 1 and 2 drafts, 4 prompts x 3 samplers x 512
+  tokens. Client-side decode tok/s and TTFT, and macmon all_power over each reply's decode
+  (tokens per joule).
+- bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
+  energy over a 1,024-token decode (--full adds the MLPerf pairs, 64k, 16k/32k TTFT and an
+  8-bit KV cache).
+
+Served and bench refuse to start on battery; an idle-power check before each served arm and
+each energy run flags the result BUSY when something else is loading the Mac.
+"""
+
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+REPO = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+import tg_bench_std as bs  # noqa: E402  (Power, cool, power_source)
+
+MODEL_NAME = "whittle-ternary-9b"
+# A Mac at rest draws well under 1 W (an M5: 0.2-0.4 W, macmon all_power). Above this, with
+# nothing of ours running, something else is working (a call, a build, indexing) and the speed
+# and energy that follow aren't the engine's alone: the arm is kept but flagged BUSY.
+IDLE_MAX_W = 2.0
+
+
+def log(m):
+    print(m, file=sys.stderr, flush=True)
+
+
+def sh(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+
+
+# ------------------------------------------------------------------ machine
+
+
+def machine():
+    d = json.loads(sh("system_profiler", "SPHardwareDataType", "SPDisplaysDataType", "-json") or "{}")
+    hw = (d.get("SPHardwareDataType") or [{}])[0]
+    gpu = (d.get("SPDisplaysDataType") or [{}])[0]
+    chip = hw.get("chip_type") or sh("sysctl", "-n", "machdep.cpu.brand_string")
+    name = hw.get("machine_name", "Mac")
+    short = chip.replace("Apple ", "")
+    return {"device": f"{short} {name}", "chip": chip, "model_id": hw.get("machine_model"),
+            "cpu_cores": hw.get("number_processors"), "gpu_cores": gpu.get("sppci_cores"),
+            "metal": gpu.get("spdisplays_mtlgpufamilysupport"),
+            "mem_gb": int(sh("sysctl", "-n", "hw.memsize")) / 2**30, "os": platform.mac_ver()[0],
+            "power": bs.power_source()}
+
+
+def engine_rev(bin_dir):
+    rev = sh("git", "-C", str(bin_dir), "rev-parse", "--short", "HEAD") or "unknown"
+    dirty = sh("git", "-C", str(bin_dir), "status", "--porcelain", "--untracked-files=no")
+    return rev + ("+dirty" if dirty else "")
+
+
+def sha256(path, bufsize=1 << 24):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(bufsize):
+            h.update(b)
+    return h.hexdigest()
+
+
+def on_mains():
+    return bs.power_source().startswith("AC Power")
+
+
+# ------------------------------------------------------------------ parity
+
+DUMP_TEXT = ("The quick brown fox jumps over the lazy dog. In computer science, a hash table is a data "
+             "structure that implements an associative array, also called a dictionary or simply map; an "
+             "associative array is an abstract data type that maps keys to values. A hash table uses a hash "
+             "function to compute an index, also called a hash code, into an array of buckets or slots, from "
+             "which the desired value can be found.")
+
+
+def long_prompt():
+    """~2k tokens, deterministic: enough to take the batched prefill (matrix units on an M5)."""
+    towns = ["Leeds", "Bergen", "Utrecht", "Gdansk", "Porto", "Tallinn", "Lyon", "Aarhus", "Cork", "Graz"]
+    goods = ["crates of apples", "barrels of oil", "rolls of cloth", "sacks of grain", "boxes of nails"]
+    lines = [f"Item {i + 1}: the warehouse in {towns[(i * 7) % 10]} holds {(i * 37) % 500 + 20} "
+             f"{goods[(i * 3) % 5]}, last counted on day {(i * 11) % 28 + 1}." for i in range(110)]
+    return ("Here is an inventory list.\n\n" + "\n".join(lines) +
+            "\n\nWhich town's warehouses hold the most items in total? Explain how you worked it out.")
+
+
+PARITY = [  # name, prompt, thinking, new tokens
+    ("short", "Explain what a hash map is in two sentences.", False, 128),
+    ("think", "A train leaves at 9:40 and travels 214 km at 83 km/h, then 96 km at 64 km/h after a 12 minute "
+              "stop. When does it arrive? Show your reasoning.", True, 256),
+    ("long", long_prompt(), False, 128),
+]
+
+
+def tg_cli(bin_dir, model, *args, env=None):
+    cmd = [str(bin_dir / "tg_cli"), str(model), "--metal", *args]
+    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
+    if p.returncode:
+        raise RuntimeError(f"{' '.join(cmd[:3])} ...: {p.stderr[-1500:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1]), p.stderr
+
+
+def parity(bin_dir, model, out, env=None):
+    res = {"generations": {}}
+    for name, prompt, think, n in PARITY:
+        for k in (0, 2):
+            args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192"]
+            if not think:
+                args.append("--no-think")
+            r, err = tg_cli(bin_dir, model, *args, env=env)
+            stat = next((l for l in err.splitlines() if l.startswith("[tg] prompt")), "")
+            res["generations"][f"{name}_mtp{k}"] = {"tokens": r["tokens"], "stats": stat}
+            log(f"parity {name} mtp {k}: {len(r['tokens'])} tokens; {stat[5:]}")
+    dump = out / "logits.f32"
+    r, _ = tg_cli(bin_dir, model, "-p", DUMP_TEXT, "--dump", str(dump), env=env)
+    res["dump"] = {"sha256": sha256(dump), "argmax": r["ids"], "bytes": dump.stat().st_size}
+    dump.unlink()
+    return res
+
+
+def first_diff(a, b):
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def against(p, rp):
+    rd, md = rp["dump"], p["dump"]
+    agree = sum(x == y for x, y in zip(rd["argmax"], md["argmax"]))
+    gens = {}
+    for key, g in p["generations"].items():
+        d = first_diff(rp["generations"][key]["tokens"], g["tokens"])
+        gens[key] = "identical" if d is None else f"differs from token {d}"
+    return {"logits": "bit-identical" if rd["sha256"] == md["sha256"] else "differ",
+            "argmax_agreement": f"{agree}/{len(rd['argmax'])}", "generations": gens}
+
+
+def compare(p, ref):
+    """Verdicts: within this Mac (MTP lossless), and against the reference Mac's two prefill paths:
+    its default (on an M5, the matrix-unit GEMM and flash attention) and the one every other GPU
+    takes (WHITTLE_TG_MM=0: the bit-plane GEMM, llama.cpp's flash attention). The GEMMs give the
+    same integers; the two attention kernels add in different orders, so a long prompt can turn at
+    a near-tie. An M1-M4 should match the second; an M5 the first."""
+    v = {"mtp_lossless": {}, "vs_ref": None}
+    for name, *_ in PARITY:
+        d = first_diff(p["generations"][f"{name}_mtp0"]["tokens"], p["generations"][f"{name}_mtp2"]["tokens"])
+        v["mtp_lossless"][name] = "identical" if d is None else f"differs from token {d}"
+    if ref:
+        v["vs_ref"] = {"ref_device": ref["machine"]["device"], "ref_engine": ref["engine"],
+                       "default_path": against(p, ref["parity"])}
+        if ref.get("parity_fallback"):
+            v["vs_ref"]["fallback_path"] = against(p, ref["parity_fallback"])
+    return v
+
+
+def verdict(v):
+    """One line for a tester: PASS, or FAIL and why. Against the reference, either path may match."""
+    bad = [f"MTP 2 not lossless on '{k}' ({d})" for k, d in v["mtp_lossless"].items() if d != "identical"]
+    ref = v.get("vs_ref")
+    if not ref:
+        return ("FAIL: " + "; ".join(bad)) if bad else "PASS (within this Mac; no reference for this model)"
+    paths = {k: x for k, x in ref.items() if k.endswith("_path")}
+    ok = [k for k, x in paths.items()
+          if x["logits"] == "bit-identical" and all(g == "identical" for g in x["generations"].values())]
+    if not ok:
+        bad.append("no reference path matches: " + "; ".join(
+            f"{k.replace('_', ' ')}: logits {x['logits']}, "
+            f"{sum(g == 'identical' for g in x['generations'].values())}/{len(x['generations'])} generations identical"
+            for k, x in paths.items()))
+    return ("FAIL: " + "; ".join(bad)) if bad else f"PASS (matches the {ref['ref_device']}'s {ok[0].replace('_', ' ')})"
+
+
+# ------------------------------------------------------------------ arms
+
+LABEL = {"whittle": "Whittle ternary 9B"}
+
+
+def bench_arms(ctx):
+    """name, family, model file, tg_bench_std kind, setting suffix, engine text, TTFT setting."""
+    eng = ctx["engine"]
+    arms = [("whittle", "whittle", ctx["model"], "whittle", "", f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache", eng)]
+    if ctx["full"] and ctx["model"]:
+        arms.append(("whittle_q8", "whittle", ctx["model"], "whittle", ", 8-bit KV cache",
+                     f"Whittle tg_cli, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)", f"{eng}, 8-bit KV cache"))
+    return [x for x in arms if x[1] in ctx["families"] and x[2]]
+
+
+def served_arms(ctx):
+    """name, family, model file, server command, MTP drafts, engine text."""
+    tg, eng = str(ctx["bin_dir"] / "tg_server"), ctx["engine"]
+    m = str(ctx["model"])
+    arms = [] if not ctx["model"] else [(f"whittle_{'mtp%d' % k if k else 'plain'}", "whittle", ctx["model"],
+             [tg, m, "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k)], k,
+             f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else ""))
+            for k in (0, 1, 2)]
+    return [x for x in arms if x[1] in ctx["families"]]
+
+
+def gpu_budget():
+    """Bytes the GPU may keep resident (Metal's recommendedMaxWorkingSetSize); macOS's default is about
+    two thirds of RAM up to 36 GB and three quarters above, which is the fallback without swift."""
+    p = subprocess.run(["swift", "-e", "import Metal; print(MTLCreateSystemDefaultDevice()!.recommendedMaxWorkingSetSize)"],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode == 0 and p.stdout.strip().isdigit():
+        return int(p.stdout.strip())
+    mem = int(sh("sysctl", "-n", "hw.memsize"))
+    return int(mem * (0.75 if mem > 36 * 2**30 else 0.67))
+
+
+def fits(path, budget, headroom=1.5 * 2**30):
+    """A model fits if its weights plus ~1.5 GB (a 32k f16 KV cache and compute buffers) are under
+    the GPU budget; otherwise it would page and its numbers would measure the SSD."""
+    need = Path(path).stat().st_size + headroom
+    return need <= budget, need
+
+
+# ------------------------------------------------------------------ served
+
+# The module the "copy" prompt asks the model to edit and return: mostly copying, MTP's best case.
+COPY_SRC = (HERE / "copy_prompt_input.py").read_text()
+PROMPTS = [
+    ("code", "Write a Python function that parses an ISO-8601 duration string such as P3DT4H12M into total "
+             "seconds, with tests.", True),
+    ("arith", "A train leaves at 9:40 and travels 214 km at 83 km/h, then 96 km at 64 km/h after a 12 minute "
+              "stop. When does it arrive? Show your reasoning.", True),
+    ("prose", "Write a short essay on why coastal towns in northern Europe developed distinctive "
+              "architecture.", True),
+    ("copy", "Return this Python module unchanged except: rename the function parse_rows to read_rows "
+             "everywhere and add type hints to every function signature. Output only the code.\n\n" + COPY_SRC,
+     False),
+]
+SAMPLERS = [("greedy", {"temperature": 0.0}), ("T0.6", {"temperature": 0.6, "top_p": 0.95, "top_k": 20}),
+            ("T1.0", {"temperature": 1.0, "top_p": 0.95, "top_k": 20})]
+N_SERVED = 512
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def request(url, prompt, think, samp, power):
+    # tg_server's demo behaviour off
+    body = dict(model="m", messages=[{"role": "user", "content": prompt}], max_tokens=N_SERVED, stream=True,
+                ignore_eos=True, seed=7, stream_options={"include_usage": True},
+                chat_template_kwargs={"enable_thinking": think}, **samp,
+                builtin_tools=[], no_tools_system="", system_prompt="", loop_restarts=0, loop_line_repeats=0,
+                answer_repeat_window=0, penalty_protect=0)
+    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    t0 = time.time()
+    first = last = None
+    chunks, usage, timings = 0, None, None
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        for line in r:
+            line = line.decode().strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
+                continue
+            d = json.loads(line[5:])
+            usage = d.get("usage") or usage
+            timings = d.get("timings") or timings
+            for c in d.get("choices", []):
+                delta = c.get("delta", {})
+                if delta.get("content") or delta.get("reasoning_content"):
+                    now = time.time()
+                    first = first or now
+                    last = now
+                    chunks += 1
+    n = (usage or {}).get("completion_tokens") or chunks
+    out = {"ttft": first - t0, "tps": (n - 1) / (last - first) if last > first else None, "n": n,
+           "drafts": (timings or {}).get("draft_n"), "accepted": (timings or {}).get("draft_n_accepted")}
+    w = [x[1] for x in power.window(first, last)] if power else []
+    if w and out["tps"]:
+        out["all_w"] = statistics.mean(w)
+        out["mwh_per_tok"] = out["all_w"] / out["tps"] / 3.6
+    return out
+
+
+def served(arms, out, power, budget):
+    res = {}
+    for name, fam, path, cmd, k, engine in arms:
+        ok, need = fits(path, budget)
+        if not ok:
+            res[name] = {"family": fam, "skipped": f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use "
+                                                  f"{budget / 2**30:.1f} GB"}
+            log(f"served {name}: {res[name]['skipped']}")
+            continue
+        bs.cool()
+        hot = max((x[3] for x in power.samples[-5:]), default=0) >= bs.COOL_C
+        base = bs.idle(power)
+        busy = base["w"] > IDLE_MAX_W
+        if busy or hot:
+            log(f"served {name}: the Mac is busy (idle {base['w']:.2f} W, GPU {'hot' if hot else 'cool'}); "
+                "measuring anyway, flagged BUSY")
+        port = free_port()
+        logf = open(out / f"server_{name}.log", "w")
+        srv = subprocess.Popen([*cmd, "--port", str(port)], stdout=logf, stderr=subprocess.STDOUT)
+        url = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(600):
+                try:
+                    urllib.request.urlopen(url + "/health", timeout=2)
+                    break
+                except OSError:
+                    if srv.poll() is not None:
+                        raise RuntimeError(f"{Path(cmd[0]).name} exited; see {out / f'server_{name}.log'}")
+                    time.sleep(1)
+            request(url, PROMPTS[0][1], True, SAMPLERS[0][1], None)  # warm-up
+            runs = []
+            for pname, prompt, think in PROMPTS:
+                for sname, samp in SAMPLERS:
+                    r = request(url, prompt, think, samp, power)
+                    r.update(prompt=pname, sampler=sname)
+                    runs.append(r)
+                    pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok']:.4f} mWh/tok" if "all_w" in r else ""
+                    log(f"served {name} {pname} {sname}: {r['tps']:.1f} tok/s, ttft {r['ttft']:.3f}s{pw}")
+            a = res[name] = {"family": fam, "mtp": k, "engine": engine, "runs": runs, "idle": base, "busy": busy or hot,
+                             "tps": statistics.mean(r["tps"] for r in runs),
+                             "ttft_s": statistics.median(r["ttft"] for r in runs)}
+            e = [r for r in runs if "all_w" in r]
+            if e:
+                a["all_w"] = statistics.mean(r["all_w"] for r in e)
+                a["mwh_per_tok"] = statistics.mean(r["mwh_per_tok"] for r in e)
+            if k:
+                a["accepted"] = f"{sum(r['accepted'] or 0 for r in runs)} of {sum(r['drafts'] or 0 for r in runs)}"
+        finally:
+            srv.terminate()
+            srv.wait()
+            logf.close()
+    return res
+
+
+# ------------------------------------------------------------------ main
+
+
+def latest_out(device, smoke=False):
+    """The newest device_bench_<device>_* directory here, for the optional scripts to add to. Smoke runs
+    have their own (..._smoke)."""
+    c = sorted((d for d in Path(".").glob(f"device_bench_{device.replace(' ', '_')}_*")
+                if d.name.endswith("_smoke") == smoke), key=lambda d: d.stat().st_mtime)
+    return c[-1] if c else None
+
+
+def main(families=("whittle",), prog=None):
+    families = set(families)
+    ap = argparse.ArgumentParser(prog=prog, description=__doc__.split("\n\n")[0])
+    if "whittle" in families:
+        ap.add_argument("--model", required=True, help="the .whittlebin")
+        ap.add_argument("--make-ref", action="store_true", help="write this Mac's parity as the reference")
+    ap.add_argument("--bin-dir", default=str(REPO), help="where tg_cli and tg_server are (default: repo root)")
+    ap.add_argument("--out", help="result directory (default: device_bench_<Mac>_<date>, with --smoke ..._smoke; an existing one is added to)")
+    steps = "parity,served,bench" if "whittle" in families else "served,bench"
+    ap.add_argument("--only", default=steps, help=f"comma list of {steps}")
+    ap.add_argument("--full", action="store_true", help="bench with the MLPerf pairs, 64k depth, 16k/32k TTFT "
+                                                        "(and Whittle with an 8-bit KV cache); several hours")
+    ap.add_argument("--allow-battery", action="store_true", help="run on battery (numbers flagged)")
+    ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
+                                                         "only, no cool-down waits (minutes)")
+    a = ap.parse_args()
+    if a.smoke:
+        global PROMPTS, SAMPLERS, N_SERVED
+        PROMPTS, SAMPLERS, N_SERVED = PROMPTS[:1], SAMPLERS[:1], 64
+        bs.COOL_MAX_S, bs.IDLE_S = 0, 2
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        sys.exit("needs an Apple-silicon Mac")
+    only = set(filter(None, a.only.split(",")))
+    bin_dir = Path(a.bin_dir).resolve()
+    model = Path(a.model).resolve() if "whittle" in families else None
+    if model:
+        for b in ("tg_cli", "tg_server"):
+            if not (bin_dir / b).exists():
+                sys.exit(f"{bin_dir / b} not found: run make tg in {REPO}")
+    if only & {"bench", "served"}:
+        if not shutil.which("macmon"):
+            sys.exit("macmon not found: brew install macmon")
+        if not on_mains() and not a.allow_battery:
+            sys.exit(f"on battery ({bs.power_source()}): plug in (or --allow-battery)")
+    files = {}
+    m = machine()
+    budget = gpu_budget()
+    m["gpu_budget_gb"] = budget / 2**30
+    if a.out:
+        out = Path(a.out)
+    elif "whittle" not in families and latest_out(m["device"], a.smoke):
+        out = latest_out(m["device"], a.smoke)
+    else:
+        out = Path(f"device_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}" + ("_smoke" if a.smoke else ""))
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "device_bench.json"
+    res = json.loads(path.read_text()) if path.exists() else {}
+    if res and res.get("machine", {}).get("device") != m["device"]:
+        sys.exit(f"{path} is from a {res['machine']['device']}, this is a {m['device']}: pass a new --out")
+    log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB (GPU may use "
+        f"{m['gpu_budget_gb']:.1f}), macOS {m['os']}; {m['power']}" + (f"; adding to {out}" if res else ""))
+    res.setdefault("machine", m)
+    res.setdefault("date", str(datetime.date.today()))
+    res.setdefault("engine", engine_rev(bin_dir))
+    res.setdefault("files", {})
+    res["files"].update({k: {"file": v.name, "gb": v.stat().st_size / 1e9} for k, v in files.items()})
+    run = {"script": prog or "tg_device_bench.py", "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+           "power": m["power"], "smoke": a.smoke}
+    res.setdefault("runs", []).append(run)
+    if model:
+        log("hashing the model ...")
+        res["engine"] = engine_rev(bin_dir)
+        res["model"] = {"file": model.name, "sha256": sha256(model)}
+        res["files"]["whittle"] = {"file": model.name, "gb": model.stat().st_size / 1e9}
+    ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families}
+
+    def save():
+        path.write_text(json.dumps(res, indent=1, default=str))
+
+    save()
+    if model and "parity" in only:
+        ref_path = HERE / "refs" / f"{res['model']['sha256'][:12]}.json"
+        res["parity"] = parity(bin_dir, model, out)
+        if a.make_ref:
+            log("the reference's fallback path (WHITTLE_TG_MM=0, as on an M1-M4) ...")
+            res["parity_fallback"] = parity(bin_dir, model, out, env={"WHITTLE_TG_MM": "0"})
+            keep = ("machine", "engine", "model", "date", "parity", "parity_fallback")
+            ref_path.write_text(json.dumps({k: res[k] for k in keep}, indent=1))
+            log(f"wrote the reference {ref_path}")
+        ref = json.loads(ref_path.read_text()) if ref_path.exists() else None
+        if not ref:
+            log(f"no reference for this model ({ref_path.name}): parity within this Mac only")
+        res["parity_verdict"] = compare(res["parity"], ref)
+        res["parity_verdict"]["result"] = verdict(res["parity_verdict"])
+        log(f"parity details: {json.dumps(res['parity_verdict'], indent=1)}")
+        log(f"parity: {res['parity_verdict']['result']}")
+        save()
+    if model:
+        res["mtp_default"] = mtp_default(bin_dir, model)
+    if "served" in only:
+        power = bs.POWER = bs.Power()
+        try:
+            res.setdefault("served", {}).update(served(served_arms(ctx), out, power, budget))
+        finally:
+            power.close()
+        save()
+    if "bench" in only:
+        b = res.setdefault("bench", {})
+        for k in ("arms", "meta", "skipped", "when"):
+            b.setdefault(k, {})
+        arms = []
+        for arm in bench_arms(ctx):
+            name, fam, p, kind, *_ = arm
+            ok, need = fits(p, budget)
+            if not ok:
+                b["skipped"][name] = f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use {budget / 2**30:.1f} GB"
+                log(f"bench {name}: {b['skipped'][name]}")
+                continue
+            arms.append(arm)
+        if arms:
+            bdir = out / f"bench_std_{'_'.join(sorted(families))}"
+            cmd = [sys.executable, str(TOOLS / "tg_bench_std.py"), "--rounds", "1", "--out", str(bdir)]
+            for name, fam, p, kind, *_ in arms:
+                binp = bin_dir / "tg_cli"
+                extra = ":WHITTLE_KV=q8" if name == "whittle_q8" else ""
+                cmd += ["--arm", f"{name}={kind}:{binp}:{p}{extra}"]
+            if a.smoke:
+                cmd += ["--quick", "--skip", "mlperf,qcom,depth,energy"]
+            elif not a.full:
+                cmd += ["--quick", "--skip", "mlperf"]
+            subprocess.run(cmd, check=True)
+            raw = json.loads((bdir / "bench_std.json").read_text())
+            for name, fam, p, kind, suf, engine, ttft_set in arms:
+                b["arms"][name] = raw["rounds"][0][name]
+                b["meta"][name] = [fam, str(p), kind, suf, engine, ttft_set]
+                b["when"][name] = run["when"]
+                b["skipped"].pop(name, None)
+        save()
+    run["power_after"] = bs.power_source()
+    save()
+    clean = all(r["power"].startswith("AC Power") and r.get("power_after", "AC Power").startswith("AC Power")
+                and not r.get("smoke") for r in res["runs"])
+    if only & {"bench", "served"} and not clean:
+        log("a run was on battery or a smoke run: treat these numbers as a check only")
+    text = summary(res)
+    (out / "summary.md").write_text(text)
+    print(text)
+    log(f"wrote {path} and {out / 'summary.md'}; send the whole {out} directory back")
+
+
+def mtp_default(bin_dir, model):
+    """The draft count the engine picks on this GPU: tg_server's start-up line with no MTP flags."""
+    srv = subprocess.Popen([str(bin_dir / "tg_server"), str(model), "--port", str(free_port()), "--ctx", "512"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for line in srv.stdout:
+            mm = re.search(r"MTP greedy (\d+) / sampled (\d+)", line)
+            if mm:
+                return int(mm.group(1))
+    finally:
+        srv.terminate()
+        srv.wait()
+    return None
+
+
+def summary(res):
+    """The launch comparison as markdown: served short requests (the headline), then the bench."""
+    m = res["machine"]
+    title = "Whittle ternary 9B"
+    L = [f"# {title} on the {m['device']}", "",
+         f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB (GPU may use {m['gpu_budget_gb']:.1f} GB), "
+         f"macOS {m['os']}; {m['power']}. Engine {res['engine']}, "
+         f"{res['date']}. Whittle's MTP default on this GPU: {res.get('mtp_default')} draft(s).", ""]
+    if res.get("runs"):
+        L += ["Runs: " + "; ".join(f"{r['script']} {r['when']} ({r['power']})" for r in res["runs"]) + ".", ""]
+    v = res.get("parity_verdict")
+    if v:
+        L.append(f"**Parity: {v.get('result') or verdict(v)}.** MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in v["mtp_lossless"].items()) + ".")
+        r = v["vs_ref"]
+        for p in ("default_path", "fallback_path"):
+            if r and r.get(p):
+                x = r[p]
+                same = sum(s == "identical" for s in x["generations"].values())
+                L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: logits {x['logits']}, "
+                         f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.")
+        L.append("")
+    s = res.get("served") or {}
+    if s:
+        n = max((len(a.get("runs") or []) for a in s.values()), default=0)
+        L += [f"## Served, short requests ({len(PROMPTS)} prompts x {len(SAMPLERS)} samplers, {N_SERVED} tokens; "
+              f"mean of {n})", "",
+              "| Arm | Decode tok/s | TTFT (median) | Chip W | Tokens per joule | Drafts accepted |", "|---|---|---|---|---|---|"]
+        for name, a in s.items():
+            if a.get("skipped"):
+                L.append(f"| {name} | {a['skipped']} | | | | |")
+                continue
+            tpj = f"{1 / (a['mwh_per_tok'] * 3.6):.2f}" if "mwh_per_tok" in a else "-"
+            busy = " (BUSY: re-run)" if a.get("busy") else ""
+            L.append(f"| {name}{busy} | {a['tps']:.1f} | {a['ttft_s']:.2f} s | {a.get('all_w', float('nan')):.1f} | "
+                     f"{tpj} | {a.get('accepted', '')} |")
+        L.append("")
+        L.append("")
+    b = res.get("bench") or {}
+    if b.get("arms") or b.get("skipped"):
+        L += ["## Bench (tg_bench_std, one round, greedy, random-token prompts)", "",
+              "| Arm | File | tg128 | pp512 | TTFT 4k prompt | Decode 4k / 16k / 32k | Energy, 1,024-token decode |",
+              "|---|---|---|---|---|---|---|"]
+        for name, (fam, p, *_) in b["meta"].items():
+            x = b["arms"].get(name, {})
+            dd = x.get("decode_at_depth") or {}
+            depth = " / ".join(f"{dd[k]:.1f}" if k in dd else "-" for k in ("4096", "16384", "32768"))
+            t4 = (x.get("ttft_s") or {}).get("4096")
+            en = x.get("energy")
+            L.append(f"| {name} | {Path(p).stat().st_size / 1e9:.2f} GB | {x.get('tg128', float('nan')):.1f} | "
+                     f"{x.get('pp512', float('nan')):.0f} | {f'{t4:.2f} s' if t4 else '-'} | {depth} | "
+                     + (f"{en['mwh_per_tok_total']:.4f} mWh/tok" + (" (busy)" if en['idle_w'] > IDLE_MAX_W else "") if en else "-") + " |")
+        for name, why in (b.get("skipped") or {}).items():
+            L.append(f"| {name} | {why} | | | | | |")
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
+if __name__ == "__main__":
+    main()

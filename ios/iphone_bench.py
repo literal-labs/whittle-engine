@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Measure Whittle on a tester's iPhone in one command (after ios/iphone_setup.sh).
+
+    python3 ios/iphone_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin
+    python3 ios/iphone_bench.py --model ... --smoke                 # parity only, ~5 min, battery fine
+    python3 ios/iphone_bench.py --model ... --battery-wh 16.56      # also energy a token (phone unplugged)
+
+It finds the one iPhone plugged in (or on the same Wi-Fi once paired), builds and installs the
+WhittleBench app with your Apple developer team, copies the model(s) to the phone if they are not
+there already, then runs, every timed job from iOS's nominal thermal state:
+  1. parity: Whittle's output on this phone against the reference Mac's, bit for bit
+  2. Whittle's own bench (decode, prefill, time to first token, decode at 4k) and chat prompts
+     with MTP 0/1/2
+  3. the per-stage decode profile
+  4. with --battery-wh and the phone unplugged: energy a token (whole phone, Instruments)
+Everything lands in iphone_bench_<phone>_<date>/ in this repo; send that folder back.
+
+It drives ios/ios_bench.py, which has every option for doing these steps by hand.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+ROOT = Path(os.environ.get("WHITTLE_BENCH_DIR", Path.home() / "whittle-bench"))
+
+
+def team_id():
+    t = os.environ.get("WHITTLE_DEVELOPMENT_TEAM")
+    if t:
+        return t
+    pem = subprocess.run(["security", "find-certificate", "-a", "-c", "Apple Development", "-p"],
+                         capture_output=True, text=True).stdout
+    for block in pem.split("-----END CERTIFICATE-----"):
+        if "BEGIN CERTIFICATE" not in block:
+            continue
+        subj = subprocess.run(["openssl", "x509", "-noout", "-subject"], input=block + "-----END CERTIFICATE-----\n",
+                              capture_output=True, text=True).stdout
+        for part in subj.replace("/", ",").split(","):
+            k, _, v = part.strip().partition("=")
+            if k.strip() == "OU" and len(v.strip()) == 10:
+                return v.strip()
+    sys.exit("No Apple developer team found. Run ios/iphone_setup.sh first (it explains how to sign in to Xcode).")
+
+
+def remote_size(ib, dev, name):
+    """Size in bytes of Documents/<name> in the app's container, or None."""
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        p = ib.devicectl("device", "info", "files", "--device", dev, "--domain-type", "appDataContainer",
+                         "--domain-identifier", ib.BUNDLE, "--subdirectory", "Documents", "--quiet",
+                         "--json-output", f.name, check=False)
+        if p.returncode:
+            return None
+        stack = [json.load(open(f.name))]
+    while stack:  # devicectl nests file entries; find ours wherever it is
+        o = stack.pop()
+        if isinstance(o, dict):
+            if (o.get("name") == name or o.get("relativePath") == name) and "metadata" in o:
+                return o["metadata"].get("size")
+            stack.extend(o.values())
+        elif isinstance(o, list):
+            stack.extend(o)
+    return None
+
+
+def file_sha(path):
+    """sha256 of a local file, cached by size and mtime (2.5 GB takes a few seconds)."""
+    st = path.stat()
+    cache = Path(tempfile.gettempdir()) / f"whittle-sha-{st.st_size}-{int(st.st_mtime)}-{path.name}"
+    if cache.exists():
+        return cache.read_text()
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 24):
+            h.update(b)
+    cache.write_text(h.hexdigest())
+    return h.hexdigest()
+
+
+def on_phone(ib, dev, local, name):
+    """Whether Documents/<name> on the phone is this file: the same size, and the checksum the last
+    copy left beside it matches (two model files can be the same size, e.g. a renamed header)."""
+    if remote_size(ib, dev, name) != local.stat().st_size:
+        return False
+    with tempfile.TemporaryDirectory() as t:
+        got = Path(t) / "sum"
+        return ib.pull(dev, f"Documents/{name}.sha256", got) and got.exists() and got.read_text().strip() == file_sha(local)
+
+
+def step(title, args, env):
+    print(f"\n== {title}", flush=True)
+    r = subprocess.run([sys.executable, str(HERE / "ios_bench.py"), *args], env=env)
+    if r.returncode:
+        print(f"   ({title} ended with exit code {r.returncode}; the folder keeps whatever it measured)", flush=True)
+    return r.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default=str(next(iter(sorted(ROOT.glob("models/*.whittlebin"))), ROOT / "models/whittle-9b.whittlebin")))
+    ap.add_argument("--smoke", action="store_true", help="parity only (about 5 min; battery is fine)")
+    ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for energy (phone unplugged)")
+    ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
+    ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
+    a = ap.parse_args()
+
+    model = Path(a.model).expanduser()
+    if not model.exists():
+        sys.exit(f"{model} not found: put the Whittle model from the team there, or pass --model")
+    team = team_id()
+    env = dict(os.environ, WHITTLE_DEVELOPMENT_TEAM=team, WHITTLE_BUNDLE_ID=f"com.whittle.bench.{team.lower()}")
+    os.environ.update(env)
+    sys.path[:0] = [str(HERE), str(REPO / "tools/device_bench")]
+    import ios_bench as ib  # after WHITTLE_BUNDLE_ID is set: it reads it at import
+
+    subprocess.Popen(["caffeinate", "-is", "-w", str(os.getpid())])  # keep the Mac awake while this runs
+    dev = a.device or ib.find_iphone()
+    info = ib.device_info(dev)
+    print(f"{info['device']} ({info['product']}), iOS {info['os']}; team {team}; app {env['WHITTLE_BUNDLE_ID']}")
+
+    if not a.skip_build:
+        print("\n== building and installing the WhittleBench app (a few minutes the first time)", flush=True)
+        try:
+            ib.build(dev)
+        except SystemExit as e:
+            sys.exit(f"{e}\nIf it says the device is not ready: enable Developer Mode on the iPhone (Settings > Privacy & "
+                     "Security > Developer Mode), restart it, then run this again.")
+    for local, name in [(model, "model.whittlebin")]:
+        if on_phone(ib, dev, local, name):
+            print(f"   {local.name} is already on the phone")
+            continue
+        print(f"\n== copying {local.name} ({local.stat().st_size / 1e9:.1f} GB) to the phone (a few minutes)", flush=True)
+        ib.push(dev, local, f"Documents/{name}")
+        with tempfile.TemporaryDirectory() as t:  # what is on the phone now, for the next run's check
+            (Path(t) / "sum").write_text(file_sha(local))
+            ib.push(dev, Path(t) / "sum", f"Documents/{name}.sha256")
+
+    out = REPO / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
+    common = ["--model", str(model), "--device", dev, "--out", str(out)]
+    print(f"\nResults go to {out}. Keep the phone unlocked, still, and away from heat; "
+          "don't use it until this finishes.", flush=True)
+    if step("parity (bit for bit against the reference Mac)", [*common, "--only", "parity"], env) and a.smoke:
+        sys.exit(1)
+    if not a.smoke:
+        step("Whittle's bench", [*common, "--only", "bench"], env)
+        step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
+        step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
+        if a.battery_wh:
+            step("energy a token (the phone must be unplugged)",
+                 [*common, "--only", "energy", "--battery-wh", str(a.battery_wh)], env)
+    print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result)")
+
+
+if __name__ == "__main__":
+    main()

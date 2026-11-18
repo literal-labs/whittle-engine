@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Whittle on an attached iPhone: the Mac device bench's parity check and measures, run by the
+same tg_cli (compiled into WhittleBench as its `cli` protocol), one app launch per job.
+
+  ios/ios_bench.py --build --push-model whittle-9b.whittlebin --model whittle-9b.whittlebin
+  ios/ios_bench.py --model whittle-9b.whittlebin                      # later runs
+  ios/ios_bench.py --model ... --only parity                           # ~5 min
+  ios/ios_bench.py --model ... --only bench,gen --pause 30
+
+--model is the Mac's copy of the file on the phone: its sha256 picks the reference
+(tools/device_bench/refs/) and labels the results. WHITTLE_DEVELOPMENT_TEAM (your Apple team id)
+is needed with --build; see ios/README.md.
+
+Steps (--only picks a subset):
+- parity: the device bench's three greedy generations with MTP off and 2 drafts, and every
+  position's logits over a fixed text, against the M5 reference. PASS if MTP 2 is lossless and one
+  of the reference's paths (M5 default, or the M1-M4 fallback) matches bit for bit.
+- bench: tg_bench_std's Whittle measures through tg_cli --time: tg128, pp512, time to first token
+  for 128-4,096-token prompts, decode after a 4k context.
+- profile: GPU ms per decode stage (FFN, DeltaNet, attention, head) at depth 0 and 4k, from the
+  engine's WHITTLE_TG_PROFILE mode.
+- gen: the device bench's four chat prompts x greedy/T 0.6/T 1.0, 512 new tokens, MTP off/1/2.
+  tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
+  comparable but the setting is "tg_cli generate", not "served".
+- energy (with --battery-wh, phone unplugged): J/token of a decode, from an Instruments Power
+  Profiler recording of the whole phone (display included) around the job.
+
+A phone throttles on a scale of seconds (ios/README.md), so before each timed job this waits for
+iOS's thermal state to read nominal and then --pause seconds more (--settle nominal), or, for a
+phone that will not reach nominal, SECONDS idle and then whatever the state is (--settle
+idle:SECONDS). Each job's thermal state before and after is kept, and tables mark with * any
+measurement that did not start at nominal.
+
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(REPO / "tools" / "device_bench"))
+import tg_device_bench as db  # noqa: E402  PARITY, DUMP_TEXT, PROMPTS, SAMPLERS, compare, verdict
+
+# WhittleBench's app id. Each Apple team needs its own (com.whittle.bench belongs to another team), e.g.
+# WHITTLE_BUNDLE_ID=com.whittle.bench.<your team id, lower case>; --build signs the app with it.
+BUNDLE = os.environ.get("WHITTLE_BUNDLE_ID", "com.whittle.bench")
+STEPS = "parity,bench,gen,profile"  # plus energy (with --battery-wh)
+TTFT_P = (128, 512, 1024, 4096)
+LONG = True  # --short drops the 4,096-token jobs (TTFT 4096, decode at 4k, the 4k profile)
+
+
+def ttft_p():
+    return tuple(P for P in TTFT_P if LONG or P < 4096)
+
+
+def log(m):
+    print(m, file=sys.stderr, flush=True)
+
+
+def devicectl(*args, check=True, timeout=None):
+    p = subprocess.run(["xcrun", "devicectl", *args], capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode:
+        raise RuntimeError(f"devicectl {' '.join(args[:3])}: {p.stderr[-1500:] or p.stdout[-1500:]}")
+    return p
+
+
+def find_iphone():
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        devicectl("list", "devices", "--quiet", "--json-output", f.name)
+        devs = json.load(open(f.name))["result"]["devices"]
+    phones = [d for d in devs if str(d.get("hardwareProperties", {}).get("productType", "")).startswith("iPhone")
+              and d.get("hardwareProperties", {}).get("reality") == "physical"]
+    if len(phones) != 1:
+        sys.exit(f"found {len(phones)} physical iPhones; pass --device <identifier>")
+    return phones[0]["identifier"]
+
+
+def installed_rev():
+    f = HERE / "build" / "engine_rev.txt"
+    return f.read_text().strip() if f.exists() else f"unknown (tree at {db.engine_rev(REPO)})"
+
+
+def device_info(dev):
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        devicectl("device", "info", "details", "--device", dev, "--quiet", "--json-output", f.name)
+        r = json.load(open(f.name))["result"]
+    hw, dp = r.get("hardwareProperties", {}), r.get("deviceProperties", {})
+    return {"device": hw.get("marketingName"), "product": hw.get("productType"), "os": dp.get("osVersionNumber"),
+            "os_build": dp.get("osBuildUpdate")}
+
+
+
+def build(dev):
+    team = os.environ.get("WHITTLE_DEVELOPMENT_TEAM")
+    if not team:
+        sys.exit("--build needs WHITTLE_DEVELOPMENT_TEAM (your Apple team id; see ios/README.md)")
+    subprocess.run(["make", "-C", str(REPO), "ios"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["xcodegen", "generate"], cwd=HERE, check=True, stdout=subprocess.DEVNULL)
+    p = subprocess.run(["xcodebuild", "-project", "WhittleBench.xcodeproj", "-scheme", "WhittleBench",
+                        "-configuration", "Release", "-destination", f"id={dev}", "-derivedDataPath", "build",
+                        "-allowProvisioningUpdates", f"PRODUCT_BUNDLE_IDENTIFIER={BUNDLE}",
+                        "build"], cwd=HERE, capture_output=True, text=True)
+    if p.returncode:
+        sys.exit("xcodebuild failed:\n" + "\n".join(l for l in p.stdout.splitlines() if "error" in l)[-3000:])
+    devicectl("device", "install", "app", "--device", dev, str(HERE / "build/Build/Products/Release-iphoneos/WhittleBench.app"))
+    (HERE / "build" / "engine_rev.txt").write_text(db.engine_rev(REPO))  # what the installed app was built from
+    log("built and installed WhittleBench")
+
+
+def push(dev, src, dst):
+    devicectl("device", "copy", "to", "--device", dev, "--domain-type", "appDataContainer",
+              "--domain-identifier", BUNDLE, "--source", str(src), "--destination", dst)
+
+
+def pull(dev, src, dst):
+    p = devicectl("device", "copy", "from", "--device", dev, "--domain-type", "appDataContainer",
+                  "--domain-identifier", BUNDLE, "--source", src, "--destination", str(dst), check=False)
+    return p.returncode == 0
+
+
+def launch(dev, env):
+    """Start WhittleBench with env and return at once. Results come back as files tagged with
+    WHITTLE_NONCE: a --console launch often misses the app's exit (and the output of one that exits
+    at once), so the driver polls for the file instead."""
+    t0, told = time.time(), False
+    while True:
+        try:
+            devicectl("device", "process", "launch", "--device", dev, "--terminate-existing", "-e", json.dumps(env), BUNDLE)
+            return
+        except RuntimeError as e:
+            # iOS will not open an app on a locked phone; wait for someone to unlock it rather than lose the run
+            if "Locked" not in str(e) or time.time() - t0 > MAX_WAIT_S:
+                raise
+            if not told:
+                log("  the phone is locked: unlock it (and set Settings > Display & Brightness > Auto-Lock to Never); waiting")
+                told = True
+            time.sleep(30)
+
+
+def app_running(dev):
+    try:
+        return "WhittleBench.app/" in devicectl("device", "info", "processes", "--device", dev, timeout=60).stdout
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return True  # can't tell: keep waiting
+
+
+def wait_file(dev, remote, n, timeout, every=3.0):
+    """Poll for Documents/<remote> whose first token (or "nonce" field) is n; return its text.
+    Gives up early once the app has been gone for two checks in a row without writing it (killed by
+    iOS: locked or backgrounded mid-job, or out of memory), rather than waiting out the timeout."""
+    t0, gone, last_check = time.time(), 0, time.time()
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / Path(remote).name
+        while time.time() < t0 + timeout:
+            time.sleep(every)
+            if time.time() - last_check > 30:
+                last_check = time.time()
+                gone = 0 if app_running(dev) else gone + 1
+                if gone >= 2 and not pull(dev, f"Documents/{remote}", f):
+                    return None
+            if pull(dev, f"Documents/{remote}", f):
+                t = f.read_text(errors="replace")
+                try:
+                    tag = json.loads(t).get("nonce") if t.lstrip().startswith("{") else t.split()[0]
+                except (ValueError, IndexError):
+                    tag = None
+                if tag == n:
+                    return t
+    return None
+
+
+def nonce():
+    return f"{os.getpid()}-{time.time_ns()}"
+
+
+def thermal(dev):
+    for _ in range(3):
+        n = nonce()
+        launch(dev, {"WHITTLE_PROTOCOL": "thermal", "WHITTLE_NONCE": n})
+        t = wait_file(dev, "out/thermal.txt", n, 30, every=1.0)
+        if t:
+            return t.split()[1]
+    return "unknown"
+
+
+MAX_WAIT_S = 3600
+SETTLE = "nominal"  # or "idle:SECONDS" (--settle)
+
+
+class SettleTimeout(RuntimeError):
+    pass
+
+
+def settle(dev, pause):
+    """Before a timed job. --settle nominal: wait for iOS's nominal thermal state, then pause seconds
+    more (the GPU's power budget refills in well under half a minute); a phone that stays warmer than
+    nominal is an error, not a number. --settle idle:SECONDS: SECONDS with nothing launched, then
+    run whatever the state is (the job's thermal_start records it, and tables mark it)."""
+    if SETTLE.startswith("idle:"):
+        time.sleep(float(SETTLE[5:]))
+        return None
+    t0 = time.time()
+    while (st := thermal(dev)) != "nominal":
+        if time.time() - t0 > MAX_WAIT_S:
+            raise SettleTimeout(f"thermal state still {st} after {MAX_WAIT_S:.0f} s: unplug the charger or let it cool")
+        log(f"  thermal {st}: waiting")
+        time.sleep(60)
+    time.sleep(pause)
+    return st
+
+
+def mark(thermal):
+    """'*' if a measurement did not start at nominal (thermal is [start, end])."""
+    return "" if thermal and thermal[0] == "nominal" else "*"
+
+
+def footnote():
+    return (f"\\* did not start at iOS's nominal thermal state (settle rule {SETTLE}); the job's own record "
+            "has its state before and after.")
+
+
+class Phone:
+    def __init__(self, dev, out, pause, env):
+        self.dev, self.out, self.pause, self.env, self.n = dev, out, pause, env, 0
+        (out / "jobs").mkdir(parents=True, exist_ok=True)
+
+    def run(self, name, args, env=None, timed=True, timeout=1800):
+        """tg_cli <model> --metal ARGS on the phone; returns (stdout, stderr, info)."""
+        if timed:
+            settle(self.dev, self.pause)
+        self.n += 1
+        job = f"{self.n:03d}_{name}"
+        a = self.out / "jobs" / f"{job}.args"
+        a.write_bytes(b"\0".join(s.encode() for s in ["@model", "--metal", *args]))
+        push(self.dev, a, f"Documents/jobs/{job}.args")
+        for attempt in (1, 2):
+            n = nonce()
+            launch(self.dev, {**self.env, **(env or {}), "WHITTLE_PROTOCOL": "cli", "WHITTLE_JOB": job, "WHITTLE_NONCE": n})
+            info = wait_file(self.dev, f"out/{job}.info.json", n, timeout, every=5.0 if timed else 1.0)
+            if info is not None or attempt == 2:
+                break
+            # seen once: a job that started (its .out existed) and never finished, while the same job
+            # ran fine later; most likely the phone locked or the app was backgrounded mid-run
+            log(f"  {job}: no result (app killed or hung?); retrying once")
+            if timed:
+                settle(self.dev, self.pause)
+        res = {}
+        for ext in ("out", "err"):
+            dst = self.out / "jobs" / f"{job}.{ext}"
+            res[ext] = dst.read_text(errors="replace") if pull(self.dev, f"Documents/out/{job}.{ext}", dst) else ""
+        if info is None:
+            raise RuntimeError(f"{job}: no result in {timeout} s (crashed, or killed for memory?)\n{res['err'][-1500:]}")
+        (self.out / "jobs" / f"{job}.info.json").write_text(info)
+        info = json.loads(info)
+        if info.get("rc") != 0:
+            raise RuntimeError(f"{job}: rc {info.get('rc')}\n{res['err'][-1500:]}")
+        return res["out"], res["err"], info
+
+
+def last_json(out):
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def tg_stats(err):
+    """tg_cli's "[tg] prompt ..." stderr line after a generation, parsed."""
+    line = next(l for l in err.splitlines() if l.startswith("[tg] prompt"))
+    f = line.replace("|", " ").replace(",", " ").split()
+    return {"line": line[5:], "n_gen": int(f[f.index("generated") - 1]), "tps": float(f[f.index("decode") - 2]),
+            "ttft_s": float(f[f.index("ttft") + 1].rstrip("s")),
+            "drafts": int(f[f.index("drafts") + 1]), "accepted": int(f[f.index("accepted") + 1])}
+
+
+def parity(ph, dev, out):
+    res = {"generations": {}}
+    for name, prompt, think, n in db.PARITY:
+        for k in (0, 2):
+            args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192"]
+            if not think:
+                args.append("--no-think")
+            o, e, _ = ph.run(f"parity_{name}_mtp{k}", args, timed=False)
+            stat = next((l for l in e.splitlines() if l.startswith("[tg] prompt")), "")
+            res["generations"][f"{name}_mtp{k}"] = {"tokens": last_json(o)["tokens"], "stats": stat}
+            log(f"parity {name} mtp {k}: {stat[5:]}")
+    o, _, _ = ph.run("parity_dump", ["-p", db.DUMP_TEXT, "--dump", "@docs/out/logits.f32"], timed=False)
+    dump = out / "logits.f32"
+    if not pull(dev, "Documents/out/logits.f32", dump):
+        raise RuntimeError("could not copy the logits dump back")
+    res["dump"] = {"sha256": db.sha256(dump), "argmax": last_json(o)["ids"], "bytes": dump.stat().st_size}
+    dump.unlink()
+    return res
+
+
+def bench(ph):
+    b = {}
+
+    def t(label, spec, ctx):
+        o, _, info = ph.run(label, ["--time", spec, "--reps", "1", "--ctx", str(ctx)])
+        s = last_json(o)["seconds"]
+        log(f"{label}: {s:.3f} s (thermal {info['thermal_start']} -> {info['thermal_end']})")
+        return s, info
+
+    s, i = t("tg128", "decode:0:128", 160)
+    b["tg128"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]], "battery": i.get("battery_start")}
+    s, i = t("pp512", "prompt:512", 528)
+    b["pp512"] = {"tps": 512 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
+    for P in ttft_p():
+        s, i = t(f"ttft{P}", f"prompt:{P}", P + 16)
+        b[f"ttft{P}"] = {"s": s, "thermal": [i["thermal_start"], i["thermal_end"]]}
+    if LONG:
+        s, i = t("depth4096", "decode:4096:128", 4096 + 160)
+        b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
+    return b
+
+
+def gen(ph, samplers):
+    g = {}
+    for k in (0, 1, 2):
+        runs = []
+        for pname, prompt, think in db.PROMPTS:
+            for sname, smp in samplers:
+                args = ["-p", prompt, "--chat", "-n", str(db.N_SERVED), "--mtp", str(k), "--ctx", "8192",
+                        "--temp", str(smp["temperature"]), "--seed", "1"]
+                if "top_p" in smp:
+                    args += ["--top-p", str(smp["top_p"]), "--top-k", str(smp["top_k"])]
+                if not think:
+                    args.append("--no-think")
+                _, e, info = ph.run(f"gen_mtp{k}_{pname}_{sname}", args)
+                r = {"prompt": pname, "sampler": sname, **tg_stats(e),
+                     "thermal": [info["thermal_start"], info["thermal_end"]], "battery": info.get("battery_start")}
+                runs.append(r)
+                log(f"gen mtp {k} {pname} {sname}: {r['tps']:.1f} tok/s over {r['n_gen']}, ttft {r['ttft_s']:.2f}s "
+                    f"(thermal {info['thermal_start']} -> {info['thermal_end']})")
+        tot = sum(r["n_gen"] for r in runs)
+        g[f"mtp{k}"] = {"runs": runs, "tps_mean": statistics.mean(r["tps"] for r in runs),
+                        "tps_weighted": tot / sum(r["n_gen"] / r["tps"] for r in runs),
+                        "ttft_median_s": statistics.median(r["ttft_s"] for r in runs),
+                        "accepted": f"{sum(r['accepted'] for r in runs)} of {sum(r['drafts'] for r in runs)}"}
+    return g
+
+
+SWEEP_JOBS = {  # name: (tg_cli args, how to read tok/s)
+    "decode": (["--time", "decode:0:256", "--reps", "1", "--ctx", "300"], "time:256"),
+    "decode4k": (["--time", "decode:4096:128", "--reps", "1", "--ctx", "4300"], "time:128"),
+    "pp512": (["--time", "prompt:512", "--reps", "1", "--ctx", "528"], "time:512"),
+    "mtp2": (["-p", None, "--chat", "-n", "256", "--mtp", "2", "--ctx", "8192", "--temp", "0"], "gen"),
+}
+
+
+def profile(ph, depths=(0, 4096), steps=64, skip=16):
+    """GPU ms per decode stage (WHITTLE_TG_PROFILE=1: a command buffer per stage), mean over the
+    last steps - skip steps after a depth-D context."""
+    out = {}
+    for D in depths:
+        o, e, info = ph.run(f"profile_d{D}", ["--time", f"decode:{D}:{steps}", "--reps", "1", "--ctx", str(D + steps + 16)],
+                            env={"WHITTLE_TG_PROFILE": "1"})
+        rows = []
+        for l in e.splitlines():
+            if l.startswith("[tg-prof]"):
+                head, tail = l.split("|", 1)
+                t = tail.split()
+                rows.append({t[i]: float(t[i + 1]) for i in range(0, len(t), 2)} | {"_span": float(head.split()[4])})
+        rows = rows[skip:]
+        out[D] = {k: statistics.mean(r[k] for r in rows) for k in rows[0]}
+        out[D]["_thermal"] = [info["thermal_start"], info["thermal_end"]]
+        log(f"profile depth {D}: " + ", ".join(f"{k} {v:.2f}" for k, v in out[D].items() if not k.startswith("_"))
+            + f" (span {out[D]['_span']:.2f} ms)")
+    return out
+
+
+POWER_LEAD_S = 10  # recording before the job: the phone's idle draw (display on) for comparison
+
+
+def power_samples(trace):
+    """[(unix start, seconds, %/hr of battery charge, display brightness %)] from a Power Profiler
+    trace's SystemPowerLevel table: iOS's sampled whole-phone power, about once a second."""
+    def export(*a):
+        return subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), *a], capture_output=True,
+                              text=True, check=True).stdout
+    t0 = re.search(r"<start-date>(.*?)</start-date>", export("--toc")).group(1)
+    t0 = datetime.datetime.fromisoformat(t0.replace("Z", "+00:00")).timestamp()
+    x = export("--xpath", '/trace-toc/run[@number="1"]/data/table[@schema="SystemPowerLevel"]')
+    seen, rows = {}, []
+    for row in ET.fromstring(x).iter("row"):
+        c = []
+        for e in row:  # a repeated value is written once with an id, then as ref="id"
+            if e.get("ref"):
+                e = seen[e.get("ref")]
+            elif e.get("id"):
+                seen[e.get("id")] = e
+            c.append(e)
+        pct = float(c[2].get("fmt").split("%")[0].replace(",", ""))  # as displayed, e.g. "41.2%/hr"
+        rows.append((t0 + int(c[0].text) / 1e9, int(c[1].text) / 1e9, pct, float(c[3].text or "nan")))
+    return rows
+
+
+def mean_over(samples, a, b, k=2):
+    """Time-weighted mean of column k over the samples' overlap with [a, b] (unix seconds)."""
+    tot = span = 0.0
+    for s in samples:
+        o = min(b, s[0] + s[1]) - max(a, s[0])
+        if o > 0:
+            tot, span = tot + s[k] * o, span + o
+    return tot / span if span else None
+
+
+def energy(ph, out, wh, tokens):
+    """Joules per token of a tokens-long decode (Whittle's tg_cli),
+    from an Instruments Power Profiler recording around each job (xctrace, all processes). iOS samples
+    the whole phone's power (SoC, memory, display at its current brightness, radios) as %/hr of battery
+    charge, about once a second; wh, the battery's capacity in Wh, turns it into watts. It is a battery
+    drain rate, so it reads 0 on external power: the phone must be unplugged. The decode's window is
+    the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
+    figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
+    jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], None)]
+    res = {"battery_wh": wh, "tokens": tokens, "method": "xctrace Power Profiler, SystemPowerLevel (%/hr of battery, ~1 s)",
+           "covers": "whole phone, display on"}
+    (out / "energy").mkdir(exist_ok=True)
+    for side, args, env in jobs:
+        settle(ph.dev, ph.pause)
+        trace = out / "energy" / f"{side}_{datetime.datetime.now():%H%M%S}.trace"
+        rec = subprocess.Popen(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", ph.dev,
+                                "--all-processes", "--time-limit", "30m", "--output", str(trace)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(POWER_LEAD_S)
+        try:
+            o, _, info = ph.run(f"energy_{side}", args, env=env, timed=False)
+            time.sleep(3)
+        finally:
+            rec.send_signal(signal.SIGINT)  # xctrace stops and saves on ^C
+            rec.communicate(timeout=600)
+        sec = last_json(o)["seconds"]
+        smp = power_samples(trace)
+        a, b = info["time_end"] - sec, info["time_end"]
+        pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
+        e = {"seconds": sec, "tps": tokens / sec, "pct_per_hr": pct, "idle_pct_per_hr": idle,
+             "brightness": mean_over(smp, a, b, k=3), "samples": len(smp), "trace": str(trace.relative_to(out)),
+             "thermal": [info["thermal_start"], info["thermal_end"]], "battery": [info["battery_start"], info["battery_end"]]}
+        if any(x["state"] != "unplugged" for x in e["battery"]):
+            e["missing"] = "on external power (iOS reports no battery drain then): unplug the phone"
+        elif pct is None:
+            e["missing"] = "no power samples in the decode's window"
+        else:
+            W, Wi = pct / 100 * wh, (idle or 0) / 100 * wh
+            e |= {"W": W, "J_per_token": W * sec / tokens, "idle_W": Wi if idle is not None else None,
+                  "J_per_token_above_idle": (W - Wi) * sec / tokens if idle is not None else None}
+        res[side] = e
+        log(f"energy {side}: {tokens / sec:.1f} tok/s, power {pct} %/hr (idle {idle}), {len(smp)} samples: "
+            + (e["missing"] if "missing" in e else f"{e['W']:.2f} W, {e['J_per_token']:.3f} J/token"))
+    return res
+
+
+def energy_table(en):
+    L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; battery {en['battery_wh']} Wh)", "",
+         "| Engine | tok/s | Power, W | Idle, W | J/token | J/token above idle | Display brightness | Thermal |",
+         "|---|---|---|---|---|---|---|---|"]
+    for side in ("whittle",):
+        e = en.get(side)
+        if not e:
+            continue
+        if "missing" in e:
+            L.append(f"| {side} | {e['tps']:.1f} | missing: {e['missing']} | | | | | {' → '.join(e['thermal'])} |")
+            continue
+        f = lambda v, p: "–" if v is None else f"{v:.{p}f}"  # noqa: E731
+        L.append(f"| {side} | {e['tps']:.1f}{mark(e['thermal'])} | {f(e['W'], 2)} | {f(e['idle_W'], 2)} | "
+                 f"{f(e['J_per_token'], 3)} | {f(e['J_per_token_above_idle'], 3)} | {f(e['brightness'], 0)}% | "
+                 f"{' → '.join(e['thermal'])} |")
+    L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone.", ""]
+    if any("*" in l for l in L[4:]):
+        L += [footnote(), ""]
+    return "\n".join(L)
+
+
+def sweep(ph, variants, jobs, rounds):
+    """Each variant (a dict of WHITTLE_* settings) on each job, interleaved round by round so the
+    phone's thermal drift falls on every variant alike. Returns {label: {job: [tok/s per round]}}."""
+    res = {lab: {j: [] for j in jobs} for lab, _ in variants}
+    code_prompt = db.PROMPTS[0][1]
+    for r in range(rounds):
+        order = variants if r % 2 == 0 else variants[::-1]
+        for lab, env in order:
+            for j in jobs:
+                args, how = SWEEP_JOBS[j]
+                args = [code_prompt if x is None else x for x in args]
+                o, e, info = ph.run(f"sweep_{j}", args, env=env)
+                v = int(how[5:]) / last_json(o)["seconds"] if how.startswith("time:") else tg_stats(e)["tps"]
+                res[lab][j].append({"tps": v, "thermal": [info["thermal_start"], info["thermal_end"]],
+                                    "battery": info.get("battery_start")})
+                log(f"round {r + 1} {lab or 'default'} {j}: {v:.2f} tok/s ({info['thermal_start']} -> {info['thermal_end']})")
+    return res
+
+
+def sweep_table(sw):
+    labs = list(sw)
+    jobs = list(sw[labs[0]])
+    med = {l: {j: statistics.median(x["tps"] for x in sw[l][j]) for j in jobs} for l in labs}
+    L = ["| Setting | " + " | ".join(f"{j} tok/s (median; rounds)" for j in jobs) + " |", "|---" * (1 + len(jobs)) + "|"]
+    for l in labs:
+        cells = []
+        for j in jobs:
+            rel = f", {100 * (med[l][j] / med[labs[0]][j] - 1):+.1f}%" if l != labs[0] else ""
+            runs = " ".join(f"{x['tps']:.1f}{mark(x['thermal'])}" for x in sw[l][j])
+            cells.append(f"{med[l][j]:.2f}{rel} ({runs})")
+        L.append(f"| {l or 'default'} | " + " | ".join(cells) + " |")
+    if any("*" in c for c in L[2:]):
+        L += ["", footnote()]
+    return "\n".join(L)
+
+
+def summary(res):
+    m, L = res["phone"], []
+    L += [f"# Whittle on the {m.get('device')} (iOS {m.get('os')})", "",
+          f"GPU {m.get('gpu')}, Apple10 (M5-class matrix units) {m.get('apple10')}, RAM {m.get('ram', 0) / 2**30:.1f} GB, "
+          f"GPU budget {m.get('gpu_budget', 0) / 2**30:.1f} GB, low power {m.get('lowpower')}, battery "
+          f"{(m.get('battery') or {}).get('state')} at {100 * (m.get('battery') or {}).get('level', -0.01):.0f}%. Model {res['model']['file']} "
+          f"({res['model']['sha256'][:12]}), whittle-engine {res['engine']}, {res['date']}. "
+          + (f"Pause {res['pause_s']} s after nominal before each timed job." if res.get("settle", "nominal") == "nominal"
+             else f"{res['settle'][5:]} s idle before each timed job, whatever the thermal state (--settle {res['settle']})."), ""]
+    if res.get("parity_verdict"):
+        L += [f"**Parity: {res['parity_verdict']['result']}.**", ""]
+    b = res.get("bench")
+    if b:
+        L += ["## Bench (tg_cli --time, greedy, random-token prompts, one rep each)", "",
+              "| tg128 | pp512 | " + " | ".join(f"TTFT {P}" for P in ttft_p()) + " | Decode at 4k |",
+              "|---" * (3 + len(ttft_p())) + "|",
+              f"| {b['tg128']['tps']:.1f}{mark(b['tg128']['thermal'])} | {b['pp512']['tps']:.0f}{mark(b['pp512']['thermal'])} | "
+              + " | ".join(f"{b[f'ttft{P}']['s']:.2f} s{mark(b[f'ttft{P}']['thermal'])}" for P in ttft_p())
+              + (f" | {b['depth4096']['tps']:.1f}{mark(b['depth4096']['thermal'])} |" if "depth4096" in b else " | – |"), ""]
+    g = res.get("gen")
+    if g:
+        n = len(next(iter(g.values()))["runs"])
+        L += [f"## Generate (tg_cli, chat prompts, {db.N_SERVED} new tokens or end of sequence; {n} runs each)", "",
+              "| MTP | Decode tok/s (mean) | Token-weighted | TTFT (median) | Drafts accepted |", "|---|---|---|---|---|"]
+        for k, a in g.items():
+            hot = "*" if any(mark(r["thermal"]) for r in a["runs"]) else ""
+            L.append(f"| {k[3:]} | {a['tps_mean']:.1f}{hot} | {a['tps_weighted']:.1f}{hot} | {a['ttft_median_s']:.2f} s | "
+                     f"{a['accepted'] if k != 'mtp0' else ''} |")
+        L.append("")
+    pr = res.get("profile")
+    if pr:
+        L += ["## Decode, GPU ms per stage (WHITTLE_TG_PROFILE=1, a command buffer per stage)", ""]
+        stages = [k for k in next(iter(pr.values())) if not k.startswith("_")]
+        L += ["| Context | " + " | ".join(stages) + " | Sum | Share FFN / DeltaNet / head / attention |",
+              "|---" * (len(stages) + 3) + "|"]
+        for D, x in pr.items():
+            tot = sum(x[k] for k in stages)
+            ffn = x.get("ffn_gate_up", 0) + x.get("ffn_down", 0)
+            att = sum(x.get(k, 0) for k in ("attn_qkv", "attn_core", "attn_o"))
+            L.append(f"| {D}{mark(x['_thermal'])} | " + " | ".join(f"{x[k]:.2f}" for k in stages) + f" | {tot:.2f} | "
+                     f"{100 * ffn / tot:.0f}% / {100 * x.get('deltanet', 0) / tot:.0f}% / {100 * x.get('head', 0) / tot:.0f}% / "
+                     f"{100 * att / tot:.0f}% |")
+        L.append("")
+    if any("*" in l for l in L if l.startswith("|")):
+        L += [footnote(), ""]
+    if res.get("energy"):
+        L += [energy_table(res["energy"])]
+    L += ["Qwen3.5-9B BF16 (17.9 GB) does not fit on an iPhone.", ""]
+    return "\n".join(L)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model", required=True, help="the Mac's copy of the .whittlebin that is (or will be) on the phone")
+    ap.add_argument("--device", help="devicectl identifier (default: the one attached iPhone)")
+    ap.add_argument("--build", action="store_true", help="build and install WhittleBench first")
+    ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB)")
+    ap.add_argument("--short", action="store_true", help="skip the 4,096-token jobs")
+    ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
+    ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
+    ap.add_argument("--greedy-only", action="store_true", help="gen with the greedy sampler only (a third of the time)")
+    ap.add_argument("--env", default="", help="WHITTLE_* variables for every job, ';'-separated, e.g. WHITTLE_TG_MM=0;WHITTLE_KV=q8")
+    ap.add_argument("--sweep", action="append", default=[], metavar="ENV",
+                    help="a setting to compare (';'-separated WHITTLE_* variables; '' is the default); give it twice or more. "
+                         "Runs only the sweep: --sweep-jobs on each, interleaved over --rounds")
+    ap.add_argument("--sweep-jobs", default="decode,mtp2", help=f"comma list of {','.join(SWEEP_JOBS)}")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--max-wait", type=float, default=3600, help="seconds to wait for nominal before giving up")
+    ap.add_argument("--settle", default="nominal", help="before each timed job: nominal (wait for it, then --pause), or "
+                                                       "idle:SECONDS (that long with nothing launched, then run at whatever "
+                                                       "thermal state; tables mark such results with *)")
+    ap.add_argument("--battery-wh", type=float, help="energy: the phone's battery capacity in Wh (its spec, or measured)")
+    ap.add_argument("--energy-tokens", type=int, default=1024, help="energy: decode length")
+    ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
+    a = ap.parse_args()
+    global MAX_WAIT_S, LONG, SETTLE
+    MAX_WAIT_S = a.max_wait
+    LONG = not a.short
+    SETTLE = a.settle
+    if SETTLE != "nominal" and not re.fullmatch(r"idle:\d+(\.\d+)?", SETTLE):
+        sys.exit("--settle is nominal or idle:SECONDS")
+    if "energy" in a.only.split(",") and not a.battery_wh:
+        sys.exit("energy needs --battery-wh: the phone's battery capacity in Wh (no default: it differs by model and age)")
+    dev = a.device or find_iphone()
+    model = Path(a.model).expanduser()
+    if a.build:
+        build(dev)
+    if a.push_model:
+        log(f"copying {model.name} to the phone ...")
+        push(dev, model, "Documents/model.whittlebin")
+    env = dict(kv.split("=", 1) for kv in a.env.split(";") if kv)
+    pinfo = device_info(dev)
+    out = Path(a.out or f"ios_bench_{(pinfo['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}")
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "ios_bench.json"
+    res = json.loads(path.read_text()) if path.exists() else {}
+    res.update({"date": str(datetime.date.today()), "engine": installed_rev(), "pause_s": a.pause, "settle": a.settle, "env": env,
+                "model": {"file": model.name, "sha256": db.sha256(model)}})
+    ph = Phone(dev, out, a.pause, env)
+    # the device as the app sees it: GPU family, memory budget, thermal state
+    _, _, info = ph.run("probe", ["--time", "decode:0:4", "--reps", "1", "--ctx", "64"], timed=False)
+    res["phone"] = {**pinfo, **{k: info[k] for k in ("gpu", "apple10", "apple9", "gpu_budget", "ram", "lowpower")},
+                    "battery": info.get("battery_start")}
+    log(f"{pinfo['device']} iOS {pinfo['os']}: {info['gpu']}, Apple10 {info['apple10']}, "
+        f"GPU budget {info['gpu_budget'] / 2**30:.1f} GB, thermal {info['thermal_start']}")
+    only = set() if a.sweep else set(a.only.split(","))
+    save = lambda: path.write_text(json.dumps(res, indent=1))  # noqa: E731
+    if "parity" in only:
+        res["parity"] = parity(ph, dev, out)
+        ref_path = REPO / "tools/device_bench/refs" / f"{res['model']['sha256'][:12]}.json"
+        ref = json.loads(ref_path.read_text()) if ref_path.exists() else None
+        res["parity_verdict"] = db.compare(res["parity"], ref)
+        res["parity_verdict"]["result"] = db.verdict(res["parity_verdict"])
+        log(f"parity: {res['parity_verdict']['result']}")
+        save()
+    if "bench" in only:
+        res["bench"] = bench(ph)
+        save()
+    if "gen" in only:
+        res["gen"] = gen(ph, db.SAMPLERS[:1] if a.greedy_only else db.SAMPLERS)
+        save()
+    if "profile" in only:
+        res["profile"] = profile(ph, depths=(0, 4096) if LONG else (0,))
+        save()
+    missing = 0
+    if "energy" in only:
+        if res["phone"]["battery"]["state"] != "unplugged":
+            sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
+                     "battery drain then, so unplug it first")
+        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens)
+        missing += "missing" in res["energy"]["whittle"]
+        save()
+    if a.sweep:
+        variants = [(v, dict(kv.split("=", 1) for kv in v.split(";") if kv)) for v in a.sweep]
+        res.setdefault("sweeps", []).append({"jobs": a.sweep_jobs, "rounds": a.rounds, "pause_s": a.pause,
+                                             "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                             "results": sweep(ph, variants, a.sweep_jobs.split(","), a.rounds)})
+        save()
+        t = sweep_table(res["sweeps"][-1]["results"])
+        (out / f"sweep_{len(res['sweeps'])}.md").write_text(t + "\n")
+        print(t)
+        return
+    (out / "summary.md").write_text(summary(res))
+    print(summary(res))
+    if missing:
+        sys.exit(f"{missing} result(s) missing (see {path})")
+
+
+if __name__ == "__main__":
+    main()
