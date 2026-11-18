@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Turn a bench's results into CSV files, one per measure, with one row per number.
+
+    python3 tools/bench_csv.py device_bench_<Mac>_<date>/    [--by "Your Name"]
+    python3 tools/bench_csv.py ios_bench_<iPhone>_<date>/    [--by "Your Name"]
+
+tools/device_bench/tg_device_bench.py and ios/ios_bench.py call this at the end of a run; run it by hand to
+redo the CSVs of an older results folder. It writes <folder>/csv/:
+
+- throughput.csv  tok/s: decode (tg128, at a depth, served chat) and prefill (pp512)
+- ttft.csv        time to first token, ms, by prompt length
+- energy.csv      mWh per generated token
+- memory.csv      GB: the model file, which the GPU maps and reads in place
+- device.csv      the machine: one row with its spec, the engine, the model file and the parity result
+
+Every row carries where it came from (`source`, with the device's spec in words), its date (`at`) and who
+ran it (`by`), so rows from different people and machines can sit in one table. Rows with the same
+device, setting and model as an earlier row are a newer reading of the same thing. Runs that were smoke
+checks, or on battery (Mac), give no rows: their numbers are only a check.
+
+TODO(pipeline): these are the columns of the team's results table; the measurement product (MeasureMill)
+should read the same results folders, so a tester's run lands there without anyone copying rows.
+"""
+
+import argparse
+import csv
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+MODEL_ID = "whittle-ternary-9b"
+COLS = {
+    "throughput": "device,phase,setting,model,decoding,sampler,engine,knife,checkpoint,basis,value,source,at,by",
+    "ttft": "device,prompt,model,setting,engine,knife,checkpoint,value,source,at,by",
+    "energy": "device,setting,model,decoding,sampler,engine,knife,checkpoint,basis,value,source,at,by",
+    "memory": "device,context,model,part,engine,value,source,at,by",
+    "device": "device,kind,chip,model_id,cpu_cores,gpu,gpu_cores,metal,mem_gb,gpu_budget_gb,os,os_build,"
+              "power,low_power,engine,model_file,model_sha256,model_gb,parity,date,by",
+}
+DEPTH_NAME = {"0": "New chat", "4096": "4k", "16384": "16k", "32768": "32k", "65536": "64k"}
+SERVED_SET = "served, 4 prompts x 3 samplers"
+IDLE_MAX_W = 2.0  # as tg_device_bench.py: above this before an energy run, the Mac was busy
+
+
+def drafts(k):
+    return f"MTP {k} draft{'s' if k > 1 else ''}"
+
+
+def cpu_cores(s):
+    """system_profiler's "proc 10:4:6:0" (total, performance, efficiency) as "10 (4P + 6E)"."""
+    if not s or not s.startswith("proc "):
+        return s
+    n = s[5:].split(":")
+    return f"{n[0]} ({n[1]}P + {n[2]}E)" if len(n) >= 3 else n[0]
+
+
+def default_by():
+    try:
+        return subprocess.run(["git", "config", "user.name"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+def model_gb(res, folder):
+    if res["model"].get("bytes"):
+        return res["model"]["bytes"] / 1e9
+    f = (res.get("files") or {}).get("whittle")
+    if f:
+        return f["gb"]
+    for p in (folder / res["model"]["file"], Path.home() / "whittle-bench/models" / res["model"]["file"]):
+        if p.exists():
+            return p.stat().st_size / 1e9
+    return None
+
+
+# ------------------------------------------------------------------ Mac (tg_device_bench.py)
+
+
+def mac_rows(res, by, folder, model_id=MODEL_ID):
+    m, eng, at = res["machine"], res["engine"], res["date"]
+    dev = m["device"]
+    spec = f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}"
+    where = f"on the {dev} ({spec}), on mains ({m['power']})"
+    pv = res.get("parity_verdict") or {}
+    par = f"; parity {pv['result']}" if pv.get("result") else ""
+    rows = {k: [] for k in COLS}
+
+    def base():
+        return {"device": dev, "model": model_id, "knife": "", "checkpoint": "", "at": at, "by": by}
+
+    # results from before the run log: the machine's power state at the start and the end
+    runs = res.get("runs") or [{"power": m["power"], "power_after": res.get("power_after", "AC Power")}]
+    clean = all(r["power"].startswith("AC Power") and r.get("power_after", "AC Power").startswith("AC Power")
+                         and not r.get("smoke") for r in runs)
+    b = res.get("bench") or {}
+    if clean and b.get("arms"):
+        src0 = (f"tools/device_bench/tg_device_bench.py (tg_bench_std.py, whittle-engine {eng}) {where}, one round, "
+                f"GPU below 50 C before every measurement; greedy, random-token prompts{par}")
+        for name, (_fam, _p, _kind, suf, engine, ttft_set) in b["meta"].items():
+            x = b["arms"].get(name)
+            if not x:
+                continue
+            src = f"{src0}: {name}" + (f" (run {b['when'][name]})" if (b.get("when") or {}).get(name) else "")
+            t = rows["throughput"]
+            if "tg128" in x:
+                t.append({**base(), "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "",
+                          "engine": engine, "basis": "", "value": x["tg128"], "source": src + ", tg128"})
+            if "pp512" in x:
+                t.append({**base(), "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "",
+                          "engine": engine, "basis": "", "value": x["pp512"], "source": src + ", pp512"})
+            for d, v in (x.get("decode_at_depth") or {}).items():
+                t.append({**base(), "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
+                          "sampler": "", "engine": engine, "basis": "", "value": v,
+                          "source": src + f", decode tok/s over 128 steps at depth {d}"})
+            for p, s in (x.get("ttft_s") or {}).items():
+                rows["ttft"].append({**base(), "prompt": p, "setting": ttft_set, "engine": engine, "value": s * 1000,
+                                     "source": src + f", time to first token, {int(p):,}-token prompt"})
+            en = x.get("energy")
+            if en and en["idle_w"] <= IDLE_MAX_W:
+                rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
+                                       "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"],
+                                       "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, "
+                                                       f"not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
+                                                       f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
+            if name == "whittle":
+                gb = model_gb(res, folder)
+                for ctx in ("New chat", "4k") if gb else ():
+                    rows["memory"].append({"device": dev, "context": ctx, "model": model_id, "part": "file",
+                                           "engine": engine, "value": gb, "at": at, "by": by,
+                                           "source": f"{res['model']['file']}, {gb * 1e9:,.0f} bytes, mapped and read in "
+                                                     f"place by the GPU, {where}"})
+    default = res.get("mtp_default")
+    for name, a in (res.get("served") or {}).items() if clean else ():
+        if a.get("busy") or a.get("skipped"):
+            continue
+        k = a["mtp"]
+        setting = SERVED_SET + (f", {drafts(k)}" if k and default and k != default else "")
+        src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server (OpenAI-compatible), streamed chat requests, "
+               f"4 prompts x greedy/T 0.6/T 1.0, 512 output tokens with end of sequence ignored, decode = (tokens - 1) "
+               f"over first to last token, mean of {len(a['runs'])}; {name}"
+               + (f", {a['accepted']} drafts accepted" if k else "") + par)
+        dec = "speculative" if k else "plain"
+        engine = a.get("engine") or f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", {drafts(k)}" if k else "")
+        rows["throughput"].append({**base(), "phase": "decode", "setting": setting, "decoding": dec, "sampler": "",
+                                   "engine": engine, "basis": "", "value": a["tps"], "source": src})
+        if "mwh_per_tok" in a:
+            rows["energy"].append({**base(), "setting": setting, "decoding": dec, "sampler": "", "engine": engine,
+                                   "basis": "", "value": a["mwh_per_tok"],
+                                   "source": src + f"; macmon all_power {a['all_w']:.2f} W over each reply's decode"})
+    rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
+                           "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
+                           "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "), "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"),
+                           "os": m.get("os"), "os_build": "", "power": m.get("power"), "low_power": "",
+                           "engine": f"whittle-engine {eng}", "model_file": res["model"]["file"],
+                           "model_sha256": res["model"]["sha256"], "model_gb": model_gb(res, folder),
+                           "parity": pv.get("result", ""), "date": at, "by": by})
+    return rows, clean
+
+
+# ------------------------------------------------------------------ iPhone (ios_bench.py)
+
+
+def ios_rows(res, by, folder, model_id=MODEL_ID):
+    ph, eng, at = res["phone"], res["engine"], res["date"]
+    dev = ph["device"] or "iPhone"
+    gb = lambda v: v / 2**30  # noqa: E731
+    spec = (f"{ph['gpu'].replace(' GPU', '')}, {ph['ram'] / 1e9:.0f} GB, iOS {ph['os']}, "
+            f"GPU budget {gb(ph['gpu_budget']):.1f} GB")
+    env = res.get("env") or {}
+    envs = ";".join(f"{k}={v}" for k, v in env.items())
+    suf = f", {envs}" if envs else ""
+    engine = f"Whittle tg_cli in the WhittleBench app, Metal, whittle-engine {eng}" + (f", {envs}" if envs else ", f16 KV cache")
+    nominal = res.get("settle", "nominal") == "nominal"
+    where = (f"ios/ios_bench.py (whittle-engine {eng}) on the {dev} ({spec}), WhittleBench app driven from the Mac, "
+             + ("each timed job started at thermal state nominal" if nominal else f"--settle {res.get('settle')}"))
+    pv = res.get("parity_verdict") or {}
+    par = f"; parity {pv['result']}" if pv.get("result") else ""
+    rows = {k: [] for k in COLS}
+
+    def base():
+        return {"device": dev, "model": model_id, "knife": "", "checkpoint": "", "at": at, "by": by}
+
+    def th(x):
+        return f", thermal {' -> '.join(x['thermal'])}" if x.get("thermal") else ""
+
+    b = res.get("bench") or {}
+    t = rows["throughput"]
+    if "tg128" in b:
+        t.append({**base(), "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "", "engine": engine,
+                  "basis": "", "value": b["tg128"]["tps"], "source": f"{where}: tg_cli --time decode:0:128{th(b['tg128'])}{par}"})
+    if "pp512" in b:
+        t.append({**base(), "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "engine": engine,
+                  "basis": "", "value": b["pp512"]["tps"], "source": f"{where}: tg_cli --time prompt:512{th(b['pp512'])}{par}"})
+    if "depth4096" in b:
+        t.append({**base(), "phase": "decode", "setting": "4k" + suf, "decoding": "plain", "sampler": "", "engine": engine,
+                  "basis": "", "value": b["depth4096"]["tps"],
+                  "source": f"{where}: tg_cli --time decode:4096:128{th(b['depth4096'])}{par}"})
+    for k, x in b.items():
+        if k.startswith("ttft"):
+            p = int(k[4:])
+            rows["ttft"].append({**base(), "prompt": p, "setting": envs, "engine": engine, "value": x["s"] * 1000,
+                                 "source": f"{where}: tg_cli --time prompt:{p}{th(x)}{par}"})
+    g = res.get("gen") or {}
+    for key, a in g.items():
+        k = int(key[3:])
+        samplers = sorted({r["sampler"] for r in a["runs"]})
+        prompts = sorted({r["prompt"] for r in a["runs"]})
+        setting = (f"chat, {len(prompts)} prompts x {len(samplers)} sampler{'s' if len(samplers) > 1 else ''}"
+                   + (f", {drafts(k)}" if k else "") + suf)
+        dec = "speculative" if k else "plain"
+        hot = sum(r["thermal"][0] != "nominal" for r in a["runs"])
+        t.append({**base(), "phase": "decode", "setting": setting, "decoding": dec,
+                  "sampler": "greedy" if samplers == ["greedy"] else "", "engine": engine + (f", {drafts(k)}" if k else ""),
+                  "basis": "", "value": a["tps_weighted"],
+                  "source": f"{where}: tg_cli --chat, {', '.join(prompts)} x {'/'.join(samplers)}, up to 512 new tokens, "
+                            f"tokens over decode seconds summed over {len(a['runs'])} runs"
+                            + (f", {a['accepted']} drafts accepted" if k else "")
+                            + (f", {hot} run(s) started above nominal" if hot else "") + par})
+    en = (res.get("energy") or {}).get("whittle")
+    if en and "missing" not in en:
+        e = res["energy"]
+        rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode" + suf, "decoding": "plain",
+                               "sampler": "", "engine": engine, "basis": "", "value": en["J_per_token"] / 3.6,
+                               "source": f"{where}: {e['method']}, {e['covers']}, battery {e['battery_wh']} Wh, unplugged; "
+                                         f"{en['W']:.2f} W over {en['tps']:.1f} tok/s, display at "
+                                         f"{en['brightness']:.0f}% brightness{th(en)}"})
+    size = model_gb(res, folder)
+    for ctx in ("New chat", "4k") if size else ():
+        rows["memory"].append({"device": dev, "context": ctx, "model": model_id, "part": "file", "engine": engine,
+                               "value": size, "at": at, "by": by,
+                               "source": f"{res['model']['file']}, {size * 1e9:,.0f} bytes, mapped and read in place by "
+                                         f"the GPU, on the {dev} ({spec})"})
+    batt = ph.get("battery") or {}
+    rows["device"].append({"device": dev, "kind": "iphone", "chip": ph["gpu"].replace(" GPU", ""), "model_id": ph.get("product"),
+                           "cpu_cores": "", "gpu": ph.get("gpu"), "gpu_cores": "", "metal": "apple10" if ph.get("apple10") else
+                           ("apple9" if ph.get("apple9") else ""), "mem_gb": round(ph["ram"] / 1e9, 1), "gpu_budget_gb": gb(ph["gpu_budget"]),
+                           "os": ph.get("os"), "os_build": ph.get("os_build"),
+                           "power": f"{batt.get('state')}; {100 * batt.get('level', 0):.0f}%" if batt else "",
+                           "low_power": ph.get("lowpower"), "engine": f"whittle-engine {eng}",
+                           "model_file": res["model"]["file"], "model_sha256": res["model"]["sha256"], "model_gb": size,
+                           "parity": pv.get("result", ""), "date": at, "by": by})
+    return rows, True
+
+
+# ------------------------------------------------------------------ write
+
+
+def write(folder, by=None, model_id=MODEL_ID):
+    """The CSVs of the results in folder, into folder/csv. Returns that path, or None for a run that gives no rows."""
+    folder = Path(folder)
+    by = by if by is not None else default_by()
+    if (folder / "device_bench.json").exists():
+        res = json.loads((folder / "device_bench.json").read_text())
+        rows, clean = mac_rows(res, by, folder, model_id)
+    elif (folder / "ios_bench.json").exists():
+        res = json.loads((folder / "ios_bench.json").read_text())
+        rows, clean = ios_rows(res, by, folder, model_id)
+    else:
+        sys.exit(f"{folder}: no device_bench.json or ios_bench.json")
+    d = folder / "csv"
+    d.mkdir(exist_ok=True)
+    for name, rs in rows.items():
+        p = d / f"{name}.csv"
+        if not rs:
+            p.unlink(missing_ok=True)
+            continue
+        with open(p, "w", newline="") as f:
+            w = csv.DictWriter(f, COLS[name].split(","))
+            w.writeheader()
+            w.writerows(rs)
+    n = sum(len(r) for k, r in rows.items() if k != "device")
+    print(f"{d}: {n} rows" + ("" if clean else " (a smoke check or on battery: the device only, no measurements)"),
+          file=sys.stderr)
+    return d
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("folder", help="a device_bench_* or ios_bench_* results folder")
+    ap.add_argument("--by", help="who ran it (default: git config user.name)")
+    ap.add_argument("--model-id", default=MODEL_ID, help=f"the model column (default {MODEL_ID})")
+    a = ap.parse_args()
+    write(a.folder, a.by, a.model_id)
+
+
+if __name__ == "__main__":
+    main()

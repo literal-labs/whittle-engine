@@ -110,6 +110,7 @@ def main():
     ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for energy (phone unplugged)")
     ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
     ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
+    ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
     a = ap.parse_args()
 
     model = Path(a.model).expanduser()
@@ -144,7 +145,7 @@ def main():
             ib.push(dev, Path(t) / "sum", f"Documents/{name}.sha256")
 
     out = REPO / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
-    common = ["--model", str(model), "--device", dev, "--out", str(out)]
+    common = ["--model", str(model), "--device", dev, "--out", str(out)] + (["--by", a.by] if a.by else [])
     print(f"\nResults go to {out}. Keep the phone unlocked, still, and away from heat; "
           "don't use it until this finishes.", flush=True)
     if step("parity (bit for bit against the reference Mac)", [*common, "--only", "parity"], env) and a.smoke:
@@ -156,7 +157,8 @@ def main():
         if a.battery_wh:
             step("energy a token (the phone must be unplugged)",
                  [*common, "--only", "energy", "--battery-wh", str(a.battery_wh)], env)
-    print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result)")
+    print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result; "
+          f"{out / 'csv'} has every number as a CSV row, and the phone's spec in device.csv)")
 
 
 if __name__ == "__main__":

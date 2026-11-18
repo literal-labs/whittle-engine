@@ -53,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(REPO / "tools" / "device_bench"))
 import tg_device_bench as db  # noqa: E402  PARITY, DUMP_TEXT, PROMPTS, SAMPLERS, compare, verdict
+import bench_csv  # noqa: E402  (tools/, on the path once tg_device_bench is imported)
 
 # WhittleBench's app id. Each Apple team needs its own (com.whittle.bench belongs to another team), e.g.
 # WHITTLE_BUNDLE_ID=com.whittle.bench.<your team id, lower case>; --build signs the app with it.
@@ -592,6 +593,7 @@ def main():
                                                        "thermal state; tables mark such results with *)")
     ap.add_argument("--battery-wh", type=float, help="energy: the phone's battery capacity in Wh (its spec, or measured)")
     ap.add_argument("--energy-tokens", type=int, default=1024, help="energy: decode length")
+    ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
     global MAX_WAIT_S, LONG, SETTLE
@@ -616,7 +618,7 @@ def main():
     path = out / "ios_bench.json"
     res = json.loads(path.read_text()) if path.exists() else {}
     res.update({"date": str(datetime.date.today()), "engine": installed_rev(), "pause_s": a.pause, "settle": a.settle, "env": env,
-                "model": {"file": model.name, "sha256": db.sha256(model)}})
+                "model": {"file": model.name, "sha256": db.sha256(model), "bytes": model.stat().st_size}})
     ph = Phone(dev, out, a.pause, env)
     # the device as the app sees it: GPU family, memory budget, thermal state
     _, _, info = ph.run("probe", ["--time", "decode:0:4", "--reps", "1", "--ctx", "64"], timed=False)
@@ -663,6 +665,7 @@ def main():
         return
     (out / "summary.md").write_text(summary(res))
     print(summary(res))
+    bench_csv.write(out, a.by)
     if missing:
         sys.exit(f"{missing} result(s) missing (see {path})")
 

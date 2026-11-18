@@ -47,6 +47,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+import bench_csv  # noqa: E402
 import tg_bench_std as bs  # noqa: E402  (Power, cool, power_source)
 
 MODEL_NAME = "whittle-ternary-9b"
@@ -389,6 +390,7 @@ def main(families=("whittle",), prog=None):
     ap.add_argument("--only", default=steps, help=f"comma list of {steps}")
     ap.add_argument("--full", action="store_true", help="bench with the MLPerf pairs, 64k depth, 16k/32k TTFT "
                                                         "(and Whittle with an 8-bit KV cache); several hours")
+    ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--allow-battery", action="store_true", help="run on battery (numbers flagged)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
@@ -439,7 +441,7 @@ def main(families=("whittle",), prog=None):
     if model:
         log("hashing the model ...")
         res["engine"] = engine_rev(bin_dir)
-        res["model"] = {"file": model.name, "sha256": sha256(model)}
+        res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": model.stat().st_size}
         res["files"]["whittle"] = {"file": model.name, "gb": model.stat().st_size / 1e9}
     ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families}
 
@@ -514,7 +516,9 @@ def main(families=("whittle",), prog=None):
     text = summary(res)
     (out / "summary.md").write_text(text)
     print(text)
-    log(f"wrote {path} and {out / 'summary.md'}; send the whole {out} directory back")
+    bench_csv.write(out, a.by)
+    log(f"wrote {path}, {out / 'summary.md'} and {out / 'csv'} (every number as a CSV row, the Mac's spec in "
+        f"device.csv); send the whole {out} directory back")
 
 
 def mtp_default(bin_dir, model):

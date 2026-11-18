@@ -73,12 +73,14 @@ works).
    `--battery-wh WH` with the phone unplugged to measure energy per token (the iPhone 17 Pro's
    battery is 16.56 Wh in regulatory filings).
 
-Results land in `iphone_bench_<phone>_<date>/`, with `summary.md` the readable part.
-`ios/ios_bench.py` has every option for running the steps by hand.
+Results land in `iphone_bench_<phone>_<date>/`, with `summary.md` the readable part and `csv/` every
+number as a row (see [Results as CSV](#results-as-csv)). `ios/ios_bench.py` has every option for
+running the steps by hand. `--by "Your Name"` sets who ran it (default: `git config user.name`).
 
 ## Mac bench
 
 ```sh
+tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
 python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # minutes
 python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 1–1.5 h
 ```
@@ -87,7 +89,24 @@ It checks parity against the reference Mac, serves chat requests through `tg_ser
 1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
-`device_bench_<Mac>_<date>/`.
+`device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers.
+
+## Results as CSV
+
+Both benches end by writing `csv/` in their results folder (`tools/bench_csv.py <folder>` redoes it for
+an older one):
+
+| File | One row per | Value |
+|---|---|---|
+| `throughput.csv` | decode (tg128, at a depth, served or chat requests) and prefill (pp512) | tok/s |
+| `ttft.csv` | prompt length | time to first token, ms |
+| `energy.csv` | decode run | mWh per generated token |
+| `memory.csv` | context | GB (the model file, mapped and read in place by the GPU) |
+| `device.csv` | run | the device's spec: chip, CPU and GPU cores, RAM, GPU memory budget, OS, power state, the engine commit, the model file's sha256, the parity result |
+
+Every row names the device, the setting, the engine and commit, where the number came from (`source`,
+with the device's spec in words), the date (`at`) and who ran it (`by`), so rows from different people
+and machines can be appended to one table. Smoke checks and runs on battery give no measurement rows.
 
 ## Settings
 
@@ -111,7 +130,7 @@ macmon`). Plug in and leave the Mac alone while it runs. Results land in
 | `tg_cli.c`, `tg_server.c`, `tg_tools.c`, `tg_ui.html` | command-line tool, server, its built-in tools, chat UI |
 | `ios/` | WhittleBench and its drivers |
 | `tests/` | server soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
-| `tools/` | the Mac bench and the build helpers |
+| `tools/` | the Mac bench, its setup, the CSV writer (`bench_csv.py`) and the build helpers |
 
 ## Licence
 
