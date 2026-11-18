@@ -12,7 +12,9 @@ there already, then runs, every timed job from iOS's nominal thermal state:
   2. Whittle's own bench (decode, prefill, time to first token, decode at 4k) and chat prompts
      with MTP 0/1/2
   3. the per-stage decode profile
-  4. with --battery-wh and the phone unplugged: energy a token (whole phone, Instruments)
+  4. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
+     ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
+  5. with --battery-wh and the phone unplugged: energy a token (whole phone, Instruments), both ways
 Everything lands in iphone_bench_<phone>_<date>/ in this repo; send that folder back.
 
 It drives ios/ios_bench.py, which has every option for doing these steps by hand.
@@ -111,6 +113,11 @@ def main():
     ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
     ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
+    ap.add_argument("--llama-cpp", default=str(ROOT / "whittle-llama.cpp"),
+                    help="the whittle-llama.cpp checkout iphone_setup.sh --with-llama-cpp built for iOS")
+    ap.add_argument("--gguf", default=str(next(iter(sorted(ROOT.glob("models/*.gguf"))), "")),
+                    help="the model as a GGUF, for the llama.cpp step (default: the one in ~/whittle-bench/models)")
+    ap.add_argument("--no-llama", action="store_true", help="skip llama.cpp even if it is set up")
     a = ap.parse_args()
 
     model = Path(a.model).expanduser()
@@ -127,14 +134,20 @@ def main():
     info = ib.device_info(dev)
     print(f"{info['device']} ({info['product']}), iOS {info['os']}; team {team}; app {env['WHITTLE_BUNDLE_ID']}")
 
+    llama_ios = Path(a.llama_cpp).expanduser() / "build-ios-metal"
+    gguf = Path(a.gguf).expanduser() if a.gguf else None
+    use_llama = not a.no_llama and not a.smoke and llama_ios.exists() and gguf is not None and gguf.exists()
+    if not a.no_llama and llama_ios.exists() and not use_llama and not a.smoke:
+        print(f"   whittle-llama.cpp is built but there is no GGUF ({a.gguf or 'none in ' + str(ROOT / 'models')}): "
+              "skipping llama.cpp")
     if not a.skip_build:
         print("\n== building and installing the WhittleBench app (a few minutes the first time)", flush=True)
         try:
-            ib.build(dev)
+            ib.build(dev, str(llama_ios) if use_llama else None)
         except SystemExit as e:
             sys.exit(f"{e}\nIf it says the device is not ready: enable Developer Mode on the iPhone (Settings > Privacy & "
                      "Security > Developer Mode), restart it, then run this again.")
-    for local, name in [(model, "model.whittlebin")]:
+    for local, name in [(model, "model.whittlebin")] + ([(gguf, ib.LLAMA_GGUF)] if use_llama else []):
         if on_phone(ib, dev, local, name):
             print(f"   {local.name} is already on the phone")
             continue
@@ -154,9 +167,12 @@ def main():
         step("Whittle's bench", [*common, "--only", "bench"], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
+        g = ["--gguf", str(gguf)] if use_llama else []
+        if use_llama:
+            step(f"the same model on llama.cpp ({gguf.name}, whittle-llama.cpp's llama-bench)", [*common, "--only", "llama", *g], env)
         if a.battery_wh:
             step("energy a token (the phone must be unplugged)",
-                 [*common, "--only", "energy", "--battery-wh", str(a.battery_wh)], env)
+                 [*common, "--only", "energy", "--battery-wh", str(a.battery_wh), *g], env)
     print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result; "
           f"{out / 'csv'} has every number as a CSV row, and the phone's spec in device.csv)")
 

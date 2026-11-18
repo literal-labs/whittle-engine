@@ -3,15 +3,25 @@
 #   - checks for Xcode (the full app, not just the command-line tools) and an Apple developer
 #     account signed in to it (a free personal team works), and finds that team's id
 #   - installs xcodegen with Homebrew
+#   - with --with-llama-cpp, builds whittle-llama.cpp's llama-bench for iOS (Metal), so the phone also runs
+#     the same model as a GGUF on llama.cpp, from the same app
 #
-#   ios/iphone_setup.sh                  # into ~/whittle-bench (shared with tools/device_bench)
+#   ios/iphone_setup.sh                              # into ~/whittle-bench (shared with tools/device_bench)
+#   ios/iphone_setup.sh --with-llama-cpp             # clones whittle-llama.cpp into ~/whittle-bench
+#   ios/iphone_setup.sh --with-llama-cpp=DIR         # or builds the checkout in DIR
 #
-# Licences: xcodegen MIT.
+# Licences: xcodegen MIT, llama.cpp MIT.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 ROOT=${WHITTLE_BENCH_DIR:-$HOME/whittle-bench}
-for arg in "$@"; do echo "unknown argument $arg"; exit 2; done
+LLAMA_REPO=${WHITTLE_LLAMA_REPO:-git@github.com:literal-labs/whittle-llama.cpp.git}
+LLAMA=""
+for arg in "$@"; do case $arg in
+  --with-llama-cpp) LLAMA="$ROOT/whittle-llama.cpp" ;;
+  --with-llama-cpp=*) LLAMA="${arg#*=}" ;;
+  *) echo "unknown argument $arg"; exit 2 ;;
+esac; done
 mkdir -p "$ROOT/models"
 
 [ "$(uname -m)" = arm64 ] || { echo "needs an Apple-silicon Mac"; exit 1; }
@@ -21,6 +31,7 @@ xcodebuild -version >/dev/null 2>&1 || {
   exit 1; }
 command -v brew >/dev/null || { echo "needs Homebrew (https://brew.sh)"; exit 1; }
 command -v xcodegen >/dev/null || brew install xcodegen
+[ -z "$LLAMA" ] || command -v cmake >/dev/null || brew install cmake
 
 echo "== Apple developer team"
 TEAM=${WHITTLE_DEVELOPMENT_TEAM:-}
@@ -37,9 +48,20 @@ if [ -z "$TEAM" ]; then
 fi
 echo "team $TEAM"
 
+if [ -n "$LLAMA" ]; then
+  echo "== whittle-llama.cpp's llama-bench, built for iOS (Metal), in $LLAMA/build-ios-metal"
+  [ -d "$LLAMA/.git" ] || git clone --branch whittle "$LLAMA_REPO" "$LLAMA"
+  cmake -S "$LLAMA" -B "$LLAMA/build-ios-metal" -G "Unix Makefiles" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON \
+    -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_BLAS=OFF >/dev/null
+  cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl >/dev/null
+  ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
+  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG.gguf, from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) in $ROOT/models."
+fi
 
 W=$(ls "$ROOT"/models/*.whittlebin 2>/dev/null | head -1 || true)
 echo
-[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from the team) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
+[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
 echo "Next, with the iPhone plugged in by cable, unlocked, and prepared as in the README:"
 echo "  python3 $HERE/iphone_bench.py --model $W"

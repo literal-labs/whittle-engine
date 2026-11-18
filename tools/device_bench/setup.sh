@@ -13,6 +13,6 @@ command -v python3 >/dev/null || { echo "needs python3 (it comes with the comman
 make -j"$(sysctl -n hw.ncpu)" tg_cli tg_server
 mkdir -p "$HOME/whittle-bench/models"
 echo
-echo "Ready. Put the model in ~/whittle-bench/models/, then:"
+echo "Ready. Put the model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) in ~/whittle-bench/models/, then:"
 echo "  python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/<model>.whittlebin --smoke --allow-battery"
 echo "  python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/<model>.whittlebin    # on mains, ~1-1.5 h"

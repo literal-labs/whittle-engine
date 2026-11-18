@@ -22,8 +22,11 @@ Steps (--only picks a subset):
 - gen: the device bench's four chat prompts x greedy/T 0.6/T 1.0, 512 new tokens, MTP off/1/2.
   tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
   comparable but the setting is "tg_cli generate", not "served".
+- llama (with --gguf, and an app built with --llama-ios): the bench's measures (tg128, pp512, time to
+  first token, decode at 4k) and peak memory, for the same model as a GGUF through whittle-llama.cpp's
+  llama-bench, linked into the same app.
 - energy (with --battery-wh, phone unplugged): J/token of a decode, from an Instruments Power
-  Profiler recording of the whole phone (display included) around the job.
+  Profiler recording of the whole phone (display included) around the job; with --gguf, llama-bench's too.
 
 A phone throttles on a scale of seconds (ios/README.md), so before each timed job this waits for
 iOS's thermal state to read nominal and then --pause seconds more (--settle nominal), or, for a
@@ -58,7 +61,9 @@ import bench_csv  # noqa: E402  (tools/, on the path once tg_device_bench is imp
 # WhittleBench's app id. Each Apple team needs its own (com.whittle.bench belongs to another team), e.g.
 # WHITTLE_BUNDLE_ID=com.whittle.bench.<your team id, lower case>; --build signs the app with it.
 BUNDLE = os.environ.get("WHITTLE_BUNDLE_ID", "com.whittle.bench")
-STEPS = "parity,bench,gen,profile"  # plus energy (with --battery-wh)
+STEPS = "parity,bench,gen,profile"  # plus llama (with --gguf) and energy (with --battery-wh)
+LLAMA_GGUF = "model.gguf"  # the GGUF's name in the app's Documents
+LLAMA_FLAGS = ["-r", "1", "-ngl", "99", "-fa", "1", "-o", "jsonl"]
 TTFT_P = (128, 512, 1024, 4096)
 LONG = True  # --short drops the 4,096-token jobs (TTFT 4096, decode at 4k, the 4k profile)
 
@@ -104,7 +109,25 @@ def device_info(dev):
 
 
 
-def build(dev):
+LLAMA_LIBS = ["llama-bench-impl", "llama-common", "llama-common-base", "llama", "ggml", "ggml-base", "ggml-cpu",
+              "ggml-metal", "cpp-httplib"]
+
+
+def llama_settings(d):
+    """xcodebuild settings that link whittle-llama.cpp's llama-bench (an iOS build in d, made by
+    ios/iphone_setup.sh --with-llama-cpp) into the app, so WHITTLE_TOOL=llama-bench runs a GGUF on the same phone."""
+    d = Path(d).resolve()
+    dirs = sorted({str(p.parent) for n in LLAMA_LIBS for p in d.rglob(f"lib{n}.a")})
+    missing = [n for n in LLAMA_LIBS if not any(d.rglob(f"lib{n}.a"))]
+    if missing:
+        sys.exit(f"--llama-ios {d}: no lib{missing[0]}.a (ios/iphone_setup.sh --with-llama-cpp builds it)")
+    libs = " ".join(f"-l{n}" for n in LLAMA_LIBS)
+    return ["GCC_PREPROCESSOR_DEFINITIONS=WHITTLE_LLAMA_BENCH=1",
+            "LIBRARY_SEARCH_PATHS=" + " ".join([str(REPO / "build/ios"), *dirs]),
+            f"OTHER_LDFLAGS=-lwhittle_engine -lm {libs} -lc++ -framework Accelerate -framework Metal -framework Foundation"]
+
+
+def build(dev, llama_ios=None):
     team = os.environ.get("WHITTLE_DEVELOPMENT_TEAM")
     if not team:
         sys.exit("--build needs WHITTLE_DEVELOPMENT_TEAM (your Apple team id; see ios/README.md)")
@@ -113,11 +136,16 @@ def build(dev):
     p = subprocess.run(["xcodebuild", "-project", "WhittleBench.xcodeproj", "-scheme", "WhittleBench",
                         "-configuration", "Release", "-destination", f"id={dev}", "-derivedDataPath", "build",
                         "-allowProvisioningUpdates", f"PRODUCT_BUNDLE_IDENTIFIER={BUNDLE}",
-                        "build"], cwd=HERE, capture_output=True, text=True)
+                        *(llama_settings(llama_ios) if llama_ios else []), "build"], cwd=HERE, capture_output=True, text=True)
     if p.returncode:
         sys.exit("xcodebuild failed:\n" + "\n".join(l for l in p.stdout.splitlines() if "error" in l)[-3000:])
     devicectl("device", "install", "app", "--device", dev, str(HERE / "build/Build/Products/Release-iphoneos/WhittleBench.app"))
     (HERE / "build" / "engine_rev.txt").write_text(db.engine_rev(REPO))  # what the installed app was built from
+    rev = HERE / "build" / "llama_rev.txt"
+    if llama_ios:  # the whittle-llama.cpp commit linked in: the git tree the iOS build directory sits in
+        rev.write_text(db.engine_rev(Path(llama_ios).resolve().parent))
+    else:
+        rev.unlink(missing_ok=True)
     log("built and installed WhittleBench")
 
 
@@ -239,13 +267,15 @@ class Phone:
         (out / "jobs").mkdir(parents=True, exist_ok=True)
 
     def run(self, name, args, env=None, timed=True, timeout=1800):
-        """tg_cli <model> --metal ARGS on the phone; returns (stdout, stderr, info)."""
+        """tg_cli <model> --metal ARGS on the phone (llama-bench ARGS with env WHITTLE_TOOL=llama-bench);
+        returns (stdout, stderr, info)."""
         if timed:
             settle(self.dev, self.pause)
         self.n += 1
         job = f"{self.n:03d}_{name}"
         a = self.out / "jobs" / f"{job}.args"
-        a.write_bytes(b"\0".join(s.encode() for s in ["@model", "--metal", *args]))
+        llama = (env or {}).get("WHITTLE_TOOL") == "llama-bench"  # llama-bench takes its own -m
+        a.write_bytes(b"\0".join(s.encode() for s in ([] if llama else ["@model", "--metal"]) + list(args)))
         push(self.dev, a, f"Documents/jobs/{job}.args")
         for attempt in (1, 2):
             n = nonce()
@@ -323,6 +353,33 @@ def bench(ph):
     if LONG:
         s, i = t("depth4096", "decode:4096:128", 4096 + 160)
         b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
+    return b
+
+
+def llama(ph):
+    """The bench's measures through the linked llama-bench, on Documents/model.gguf: tg128, pp512, time to first
+    token, decode at 4k, each settled first like the bench; peak memory from the tg128 job (a new chat) and the
+    4k one."""
+    b = {}
+
+    def t(label, args):
+        o, _, info = ph.run(f"llama_{label}", ["-m", f"@docs/{LLAMA_GGUF}", *args, *LLAMA_FLAGS],
+                            env={"WHITTLE_TOOL": "llama-bench"})
+        r = json.loads(o.strip().splitlines()[-1])
+        log(f"llama {label}: {r['avg_ts']:.1f} tok/s (thermal {info['thermal_start']} -> {info['thermal_end']})")
+        return r, {"thermal": [info["thermal_start"], info["thermal_end"]], "footprint": info.get("footprint"),
+                   "llama": {k: r.get(k) for k in ("build_commit", "model_type", "model_size", "type_k", "flash_attn")}}
+
+    r, x = t("tg128", ["-p", "0", "-n", "128"])
+    b["tg128"] = {"tps": r["avg_ts"], **x}
+    r, x = t("pp512", ["-p", "512", "-n", "0"])
+    b["pp512"] = {"tps": r["avg_ts"], **x}
+    for P in ttft_p():
+        r, x = t(f"ttft{P}", ["-p", str(P), "-n", "0"])
+        b[f"ttft{P}"] = {"s": P / r["avg_ts"], **x}
+    if LONG:
+        r, x = t("depth4096", ["-p", "0", "-n", "128", "-d", "4096"])
+        b["depth4096"] = {"tps": r["avg_ts"], **x}
     return b
 
 
@@ -417,8 +474,8 @@ def mean_over(samples, a, b, k=2):
     return tot / span if span else None
 
 
-def energy(ph, out, wh, tokens):
-    """Joules per token of a tokens-long decode (Whittle's tg_cli),
+def energy(ph, out, wh, tokens, gguf=False):
+    """Joules per token of a tokens-long decode (Whittle's tg_cli; with gguf, llama-bench's on the GGUF too),
     from an Instruments Power Profiler recording around each job (xctrace, all processes). iOS samples
     the whole phone's power (SoC, memory, display at its current brightness, radios) as %/hr of battery
     charge, about once a second; wh, the battery's capacity in Wh, turns it into watts. It is a battery
@@ -426,6 +483,9 @@ def energy(ph, out, wh, tokens):
     the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
     figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
     jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], None)]
+    if gguf:
+        jobs.append(("llama", ["-m", f"@docs/{LLAMA_GGUF}", "-p", "0", "-n", str(tokens), *LLAMA_FLAGS],
+                     {"WHITTLE_TOOL": "llama-bench"}))
     res = {"battery_wh": wh, "tokens": tokens, "method": "xctrace Power Profiler, SystemPowerLevel (%/hr of battery, ~1 s)",
            "covers": "whole phone, display on"}
     (out / "energy").mkdir(exist_ok=True)
@@ -442,7 +502,11 @@ def energy(ph, out, wh, tokens):
         finally:
             rec.send_signal(signal.SIGINT)  # xctrace stops and saves on ^C
             rec.communicate(timeout=600)
-        sec = last_json(o)["seconds"]
+        if side == "whittle":
+            sec = last_json(o)["seconds"]
+        else:
+            r = json.loads(o.strip().splitlines()[-1])
+            sec = r["n_gen"] / r["avg_ts"]
         smp = power_samples(trace)
         a, b = info["time_end"] - sec, info["time_end"]
         pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
@@ -467,7 +531,7 @@ def energy_table(en):
     L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; battery {en['battery_wh']} Wh)", "",
          "| Engine | tok/s | Power, W | Idle, W | J/token | J/token above idle | Display brightness | Thermal |",
          "|---|---|---|---|---|---|---|---|"]
-    for side in ("whittle",):
+    for side in ("whittle", "llama"):
         e = en.get(side)
         if not e:
             continue
@@ -563,6 +627,28 @@ def summary(res):
                      f"{100 * ffn / tot:.0f}% / {100 * x.get('deltanet', 0) / tot:.0f}% / {100 * x.get('head', 0) / tot:.0f}% / "
                      f"{100 * att / tot:.0f}% |")
         L.append("")
+    lb = (res.get("llama") or {}).get("bench")
+    if lb:
+        ll = res["llama"]
+        L += [f"## The same model on llama.cpp ({ll['file']}, whittle-llama.cpp {ll.get('fork', '?')}, llama-bench -fa 1, "
+              "one rep each)", "", "| Measure | Whittle engine | llama.cpp |", "|---|---|---|"]
+
+        def cell(x, unit):
+            if not x:
+                return "–"
+            return f"{x['s'] * 1000:.0f} ms{mark(x['thermal'])}" if unit == "s" else f"{x['tps']:.1f}{mark(x['thermal'])}"
+
+        rows = [("tg128", "tg128, tok/s", "tps"), ("pp512", "pp512, tok/s", "tps")]
+        rows += [(f"ttft{P}", f"time to first token, {P} tokens", "s") for P in ttft_p()]
+        rows += [("depth4096", "decode at 4k, tok/s", "tps")]
+        for k, name, unit in rows:
+            if k in lb:
+                L.append(f"| {name} | {cell((b or {}).get(k), unit)} | {cell(lb.get(k), unit)} |")
+        for k, name in (("tg128", "new chat"), ("depth4096", "4k")):
+            fp = (lb.get(k) or {}).get("footprint")
+            if fp:
+                L.append(f"| peak memory, {name}, GB | – | {fp['peak'] / 1e9:.2f} |")
+        L.append("")
     if any("*" in l for l in L if l.startswith("|")):
         L += [footnote(), ""]
     if res.get("energy"):
@@ -576,6 +662,10 @@ def main():
     ap.add_argument("--model", required=True, help="the Mac's copy of the .whittlebin that is (or will be) on the phone")
     ap.add_argument("--device", help="devicectl identifier (default: the one attached iPhone)")
     ap.add_argument("--build", action="store_true", help="build and install WhittleBench first")
+    ap.add_argument("--llama-ios", help="with --build: whittle-llama.cpp's iOS build directory, to link llama-bench "
+                                        "into the app (ios/iphone_setup.sh --with-llama-cpp makes it)")
+    ap.add_argument("--gguf", help="llama: the Mac's copy of the model as a GGUF, on the phone (or pushed with "
+                                   "--push-model) as Documents/model.gguf")
     ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB)")
     ap.add_argument("--short", action="store_true", help="skip the 4,096-token jobs")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
@@ -607,10 +697,13 @@ def main():
     dev = a.device or find_iphone()
     model = Path(a.model).expanduser()
     if a.build:
-        build(dev)
+        build(dev, a.llama_ios)
     if a.push_model:
         log(f"copying {model.name} to the phone ...")
         push(dev, model, "Documents/model.whittlebin")
+        if a.gguf:
+            log(f"copying {Path(a.gguf).name} to the phone ...")
+            push(dev, Path(a.gguf).expanduser(), f"Documents/{LLAMA_GGUF}")
     env = dict(kv.split("=", 1) for kv in a.env.split(";") if kv)
     pinfo = device_info(dev)
     out = Path(a.out or f"ios_bench_{(pinfo['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}")
@@ -645,13 +738,21 @@ def main():
     if "profile" in only:
         res["profile"] = profile(ph, depths=(0, 4096) if LONG else (0,))
         save()
+    if "llama" in only:
+        if not a.gguf:
+            sys.exit("llama needs --gguf (the model as a GGUF, made by whittle-llama.cpp's convert_whittlebin_to_gguf.py)")
+        g = Path(a.gguf).expanduser()
+        rev = HERE / "build" / "llama_rev.txt"
+        res["llama"] = {"file": g.name, "sha256": db.sha256(g), "bytes": g.stat().st_size,
+                        "fork": rev.read_text().strip() if rev.exists() else "unknown", "bench": llama(ph)}
+        save()
     missing = 0
     if "energy" in only:
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
                      "battery drain then, so unplug it first")
-        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens)
-        missing += "missing" in res["energy"]["whittle"]
+        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf))
+        missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama") if k in res["energy"])
         save()
     if a.sweep:
         variants = [(v, dict(kv.split("=", 1) for kv in v.split(";") if kv)) for v in a.sweep]

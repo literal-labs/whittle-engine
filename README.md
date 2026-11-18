@@ -26,9 +26,25 @@ make            # tg_cli and tg_server
 make ios        # build/ios/libwhittle_engine.a, for the iOS app
 ```
 
+## Model files
+
+Whittle 9B, internal for now: the [whittle-9b folder](https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) on the Literal Labs Share drive
+(1. Engineering / Research / Whittle / whittle-9b). Download into `~/whittle-bench/models/`, then check them:
+
+| File | Size | For | sha256 |
+|---|---|---|---|
+| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `10983aac71a78452dae9380f161e6a3a9adb54a9d2afc9aece42ede6d2a09331` |
+| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `ae3e5afda6c3788643553b6b838082b4813f98e041582ae71ac8f0e7bfd86b4c` |
+
+```sh
+cd ~/whittle-bench/models && shasum -a 256 -c SHA256SUMS    # SHA256SUMS is in the same folder
+```
+
+The benches' parity references are for exactly these files: another file reports "no reference".
+
 ## Run
 
-You need a Whittle model file (`.whittlebin`).
+You need a Whittle model file (`.whittlebin`; see [Model files](#model-files)).
 
 ```sh
 ./tg_cli model.whittlebin --metal --chat -p "Explain why the sky is blue." -n 256
@@ -64,7 +80,7 @@ works).
    **Settings > Privacy & Security > Developer Mode** (the phone restarts). Set **Settings >
    Display & Brightness > Auto-Lock** to **Never** while measuring.
 2. **Set up the Mac (once):** `ios/iphone_setup.sh`, then put the model in
-   `~/whittle-bench/models/`.
+   `~/whittle-bench/models/` (see [Model files](#model-files)).
 3. **Check it works (about 5 minutes):** `python3 ios/iphone_bench.py --smoke`. The first time,
    trust the app on the phone (**Settings > General > VPN & Device Management**) and run it again.
    Look for `parity: PASS`.
@@ -72,6 +88,14 @@ works).
    cool. Each timed job waits for iOS to report the thermal state as nominal. Add
    `--battery-wh WH` with the phone unplugged to measure energy per token (the iPhone 17 Pro's
    battery is 16.56 Wh in regulatory filings).
+
+**The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
+also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
+(it clones the fork into `~/whittle-bench`; `--with-llama-cpp=DIR` builds a checkout you have). With the
+model as a GGUF in `~/whittle-bench/models/` too (`whittle-9b-WTG.gguf`), `iphone_bench.py` links
+`llama-bench` into the app and adds a step: tg128, pp512, time to first token, decode at 4k and peak
+memory on llama.cpp, each from the nominal thermal state, beside the engine's in `summary.md`.
+`--no-llama` skips it.
 
 Results land in `iphone_bench_<phone>_<date>/`, with `summary.md` the readable part and `csv/` every
 number as a row (see [Results as CSV](#results-as-csv)). `ios/ios_bench.py` has every option for

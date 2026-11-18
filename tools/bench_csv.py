@@ -10,7 +10,7 @@ redo the CSVs of an older results folder. It writes <folder>/csv/:
 - throughput.csv  tok/s: decode (tg128, at a depth, served chat) and prefill (pp512)
 - ttft.csv        time to first token, ms, by prompt length
 - energy.csv      mWh per generated token
-- memory.csv      GB: the model file, which the GPU maps and reads in place
+- memory.csv      GB: the model file, which the GPU maps and reads in place (and, for llama.cpp, the process's peak)
 - device.csv      the machine: one row with its spec, the engine, the model file and the parity result
 
 Every row carries where it came from (`source`, with the device's spec in words), its date (`at`) and who
@@ -31,9 +31,9 @@ from pathlib import Path
 
 MODEL_ID = "whittle-ternary-9b"
 COLS = {
-    "throughput": "device,phase,setting,model,decoding,sampler,engine,knife,checkpoint,basis,value,source,at,by",
-    "ttft": "device,prompt,model,setting,engine,knife,checkpoint,value,source,at,by",
-    "energy": "device,setting,model,decoding,sampler,engine,knife,checkpoint,basis,value,source,at,by",
+    "throughput": "device,phase,setting,model,decoding,sampler,engine,basis,value,source,at,by",
+    "ttft": "device,prompt,model,setting,engine,value,source,at,by",
+    "energy": "device,setting,model,decoding,sampler,engine,basis,value,source,at,by",
     "memory": "device,context,model,part,engine,value,source,at,by",
     "device": "device,kind,chip,model_id,cpu_cores,gpu,gpu_cores,metal,mem_gb,gpu_budget_gb,os,os_build,"
               "power,low_power,engine,model_file,model_sha256,model_gb,parity,date,by",
@@ -87,7 +87,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
     rows = {k: [] for k in COLS}
 
     def base():
-        return {"device": dev, "model": model_id, "knife": "", "checkpoint": "", "at": at, "by": by}
+        return {"device": dev, "model": model_id, "at": at, "by": by}
 
     # results from before the run log: the machine's power state at the start and the end
     runs = res.get("runs") or [{"power": m["power"], "power_after": res.get("power_after", "AC Power")}]
@@ -179,7 +179,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     rows = {k: [] for k in COLS}
 
     def base():
-        return {"device": dev, "model": model_id, "knife": "", "checkpoint": "", "at": at, "by": by}
+        return {"device": dev, "model": model_id, "at": at, "by": by}
 
     def th(x):
         return f", thermal {' -> '.join(x['thermal'])}" if x.get("thermal") else ""
@@ -231,6 +231,44 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
                                "value": size, "at": at, "by": by,
                                "source": f"{res['model']['file']}, {size * 1e9:,.0f} bytes, mapped and read in place by "
                                          f"the GPU, on the {dev} ({spec})"})
+    ll = res.get("llama") or {}
+    lb = ll.get("bench") or {}
+    if lb:
+        # the same model as a GGUF on whittle-llama.cpp, from the same app: settings say llama.cpp, as on the Mac
+        leng = (f"whittle-llama.cpp {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), WTG GGUF, Metal, "
+                "flash attention, f16 KV cache")
+        lsrc = (f"{where}: {ll['file']} (sha256 {ll['sha256'][:12]}) through llama-bench -ngl 99 -fa 1 -r 1 in the same app")
+        lbase = {**base(), "engine": leng}
+        for k, setting, phase, how in (("tg128", "tg128", "decode", "-p 0 -n 128"), ("pp512", "pp512", "prefill", "-p 512 -n 0"),
+                                       ("depth4096", "4k", "decode", "-p 0 -n 128 -d 4096")):
+            if k in lb:
+                t.append({**lbase, "phase": phase, "setting": setting + ", llama.cpp" + suf,
+                          "decoding": "plain" if phase == "decode" else "", "sampler": "", "basis": "", "value": lb[k]["tps"],
+                          "source": f"{lsrc}, {how}{th(lb[k])}"})
+        for k, x in lb.items():
+            if k.startswith("ttft"):
+                p_ = int(k[4:])
+                rows["ttft"].append({**lbase, "prompt": p_, "setting": "llama.cpp" + suf, "value": x["s"] * 1000,
+                                     "source": f"{lsrc}, -p {p_} -n 0{th(x)}"})
+        for k, ctx, how in (("tg128", "New chat", "-p 0 -n 128"), ("depth4096", "4k", "-p 0 -n 128 -d 4096")):
+            fp = (lb.get(k) or {}).get("footprint")
+            if not fp:
+                continue
+            m_ = {"device": dev, "context": ctx + ", llama.cpp" + suf, "model": model_id, "engine": leng, "at": at, "by": by}
+            rows["memory"].append({**m_, "part": "file", "value": ll["bytes"] / 1e9,
+                                   "source": f"{ll['file']}, {ll['bytes']:,} bytes, mapped and read in place by the GPU, "
+                                             f"on the {dev} ({spec})"})
+            rows["memory"].append({**m_, "part": "process", "value": fp["peak"] / 1e9,
+                                   "source": f"llama-bench {how} in the WhittleBench app, task_info "
+                                             f"ledger_phys_footprint_peak {fp['peak']:,} bytes, on the {dev} ({spec})"})
+    el = (res.get("energy") or {}).get("llama")
+    if lb and el and "missing" not in el:
+        e = res["energy"]
+        rows["energy"].append({**base(), "engine": leng, "setting": f"New chat, {e['tokens']:,}-token decode, llama.cpp" + suf,
+                               "decoding": "plain", "sampler": "", "basis": "", "value": el["J_per_token"] / 3.6,
+                               "source": f"{lsrc}, -p 0 -n {e['tokens']}: {e['method']}, {e['covers']}, battery "
+                                         f"{e['battery_wh']} Wh, unplugged; {el['W']:.2f} W over {el['tps']:.1f} tok/s, "
+                                         f"display at {el['brightness']:.0f}% brightness{th(el)}"})
     batt = ph.get("battery") or {}
     rows["device"].append({"device": dev, "kind": "iphone", "chip": ph["gpu"].replace(" GPU", ""), "model_id": ph.get("product"),
                            "cpu_cores": "", "gpu": ph.get("gpu"), "gpu_cores": "", "metal": "apple10" if ph.get("apple10") else
