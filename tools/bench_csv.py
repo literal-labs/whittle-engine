@@ -26,6 +26,7 @@ import argparse
 import getpass
 import csv
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -191,6 +192,21 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
 # ------------------------------------------------------------------ iPhone (ios_bench.py)
 
 
+def job_footprint(folder, label):
+    """The app's footprint for a job, from its jobs/NNN_<label>.info.json (results folders from before the bench
+    kept it), or None."""
+    for p in sorted(Path(folder).glob(f"jobs/*_{label}.info.json"), reverse=True):
+        if not re.fullmatch(rf"\d+_{label}\.info\.json", p.name):  # not llama_<label>
+            continue
+        try:
+            fp = json.loads(p.read_text()).get("footprint")
+        except (OSError, ValueError):
+            continue
+        if fp and fp.get("peak"):
+            return fp
+    return None
+
+
 def ios_rows(res, by, folder, model_id=MODEL_ID):
     ph, eng, at = res["phone"], res["engine"], res["date"]
     dev = ph["device"] or "iPhone"
@@ -257,11 +273,18 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
                                          f"{en['brightness']:.0f}% brightness{th(en)}"})
     size = model_gb(res, folder)
     measured = any(rows[k] for k in ("throughput", "ttft", "energy"))  # a smoke check (parity only) measures nothing
-    for ctx in ("New chat", "4k") if size and measured else ():
+    for ctx, k, how in (("New chat", "tg128", "decode:0:128"), ("4k", "depth4096", "decode:4096:128")) if size and measured else ():
         rows["memory"].append({"device": dev, "context": ctx, "model": model_id, "part": "file", "engine": engine,
                                "value": size, "at": at, "by": by,
                                "source": f"{res['model']['file']}, {size * 1e9:,.0f} bytes, mapped and read in place by "
                                          f"the GPU, on the {dev} ({spec})"})
+        fp = ((res.get("bench") or {}).get(k) or {}).get("footprint") or job_footprint(folder, k)
+        if fp:
+            rows["memory"].append({"device": dev, "context": ctx, "model": model_id, "part": "process", "engine": engine,
+                                   "value": fp["peak"] / 1e9, "at": at, "by": by,
+                                   "source": f"tg_cli --time {how} in the WhittleBench app, task_info "
+                                             f"ledger_phys_footprint_peak {fp['peak']:,} bytes (KV cache, DeltaNet state "
+                                             f"and buffers; the mapped file's pages are not counted), on the {dev} ({spec})"})
     ll = res.get("llama") or {}
     lb = ll.get("bench") or {}
     if lb:

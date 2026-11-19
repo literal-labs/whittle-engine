@@ -344,7 +344,8 @@ def bench(ph):
         return s, info
 
     s, i = t("tg128", "decode:0:128", 160)
-    b["tg128"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]], "battery": i.get("battery_start")}
+    b["tg128"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]], "battery": i.get("battery_start"),
+                  "footprint": i.get("footprint")}
     s, i = t("pp512", "prompt:512", 528)
     b["pp512"] = {"tps": 512 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
     for P in ttft_p():
@@ -352,7 +353,8 @@ def bench(ph):
         b[f"ttft{P}"] = {"s": s, "thermal": [i["thermal_start"], i["thermal_end"]]}
     if LONG:
         s, i = t("depth4096", "decode:4096:128", 4096 + 160)
-        b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
+        b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]],
+                          "footprint": i.get("footprint")}
     return b
 
 
@@ -603,6 +605,10 @@ def summary(res):
               f"| {b['tg128']['tps']:.1f}{mark(b['tg128']['thermal'])} | {b['pp512']['tps']:.0f}{mark(b['pp512']['thermal'])} | "
               + " | ".join(f"{b[f'ttft{P}']['s']:.2f} s{mark(b[f'ttft{P}']['thermal'])}" for P in ttft_p())
               + (f" | {b['depth4096']['tps']:.1f}{mark(b['depth4096']['thermal'])} |" if "depth4096" in b else " | – |"), ""]
+        mem = [f"{name} {b[k]['footprint']['peak'] / 1e9:.2f} GB" for k, name in (("tg128", "new chat"), ("depth4096", "4k"))
+               if (b.get(k) or {}).get("footprint")]
+        if mem:
+            L += ["Peak memory beyond the model file (the app's physical footprint): " + ", ".join(mem) + ".", ""]
     g = res.get("gen")
     if g:
         n = len(next(iter(g.values()))["runs"])
@@ -646,8 +652,10 @@ def summary(res):
                 L.append(f"| {name} | {cell((b or {}).get(k), unit)} | {cell(lb.get(k), unit)} |")
         for k, name in (("tg128", "new chat"), ("depth4096", "4k")):
             fp = (lb.get(k) or {}).get("footprint")
-            if fp:
-                L.append(f"| peak memory, {name}, GB | – | {fp['peak'] / 1e9:.2f} |")
+            efp = ((b or {}).get(k) or {}).get("footprint")
+            if fp or efp:
+                gbs = [f"{x['peak'] / 1e9:.2f}" if x else "–" for x in (efp, fp)]
+                L.append(f"| peak memory beyond the model file, {name}, GB | {gbs[0]} | {gbs[1]} |")
         L.append("")
     if any("*" in l for l in L if l.startswith("|")):
         L += [footnote(), ""]
