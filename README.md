@@ -108,11 +108,14 @@ only if it asks for them (`builtin_tools`). MTP is on by default, at the draft c
 on this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
 `--api-key`; from another device, use an API client with the key.
 
-To check the server and the UI against a running `tg_server`:
+To check the server and the UI against a running `tg_server`. They need, beyond the build:
+`pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2, which its chat
+template needs) for the first, and Node 22 or newer (`brew install node`) with Google Chrome for the
+second.
 
 ```sh
-python3 tests/tg_server_test.py ~/whittle-bench/models/whittle-9b-mlx   # OpenAI client and chat template; pip install openai transformers
-node tests/tg_ui_e2e.mjs                                               # the page in headless Chrome (Node 22 or newer)
+python3 tests/tg_server_test.py ~/whittle-bench/models/whittle-9b-mlx   # OpenAI client and chat template
+node tests/tg_ui_e2e.mjs                                               # the page in headless Chrome
 ```
 
 The first checks the chat template against Hugging Face's (it needs only the tokenizer and template
@@ -188,12 +191,13 @@ and the CSVs keep each measurement whose own run was on mains.
 The same model as an MLX folder (`whittle-9b-mlx`, see [Model files](#model-files)) runs on stock
 `mlx-lm` with `trust_remote_code`: its model code ships in the folder. The bench measures it twice,
 with Whittle's MLX kernels (the default) and on stock MLX operations only (`WHITTLE_MLX_STOCK=1`), the
-like-for-like comparison with other MLX packs.
+like-for-like comparison with other MLX packs. It needs Python 3.11 or newer (`setup.sh` finds one, or
+says to `brew install python@3.12`).
 
 ```sh
 tools/mlx_bench/setup.sh                                  # once: ~/whittle-bench/venv-mlx with mlx 0.32.4, mlx-lm 0.32.2; macmon
 ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke   # minutes
-~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx           # about 30 min, on mains
+~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx           # 5-10 min on an M5, on mains
 ```
 
 It checks parity first (the argmax over the engine's fixed text and a greedy chat reply, against the

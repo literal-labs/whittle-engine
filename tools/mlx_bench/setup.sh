@@ -9,7 +9,7 @@ VENV="${1:-$HOME/whittle-bench/venv-mlx}"
 [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || { echo "needs an Apple-silicon Mac"; exit 1; }
 # mlx-lm 0.32 needs python 3.11 or newer; the Xcode command-line tools' python3 is older
 PY=""
-for p in python3.13 python3.12 python3.11 python3; do
+for p in python3.14 python3.13 python3.12 python3.11 $(ls /opt/homebrew/bin/python3.* /usr/local/bin/python3.* 2>/dev/null | grep -E '/python3\.[0-9]+$' | sort -rV) python3; do
   if command -v "$p" >/dev/null && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then PY="$p"; break; fi
 done
 [ -n "$PY" ] || { echo "needs python 3.11 or newer: brew install python@3.12, then run this again"; exit 1; }
@@ -24,4 +24,4 @@ echo
 echo "Ready. Put the whittle-9b-mlx folder (from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X)"
 echo "in ~/whittle-bench/models/ and check it (cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS), then:"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke    # minutes"
-echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, ~30 min"
+echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, 5-10 min on an M5"

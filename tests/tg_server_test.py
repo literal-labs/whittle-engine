@@ -10,7 +10,7 @@ Usage: tg_server_test.py <tokenizer dir> [base_url]   (default http://127.0.0.1:
 
 The tokenizer dir is any folder with the model's tokenizer.json, tokenizer_config.json and
 chat_template.jinja: the whittle-9b-mlx folder (see Model files in the README) has them. Needs
-`pip install openai transformers`.
+`pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2).
 """
 
 import json

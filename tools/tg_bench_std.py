@@ -45,6 +45,8 @@ TTFT_P = (128, 512, 1024, 4096, 16384, 32768)
 COOL_C = 50.0      # every measurement starts with the GPU below this (deg C), or after COOL_MAX_S
 COOL_MAX_S = 600
 IDLE_S = 15        # idle baseline window before each energy run (s)
+IDLE_MAX_W = 2.0  # an idle baseline above this: something else is running
+IDLE_TRIES, IDLE_WAIT_S = 3, 30  # a busy baseline is measured again, after a wait, this many times in all
 POWER = None       # the macmon sampler, always on: thermal state and clocks of every measurement
 META = []          # (label, seconds, mean GPU MHz, max GPU temp) per measurement
 PEAK = {}          # tg_cli --time spec: the process's peak memory footprint (bytes, /usr/bin/time -l), latest run
@@ -151,13 +153,21 @@ class Power:
 
 
 def idle(power):
-    """Idle baseline (W): median all_power over IDLE_S seconds with nothing running, and its spread."""
-    t = time.time()
-    time.sleep(IDLE_S)
-    w = sorted(x[1] for x in power.window(t, time.time()))
-    if not w:
-        return {"w": float("nan"), "min": None, "max": None, "samples": 0}
-    return {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w)}
+    """Idle baseline (W): median all_power over IDLE_S seconds with nothing running, and its spread. A
+    baseline above IDLE_MAX_W (a passing background task) is measured again after IDLE_WAIT_S, up to
+    IDLE_TRIES windows in all; the last is returned, and the caller flags it if it is still busy."""
+    for i in range(IDLE_TRIES):
+        t = time.time()
+        time.sleep(IDLE_S)
+        w = sorted(x[1] for x in power.window(t, time.time()))
+        if not w:
+            return {"w": float("nan"), "min": None, "max": None, "samples": 0}
+        base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1}
+        if base["w"] <= IDLE_MAX_W or i == IDLE_TRIES - 1:
+            return base
+        log(f"idle {base['w']:.2f} W, above {IDLE_MAX_W:.0f} W: something else is running; measuring again in "
+            f"{IDLE_WAIT_S} s")
+        time.sleep(IDLE_WAIT_S)
 
 
 def power_source():
@@ -256,8 +266,8 @@ def main():
             if "energy" not in skip and r == 0:
                 e = x["energy"] = energy(arm, power)
                 log(f"[r{r}] {n}: energy {e['tps']:.1f} tok/s, {e['all_w']:.2f} W total, idle {e['idle_w']:.2f} W "
-                    f"({e['idle']['min']:.2f}-{e['idle']['max']:.2f}), {e['mwh_per_tok_total']:.4f} mWh/tok total, "
-                    f"{e['mwh_per_tok_net']:.4f} net; GPU {e['gpu_mhz']:.0f} MHz {e['gpu_temp_c']:.0f} C; "
+                    f"({e['idle']['min']:.2f}-{e['idle']['max']:.2f}), {e['mwh_per_tok_total'] * 3.6:.3f} J/tok total, "
+                    f"{e['mwh_per_tok_net'] * 3.6:.3f} net; GPU {e['gpu_mhz']:.0f} MHz {e['gpu_temp_c']:.0f} C; "
                     f"{e['power_source']}")
             save()
     power.close()

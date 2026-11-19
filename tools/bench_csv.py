@@ -160,13 +160,12 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                                          f"tokens), /usr/bin/time -l peak memory footprint {peak[d]:,} "
                                                          f"bytes: KV cache, DeltaNet state and buffers; the mapped "
                                                          f"file's pages are not counted"})
-    default = res.get("mtp_default")
     for name, a in (res.get("served") or {}).items():
         if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")):
             continue
         used.add(a.get("when"))
         k = a["mtp"]
-        setting = SERVED_SET + (f", {drafts(k)}" if k and default and k != default else "")
+        setting = SERVED_SET + (f", {drafts(k)}" if k else "")
         src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server (OpenAI-compatible), streamed chat requests, "
                f"4 prompts x greedy/T 0.6/T 1.0, 512 output tokens with end of sequence ignored, decode = (tokens - 1) "
                f"over first to last token, mean of {len(a['runs'])}; {name}"
@@ -394,9 +393,12 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
             rows["memory"].append({**mb, "part": "file", "value": mod["bytes"] / 1e9,
                                    "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes, loaded by mlx-lm, {where}"})
             if x.get("peak_bytes"):
-                rows["memory"].append({**mb, "part": "process", "value": x["peak_bytes"] / 1e9,
+                # beyond the weights, as the engine's and llama.cpp's process rows are beyond the mapped file:
+                # mlx-lm loads the weights into the footprint, so the file row already counts them
+                rows["memory"].append({**mb, "part": "process", "value": (x["peak_bytes"] - mod["bytes"]) / 1e9,
                                        "source": f"{how}, /usr/bin/time -l peak memory footprint {x['peak_bytes']:,} "
-                                                 f"bytes, {where}"})
+                                                 f"bytes less the {mod['bytes']:,} bytes of loaded weights "
+                                                 f"(KV cache, DeltaNet state and buffers), {where}"})
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
                            "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "),

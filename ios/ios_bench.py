@@ -599,11 +599,13 @@ def summary(res):
         L += [f"**Parity: {res['parity_verdict']['result']}.**", ""]
     b = res.get("bench")
     if b:
+        # every TTFT the results hold, not ttft_p(): a later step run with --short (the profile) rewrites this
+        tp = [P for P in TTFT_P if f"ttft{P}" in b]
         L += ["## Bench (tg_cli --time, greedy, random-token prompts, one rep each)", "",
-              "| tg128 | pp512 | " + " | ".join(f"TTFT {P}" for P in ttft_p()) + " | Decode at 4k |",
-              "|---" * (3 + len(ttft_p())) + "|",
+              "| tg128 | pp512 | " + " | ".join(f"TTFT {P}" for P in tp) + " | Decode at 4k |",
+              "|---" * (3 + len(tp)) + "|",
               f"| {b['tg128']['tps']:.1f}{mark(b['tg128']['thermal'])} | {b['pp512']['tps']:.0f}{mark(b['pp512']['thermal'])} | "
-              + " | ".join(f"{b[f'ttft{P}']['s']:.2f} s{mark(b[f'ttft{P}']['thermal'])}" for P in ttft_p())
+              + " | ".join(f"{b[f'ttft{P}']['s']:.2f} s{mark(b[f'ttft{P}']['thermal'])}" for P in tp)
               + (f" | {b['depth4096']['tps']:.1f}{mark(b['depth4096']['thermal'])} |" if "depth4096" in b else " | – |"), ""]
         mem = [f"{name} {b[k]['footprint']['peak'] / 1e9:.2f} GB" for k, name in (("tg128", "new chat"), ("depth4096", "4k"))
                if (b.get(k) or {}).get("footprint")]
@@ -645,7 +647,7 @@ def summary(res):
             return f"{x['s'] * 1000:.0f} ms{mark(x['thermal'])}" if unit == "s" else f"{x['tps']:.1f}{mark(x['thermal'])}"
 
         rows = [("tg128", "tg128, tok/s", "tps"), ("pp512", "pp512, tok/s", "tps")]
-        rows += [(f"ttft{P}", f"time to first token, {P} tokens", "s") for P in ttft_p()]
+        rows += [(f"ttft{P}", f"time to first token, {P} tokens", "s") for P in TTFT_P]
         rows += [("depth4096", "decode at 4k, tok/s", "tps")]
         for k, name, unit in rows:
             if k in lb:

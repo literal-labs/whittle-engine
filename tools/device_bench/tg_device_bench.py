@@ -55,7 +55,7 @@ MODEL_NAME = "whittle-ternary-9b"
 # A Mac at rest draws well under 1 W (an M5: 0.2-0.4 W, macmon all_power). Above this, with
 # nothing of ours running, something else is working (a call, a build, indexing) and the speed
 # and energy that follow aren't the engine's alone: the arm is kept but flagged BUSY.
-IDLE_MAX_W = 2.0
+IDLE_MAX_W = bs.IDLE_MAX_W
 
 
 def log(m):
@@ -569,8 +569,9 @@ def summary(res):
             if match and p not in match:
                 # see compare(): the two prefill paths' attention kernels add in different orders
                 note = (" Expected: this Mac takes the other path, whose prefill attention adds in a different "
-                        "order. The ~3k-token prompt's reply reaches a token whose top two logits are tied on one path "
-                        "(logits are bf16) and one bf16 step apart on the other, so the paths pick different tokens.")
+                        "order. A long greedy reply can reach a token whose top two logits are tied on one path "
+                        "(logits are bf16) and one bf16 step apart on the other; from there the paths pick different "
+                        "tokens.")
             L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: decode logits {x['logits']}, "
                      f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.{note}")
         L.append("")

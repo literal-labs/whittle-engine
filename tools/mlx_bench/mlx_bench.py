@@ -215,14 +215,22 @@ def summary(res):
 
         row("tg128", lambda b: f"{b['tg128']['tps']:.1f} tok/s")
         row("pp512", lambda b: f"{b['pp512']['tps']:.0f} tok/s")
+        def at(x, k):  # a results dict's int key, also as read back from mlx_bench.json (a string)
+            return x[k] if k in x else x[str(k)]
+
         for P in TTFT_P:
-            row(f"time to first token, {P:,} tokens", lambda b, P=P: f"{b['ttft'][P]['s'] * 1000:.0f} ms")
+            row(f"time to first token, {P:,} tokens", lambda b, P=P: f"{at(b['ttft'], P)['s'] * 1000:.0f} ms")
         for d in DEPTHS_FULL:
-            row(f"decode at {d // 1024}k", lambda b, d=d: f"{b['depth'][d]['tps']:.1f} tok/s")
-        row("peak memory, new chat", lambda b: f"{b['tg128']['peak_bytes'] / 1e9:.2f} GB")
+            row(f"decode at {d // 1024}k", lambda b, d=d: f"{at(b['depth'], d)['tps']:.1f} tok/s")
+        wb = res["model"]["bytes"]
+        row("peak memory, new chat", lambda b: f"{b['tg128']['peak_bytes'] / 1e9:.2f} GB, "
+            f"{(b['tg128']['peak_bytes'] - wb) / 1e9:.2f} beyond the weights")
         row("energy, 1,024-token decode", lambda b: f"{b['energy']['j_per_tok']:.3f} J/token"
             + (" (BUSY: re-run with the Mac idle)" if b["energy"]["busy"] else ""))
         L.append("")
+    for what, why in (res.get("stopped") or {}).items():
+        L += [f"**{'The run' if what == 'run' else 'MLX' + ARMS[what][1][5:]} stopped before the end:** "
+              + why.strip().splitlines()[-1] if why.strip() else "", ""]
     return "\n".join(L) + "\n"
 
 
@@ -310,8 +318,15 @@ def main():
             try:
                 for arm in a.arms.split(","):
                     log(f"bench, {arm}: {ARMS[arm][2]} ...")
-                    res["bench"][arm] = bench(model, arm, power, a.full, a.smoke)
+                    try:
+                        res["bench"][arm] = bench(model, arm, power, a.full, a.smoke)
+                    except Exception as e:  # keep the other arms and write what was measured
+                        res.setdefault("stopped", {})[arm] = str(e)[-1500:]
+                        log(f"bench, {arm}: stopped: {str(e)[-1500:]}")
                     save()
+            except KeyboardInterrupt:
+                res.setdefault("stopped", {})["run"] = "interrupted (Ctrl-C)"
+                log("interrupted: writing what was measured")
             finally:
                 if power:
                     power.close()
