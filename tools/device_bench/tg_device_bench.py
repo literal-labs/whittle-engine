@@ -3,8 +3,9 @@
 served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
 
   make tg                                                              # once
-  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # ~1-1.5 h, on mains, Mac left alone
-  tools/device_bench/tg_device_bench.py --model ... --only parity      # ~2 min, battery is fine
+  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 15-30 min on an M5, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model ... --only parity      # under a minute, battery is fine
+  tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
 
 What it runs, in order (--only picks a subset):
@@ -327,8 +328,10 @@ def served(arms, out, power, budget):
         base = bs.idle(power)
         busy = base["w"] > IDLE_MAX_W
         if busy or hot:
-            log(f"served {name}: the Mac is busy (idle {base['w']:.2f} W, GPU {'hot' if hot else 'cool'}); "
-                "measuring anyway, flagged BUSY")
+            why = ([f"something else is drawing power (idle {base['w']:.2f} W, above {IDLE_MAX_W:.0f} W)"] if busy else []) + \
+                  ([f"the GPU is still above {bs.COOL_C:.0f} C from the last run"
+                    + (" (a smoke check skips the cool-down)" if bs.COOL_MAX_S == 0 else "")] if hot else [])
+            log(f"served {name}: {'; '.join(why)}; measuring anyway, flagged BUSY")
         port = free_port()
         logf = open(out / f"server_{name}.log", "w")
         srv = subprocess.Popen([*cmd, "--port", str(port)], stdout=logf, stderr=subprocess.STDOUT)
@@ -349,7 +352,7 @@ def served(arms, out, power, budget):
                     r = request(url, prompt, think, samp, power)
                     r.update(prompt=pname, sampler=sname)
                     runs.append(r)
-                    pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok']:.4f} mWh/tok" if "all_w" in r else ""
+                    pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok'] * 3.6:.3f} J/tok" if "all_w" in r else ""
                     log(f"served {name} {pname} {sname}: {r['tps']:.1f} tok/s, ttft {r['ttft']:.3f}s{pw}")
             a = res[name] = {"family": fam, "mtp": k, "engine": engine, "runs": runs, "idle": base, "busy": busy or hot,
                              "tps": statistics.mean(r["tps"] for r in runs),
@@ -471,7 +474,10 @@ def main(families=("whittle",), prog=None):
     if "served" in only:
         power = bs.POWER = bs.Power()
         try:
-            res.setdefault("served", {}).update(served(served_arms(ctx), out, power, budget))
+            arms = served(served_arms(ctx), out, power, budget)
+            for x in arms.values():
+                x["when"] = run["when"]  # which run made it: bench_csv keeps it only if that run was on mains
+            res.setdefault("served", {}).update(arms)
         finally:
             power.close()
         save()
@@ -550,12 +556,19 @@ def summary(res):
     if v:
         L.append(f"**Parity: {v.get('result') or verdict(v)}.** MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in v["mtp_lossless"].items()) + ".")
         r = v["vs_ref"]
-        for p in ("default_path", "fallback_path"):
-            if r and r.get(p):
-                x = r[p]
-                same = sum(s == "identical" for s in x["generations"].values())
-                L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: logits {x['logits']}, "
-                         f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.")
+        paths = [p for p in ("default_path", "fallback_path") if r and r.get(p)]
+        match = [p for p in paths if r[p]["logits"] == "bit-identical"
+                 and all(g == "identical" for g in r[p]["generations"].values())]
+        for p in paths:
+            x = r[p]
+            same = sum(s == "identical" for s in x["generations"].values())
+            note = ""
+            if match and p not in match:
+                # see compare(): the two prefill paths' attention kernels add in different orders
+                note = (f" Expected: this Mac takes the other path, and the two paths' prefill attention adds in a "
+                        f"different order, so the ~3k-token prompt can turn at a near-tie.")
+            L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: logits {x['logits']}, "
+                     f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.{note}")
         L.append("")
     s = res.get("served") or {}
     if s:
@@ -586,7 +599,7 @@ def summary(res):
             en = x.get("energy")
             L.append(f"| {name} | {Path(p).stat().st_size / 1e9:.2f} GB | {x.get('tg128', float('nan')):.1f} | "
                      f"{x.get('pp512', float('nan')):.0f} | {f'{t4:.2f} s' if t4 else '-'} | {depth} | "
-                     + (f"{en['mwh_per_tok_total']:.4f} mWh/tok" + (" (busy)" if en['idle_w'] > IDLE_MAX_W else "") if en else "-") + " |")
+                     + (f"{en['mwh_per_tok_total'] * 3.6:.3f} J/tok" + (" (busy)" if en['idle_w'] > IDLE_MAX_W else "") if en else "-") + " |")
         for name, why in (b.get("skipped") or {}).items():
             L.append(f"| {name} | {why} | | | | | |")
         L.append("")

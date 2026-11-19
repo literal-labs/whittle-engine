@@ -10,8 +10,10 @@ group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head
   the prefill runs on the matrix units.
 - **Lossless speculative decoding.** The MTP head drafts tokens and one verify pass checks them;
   greedy output is the same token for token with MTP on or off.
-- **Bit-identical across paths.** The CPU, the GPU's decode and its prefill give the same logits,
-  and a Mac and an iPhone give the same tokens (`tools/device_bench/refs/` holds a reference).
+- **Bit-identical across devices.** The CPU, the GPU's decode and its prefill give the same logits,
+  and a Mac and an iPhone of the same GPU family give the same tokens (`tools/device_bench/refs/` holds a
+  reference). The M5's prefill and the M1–M4's give the same logits over the parity text; their attention
+  kernels add in different orders, so a long prompt can pick a different token at a near-tie.
 - **In-place weights.** The GPU reads the memory-mapped file directly, so the model's weights cost
   no allocated memory beyond the file's pages.
 - **An OpenAI-compatible server with a bundled chat UI**, a command-line tool, an iOS app, and the
@@ -22,6 +24,7 @@ group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head
 Needs an Apple-silicon Mac with the Xcode command-line tools (`xcode-select --install`).
 
 ```sh
+git clone https://github.com/literal-labs/whittle-engine.git && cd whittle-engine   # or: gh repo clone literal-labs/whittle-engine
 make            # tg_cli and tg_server
 make ios        # build/ios/libwhittle_engine.a, for the iOS app
 ```
@@ -101,21 +104,26 @@ memory on llama.cpp, each from the nominal thermal state, beside the engine's in
 
 Results land in `iphone_bench_<phone>_<date>/`, with `summary.md` the readable part and `csv/` every
 number as a row (see [Results as CSV](#results-as-csv)). `ios/ios_bench.py` has every option for
-running the steps by hand. `--by "Your Name"` sets who ran it (default: `git config user.name`).
+running the steps by hand. `--by "Your Name"` sets who ran it (default: `git config user.name`, else the
+Mac account's full name).
 
 ## Mac bench
 
 ```sh
 tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # minutes
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 1–1.5 h
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # under a minute, battery is fine
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 15–30 min on an M5, on mains
 ```
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
 1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
-`device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers.
+`device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the
+GPU takes to cool below 50 C before each measurement (13 minutes on an idle M5 MacBook Pro); `--full` adds
+the 8-bit KV cache and longer contexts. `--smoke --allow-battery` runs every step briefly, to check the tool
+itself rather than to measure. Running it again into the same folder (after plugging in, say) adds to it,
+and the CSVs keep each measurement whose own run was on mains.
 
 ## MLX bench
 
@@ -147,7 +155,7 @@ All three benches (the Mac, the iPhone and MLX) end by writing `csv/` in their r
 | `throughput.csv` | decode (tg128, at a depth, served or chat requests) and prefill (pp512) | tok/s |
 | `ttft.csv` | prompt length | time to first token, ms |
 | `energy.csv` | decode run | J per generated token |
-| `memory.csv` | context | GB: the model file (mapped and read in place by the GPU), and for llama.cpp and MLX the process's peak |
+| `memory.csv` | context | GB: the model file (mapped and read in place by the GPU, or for MLX loaded), and the process's peak memory footprint |
 | `device.csv` | run | the device's spec: chip, CPU and GPU cores, RAM, GPU memory budget, OS, power state, the engine commit, the model file's sha256, the parity result |
 
 Every row names the device, the setting, the engine and commit, where the number came from (`source`,

@@ -47,6 +47,7 @@ COOL_MAX_S = 600
 IDLE_S = 15        # idle baseline window before each energy run (s)
 POWER = None       # the macmon sampler, always on: thermal state and clocks of every measurement
 META = []          # (label, seconds, mean GPU MHz, max GPU temp) per measurement
+PEAK = {}          # tg_cli --time spec: the process's peak memory footprint (bytes, /usr/bin/time -l), latest run
 
 
 def log(m):
@@ -90,9 +91,15 @@ def measured(label, fn):
 def whittle(arm, spec, ctx):
     env = dict(os.environ, **arm["extra"])
     cmd = [arm["bin"], arm["model"], "--metal", "--time", spec, "--reps", "1", "--ctx", str(ctx)]
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    timed = Path("/usr/bin/time").exists()  # the peak memory footprint: what the process uses beyond the mapped file
+    PEAK.pop(spec, None)
+    p = subprocess.run((["/usr/bin/time", "-l"] if timed else []) + cmd, capture_output=True, text=True, env=env)
     if p.returncode:
         raise RuntimeError(f"{' '.join(cmd)}\n{p.stderr[-2000:]}")
+    for line in p.stderr.splitlines()[::-1] if timed else ():
+        if line.strip().endswith("peak memory footprint"):
+            PEAK[spec] = int(line.split()[0])
+            break
     return json.loads(p.stdout.strip().splitlines()[-1])["seconds"]
 
 
@@ -223,6 +230,7 @@ def main():
             x = rr.setdefault(n, {})
             if "basic" not in skip:
                 x["tg128"] = tps(arm, 0, 128)
+                x["peak_bytes"] = {"0": PEAK.get("decode:0:128")}
                 x["pp512"] = 512 / ttft(arm, 512)
                 log(f"[r{r}] {n}: tg128 {x['tg128']:.1f}  pp512 {x['pp512']:.0f}")
             if "mlperf" not in skip:
@@ -242,6 +250,7 @@ def main():
                 x["decode_at_depth"] = {}
                 for d in depths:
                     x["decode_at_depth"][d] = tps(arm, d, 128)
+                    x.setdefault("peak_bytes", {})[str(d)] = PEAK.get(f"decode:{d}:128")
                     log(f"[r{r}] {n}: decode d{d} {x['decode_at_depth'][d]:.1f}")
                     save()
             if "energy" not in skip and r == 0:
