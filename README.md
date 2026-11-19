@@ -119,9 +119,12 @@ Mac account's full name).
 
 ```sh
 tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # under a minute, battery is fine
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 15–30 min on an M5, on mains
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # 1. check: under a minute, battery is fine
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 15–30 min on an M5, on mains
 ```
+
+Step 1 only checks the engine against the reference Mac and gives no numbers; step 2 gives the numbers and
+refuses to start on battery.
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
 1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first

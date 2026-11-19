@@ -520,6 +520,9 @@ def main(families=("whittle",), prog=None):
     if only & {"bench", "served"} and not clean:
         log("a run was on battery or a smoke run: treat these numbers as a check only")
     text = summary(res)
+    if not res.get("bench", {}).get("arms") and not res.get("served"):
+        text += ("\n**No measurements yet: this was the parity check only.** For the speed, memory and energy "
+                 "numbers, plug the Mac in and run the same command without `--only` (15-30 min on an M5).\n")
     (out / "summary.md").write_text(text)
     print(text)
     bench_csv.write(out, a.by)
