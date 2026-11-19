@@ -568,9 +568,10 @@ def summary(res):
             note = ""
             if match and p not in match:
                 # see compare(): the two prefill paths' attention kernels add in different orders
-                note = (f" Expected: this Mac takes the other path, and the two paths' prefill attention adds in a "
-                        f"different order, so the ~3k-token prompt can turn at a near-tie.")
-            L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: logits {x['logits']}, "
+                note = (" Expected: this Mac takes the other path, whose prefill attention adds in a different "
+                        "order. The ~3k-token prompt's reply reaches a token whose top two logits are tied on one path "
+                        "(logits are bf16) and one bf16 step apart on the other, so the paths pick different tokens.")
+            L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: decode logits {x['logits']}, "
                      f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.{note}")
         L.append("")
     s = res.get("served") or {}

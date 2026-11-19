@@ -10,10 +10,12 @@ group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head
   the prefill runs on the matrix units.
 - **Lossless speculative decoding.** The MTP head drafts tokens and one verify pass checks them;
   greedy output is the same token for token with MTP on or off.
-- **Bit-identical across devices.** The CPU, the GPU's decode and its prefill give the same logits,
-  and a Mac and an iPhone of the same GPU family give the same tokens (`tools/device_bench/refs/` holds a
-  reference). The M5's prefill and the M1–M4's give the same logits over the parity text; their attention
-  kernels add in different orders, so a long prompt can pick a different token at a near-tie.
+- **Reproducible across devices.** A Mac and an iPhone of the same GPU family give bit-identical logits
+  and tokens (`tools/device_bench/refs/` holds a reference). The ways of computing the same thing add in
+  different orders and differ by rounding: prefill against decode, the M5's prefill against the
+  M1–M4's, the CPU against the GPU (prefill against decode: a KL of about 1e-3 over a 3,000-token prompt). Every output is rounded
+  to bf16, as in the trained model, so two tokens can tie, and a long greedy generation can then take the
+  other one.
 - **In-place weights.** The GPU reads the memory-mapped file directly, so the model's weights cost
   no allocated memory beyond the file's pages.
 - **An OpenAI-compatible server with a bundled chat UI**, a command-line tool, an iOS app, and the
