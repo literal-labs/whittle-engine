@@ -20,9 +20,6 @@ ran it (`by`), so rows from different people and machines can sit in one table. 
 device, setting and model as an earlier row are a newer reading of the same thing. Runs that were smoke
 checks, or on battery (Mac), give no rows: their numbers are only a check. A results folder that several runs
 added to keeps each measurement whose own run was on mains.
-
-TODO(pipeline): these are the columns of the team's results table; the measurement product (MeasureMill)
-should read the same results folders, so a tester's run lands there without anyone copying rows.
 """
 
 import argparse
