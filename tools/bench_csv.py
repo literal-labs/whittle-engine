@@ -364,12 +364,15 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         def reps(x):
             return f"median of {x['reps']}" if x["reps"] > 1 else "one run"
 
-        x = b["tg128"]
-        t.append({**base, "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "", "basis": "",
-                  "value": x["tps"], "source": f"{src}: 1-token prompt, 128-token decode, {reps(x)}"})
-        x = b["pp512"]
-        t.append({**base, "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "basis": "",
-                  "value": x["tps"], "source": f"{src}: a 512-token prompt's prefill rate (mlx-lm prompt_tps), {reps(x)}"})
+        # each measurement only if it landed: a run stopped part way keeps what it measured
+        if "tg128" in b:
+            x = b["tg128"]
+            t.append({**base, "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "", "basis": "",
+                      "value": x["tps"], "source": f"{src}: 1-token prompt, 128-token decode, {reps(x)}"})
+        if "pp512" in b:
+            x = b["pp512"]
+            t.append({**base, "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "basis": "",
+                      "value": x["tps"], "source": f"{src}: a 512-token prompt's prefill rate (mlx-lm prompt_tps), {reps(x)}"})
         for d, x in (b.get("depth") or {}).items():
             t.append({**base, "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
                       "sampler": "", "basis": "", "value": x["tps"],
@@ -385,7 +388,7 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
                                              f"{en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, not wall power; no idle "
                                              f"subtracted, idle {en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, "
                                              f"GPU {en['gpu_mhz']:.0f} MHz"})
-        mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")]
+        mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []
         if (b.get("depth") or {}).get(4096) or (b.get("depth") or {}).get("4096"):
             mem.append(("4k", (b["depth"].get(4096) or b["depth"].get("4096")), "4,096-token prompt, 128-token decode"))
         for ctx, x, how in mem:

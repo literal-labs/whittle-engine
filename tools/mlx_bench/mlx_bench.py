@@ -122,8 +122,8 @@ def med(x, k):
     return statistics.median(r[k] for r in x["runs"])
 
 
-def bench(model, arm, power, full, smoke):
-    b = {}
+def bench(model, arm, power, full, smoke, b):
+    """Fill b with the arm's measurements as each lands, so a run stopped part way keeps them."""
     reps = 1 if smoke else 3
     x = measure(model, arm, "gen", 1, 128, reps, power)
     b["tg128"] = {"tps": med(x, "tg_tps"), "reps": reps, "peak_bytes": x["peak_bytes"]}
@@ -319,7 +319,7 @@ def main():
                 for arm in a.arms.split(","):
                     log(f"bench, {arm}: {ARMS[arm][2]} ...")
                     try:
-                        res["bench"][arm] = bench(model, arm, power, a.full, a.smoke)
+                        bench(model, arm, power, a.full, a.smoke, res["bench"].setdefault(arm, {}))
                     except Exception as e:  # keep the other arms and write what was measured
                         res.setdefault("stopped", {})[arm] = str(e)[-1500:]
                         log(f"bench, {arm}: stopped: {str(e)[-1500:]}")
