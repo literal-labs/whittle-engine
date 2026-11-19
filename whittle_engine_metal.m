@@ -26,8 +26,12 @@
 #define WM_PF_CHUNK 512
 #endif
 #define WM_PF_GM 64
+/* Rows of the prefill's split-attention partials (pf_part, pf_ml): wm_pf_attn runs the split
+ * tokens this many at a time. At least WM_VERIFY_MAX, so a verify is one group. */
+#define WM_PF_PART_ROWS 32
 /* Rows of one MTP verify (whittle_metal_verify): the drafts plus the token before them. */
 #define WM_VERIFY_MAX 16
+_Static_assert(WM_PF_PART_ROWS >= WM_VERIFY_MAX, "WM_PF_PART_ROWS: a verify in one group");
 _Static_assert(WM_PF_GM % 8 == 0, "WM_PF_GM: the GEMM token tiles are 8 wide");
 _Static_assert(WM_PF_GM <= WM_PF_M && WM_PF_M % 2 == 0, "WM_PF_M: chunk depth");
 /* The matrix-unit GEMM's token tile comes in WM_PF_MM_TQ steps up to WM_PF_M,
@@ -4015,8 +4019,8 @@ static int wm_pf_alloc(wm_ctx *ctx, wm_sess *s) {
     WM_PF_BUF(pf_gate, M * (n_ff > attn_dim ? n_ff : attn_dim));
     WM_PF_BUF(pf_up, M * n_ff);
     WM_PF_BUF(pf_ctxv, M * attn_dim);
-    WM_PF_BUF(pf_part, M * (size_t)c->n_head * WM_ATTN_SPLIT_MAX * (size_t)c->head_dim);
-    WM_PF_BUF(pf_ml, M * (size_t)c->n_head * WM_ATTN_SPLIT_MAX * 2);
+    WM_PF_BUF(pf_part, WM_PF_PART_ROWS * (size_t)c->n_head * WM_ATTN_SPLIT_MAX * (size_t)c->head_dim);
+    WM_PF_BUF(pf_ml, WM_PF_PART_ROWS * (size_t)c->n_head * WM_ATTN_SPLIT_MAX * 2);
     WM_PF_BUF(pf_mixed, M * conv_dim);
     WM_PF_BUF(pf_cv, M * conv_dim);
     WM_PF_BUF(pf_g, M * n_v);
@@ -4466,42 +4470,7 @@ static void wm_pf_attn(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> enc
         nsplit_t[t] = nsplit;
         any_split |= nsplit > 1;
     }
-    if (any_split) {
-        id<MTLComputePipelineState> psplit =
-            grouped ? ctx->p_attn_gqa_split_g : ctx->p_attn_gqa_split;
-        NSUInteger tgw = psplit.maxTotalThreadsPerThreadgroup;
-        if (tgw > WM_ATTN_SPLIT_THREADS) tgw = WM_ATTN_SPLIT_THREADS;
-        tgw = (tgw / 32) * 32;
-        if (tgw < 32) tgw = 32;
-        [enc setComputePipelineState:psplit];
-        wm_bind(ctx, enc, s->kc, kv_off, 1);
-        wm_bind(ctx, enc, s->vc, kv_off, 2);
-        [enc setBytes:&head_dim length:4 atIndex:6];
-        [enc setBytes:&kv_dim length:4 atIndex:7];
-        [enc setBytes:&scale length:4 atIndex:8];
-        for (int t = 0; t < m; t++) {
-            if (nsplit_t[t] <= 1) continue;
-            const int len = pos0 + t + 1 - kv0_t[t];
-            const NSUInteger kv_t = kv_off + (NSUInteger)kv0_t[t] * wm_kv_row_bytes(ctx, kv_dim);
-            wm_bind(ctx, enc, s->kc, kv_t, 1);
-            wm_bind(ctx, enc, s->vc, kv_t, 2);
-            wm_bind(ctx, enc, s->pf_q, (NSUInteger)t * arow, 0);
-            wm_bind(ctx, enc, s->pf_part, (NSUInteger)t * part_row, 3);
-            wm_bind(ctx, enc, s->pf_ml, (NSUInteger)t * ml_row, 4);
-            [enc setBytes:&len length:4 atIndex:5];
-            if (grouped) {
-                [enc setBytes:&nsplit_t[t] length:4 atIndex:9];
-            } else {
-                [enc setBytes:&n_rep length:4 atIndex:9];
-                [enc setBytes:&nsplit_t[t] length:4 atIndex:10];
-                [enc setBytes:&c->n_head length:4 atIndex:11];
-            }
-            [enc dispatchThreadgroups:MTLSizeMake(
-                                          (NSUInteger)grid_heads * (NSUInteger)nsplit_t[t], 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(tgw, 1, 1)];
-        }
-    }
-    /* Unsplit tokens need no merge, so they run beside the split pass. */
+    /* Unsplit tokens need no merge, so they run first, beside the split groups below. */
     [enc setComputePipelineState:ctx->p_attn_gqa];
     wm_bind(ctx, enc, s->kc, kv_off, 1);
     wm_bind(ctx, enc, s->vc, kv_off, 2);
@@ -4521,22 +4490,66 @@ static void wm_pf_attn(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> enc
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->n_head, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+    /* Split tokens, WM_PF_PART_ROWS at a time: each group's split pass fills the partials,
+     * its merge reads them, and the next group reuses them. Each token's kernels and order
+     * are the same as in one pass, so the result is too; the partials stay 32 rows deep
+     * (16 MB on the 9B) instead of a chunk's 512. */
     if (any_split) {
-        barrier();
+        id<MTLComputePipelineState> psplit =
+            grouped ? ctx->p_attn_gqa_split_g : ctx->p_attn_gqa_split;
+        NSUInteger tgw = psplit.maxTotalThreadsPerThreadgroup;
+        if (tgw > WM_ATTN_SPLIT_THREADS) tgw = WM_ATTN_SPLIT_THREADS;
+        tgw = (tgw / 32) * 32;
+        if (tgw < 32) tgw = 32;
         NSUInteger mw = (NSUInteger)head_dim;
         const NSUInteger mcap = ctx->p_attn_merge.maxTotalThreadsPerThreadgroup;
         if (mw > mcap) mw = mcap;
         if (mw < 1) mw = 1;
-        [enc setComputePipelineState:ctx->p_attn_merge];
-        [enc setBytes:&head_dim length:4 atIndex:3];
-        for (int t = 0; t < m; t++) {
-            if (nsplit_t[t] <= 1) continue;
-            wm_bind(ctx, enc, s->pf_part, (NSUInteger)t * part_row, 0);
-            wm_bind(ctx, enc, s->pf_ml, (NSUInteger)t * ml_row, 1);
-            wm_bind(ctx, enc, s->pf_ctxv, (NSUInteger)t * arow, 2);
-            [enc setBytes:&nsplit_t[t] length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->n_head, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(mw, 1, 1)];
+        int first = 1;
+        for (int g0 = 0; g0 < m; g0 += WM_PF_PART_ROWS) {
+            const int g1 = g0 + WM_PF_PART_ROWS < m ? g0 + WM_PF_PART_ROWS : m;
+            int n_split = 0;
+            for (int t = g0; t < g1; t++) n_split += nsplit_t[t] > 1;
+            if (n_split == 0) continue;
+            if (!first) barrier(); /* the last group's merge has read the partials */
+            first = 0;
+            [enc setComputePipelineState:psplit];
+            [enc setBytes:&head_dim length:4 atIndex:6];
+            [enc setBytes:&kv_dim length:4 atIndex:7];
+            [enc setBytes:&scale length:4 atIndex:8];
+            for (int t = g0; t < g1; t++) {
+                if (nsplit_t[t] <= 1) continue;
+                const int len = pos0 + t + 1 - kv0_t[t];
+                const NSUInteger kv_t = kv_off + (NSUInteger)kv0_t[t] * wm_kv_row_bytes(ctx, kv_dim);
+                wm_bind(ctx, enc, s->kc, kv_t, 1);
+                wm_bind(ctx, enc, s->vc, kv_t, 2);
+                wm_bind(ctx, enc, s->pf_q, (NSUInteger)t * arow, 0);
+                wm_bind(ctx, enc, s->pf_part, (NSUInteger)(t - g0) * part_row, 3);
+                wm_bind(ctx, enc, s->pf_ml, (NSUInteger)(t - g0) * ml_row, 4);
+                [enc setBytes:&len length:4 atIndex:5];
+                if (grouped) {
+                    [enc setBytes:&nsplit_t[t] length:4 atIndex:9];
+                } else {
+                    [enc setBytes:&n_rep length:4 atIndex:9];
+                    [enc setBytes:&nsplit_t[t] length:4 atIndex:10];
+                    [enc setBytes:&c->n_head length:4 atIndex:11];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(
+                                              (NSUInteger)grid_heads * (NSUInteger)nsplit_t[t], 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(tgw, 1, 1)];
+            }
+            barrier();
+            [enc setComputePipelineState:ctx->p_attn_merge];
+            [enc setBytes:&head_dim length:4 atIndex:3];
+            for (int t = g0; t < g1; t++) {
+                if (nsplit_t[t] <= 1) continue;
+                wm_bind(ctx, enc, s->pf_part, (NSUInteger)(t - g0) * part_row, 0);
+                wm_bind(ctx, enc, s->pf_ml, (NSUInteger)(t - g0) * ml_row, 1);
+                wm_bind(ctx, enc, s->pf_ctxv, (NSUInteger)t * arow, 2);
+                [enc setBytes:&nsplit_t[t] length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->n_head, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(mw, 1, 1)];
+            }
         }
     }
 attended:
