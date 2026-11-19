@@ -76,19 +76,27 @@ this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host`
 
 ## iPhone
 
-`ios/` is WhittleBench, an app that runs the engine on an attached iPhone, driven from the Mac.
-Any iPhone on iOS 17 or later; the A19 Pro (iPhone 17 Pro and Pro Max) runs the same Metal
-kernels as an M5. It needs the full Xcode app and an Apple ID signed in to Xcode (a free account
-works).
+`ios/` is WhittleBench, an app that runs the engine's benches on an iPhone plugged into the Mac, driven
+from the Mac. It measures; it has no chat screen. It is tested on the iPhone 17 Pro (A19 Pro, which runs
+the same Metal kernels as an M5); the build targets iOS 17 or later, and phones with less memory are
+untested.
 
-1. **Prepare the phone (once).** Plug it in by cable, unlock it, and tap **Trust**. Turn on
+1. **Set up the Mac (once).**
+   - Install Xcode, the full app from the App Store (the command-line tools alone are not enough), and
+     open it once. When it asks which platforms to install, include iOS (later: **Xcode > Settings >
+     Components**). Then `sudo xcode-select -s /Applications/Xcode.app`.
+   - Sign in to Xcode with an Apple ID (**Xcode > Settings > Accounts**), select the team, and create a
+     signing certificate (**Manage Certificates... > + > Apple Development**). A free Apple ID works;
+     an app it signs stops opening after 7 days, and the bench reinstalls it.
+   - Install [Homebrew](https://brew.sh), then run `ios/iphone_setup.sh` and put the model in
+     `~/whittle-bench/models/` (see [Model files](#model-files)).
+2. **Prepare the phone (once).** Plug it in by cable, unlock it, and tap **Trust**. Turn on
    **Settings > Privacy & Security > Developer Mode** (the phone restarts). Set **Settings >
-   Display & Brightness > Auto-Lock** to **Never** while measuring.
-2. **Set up the Mac (once):** `ios/iphone_setup.sh`, then put the model in
-   `~/whittle-bench/models/` (see [Model files](#model-files)).
-3. **Check it works (about 5 minutes):** `python3 ios/iphone_bench.py --smoke`. The first time,
-   trust the app on the phone (**Settings > General > VPN & Device Management**) and run it again.
-   Look for `parity: PASS`.
+   Display & Brightness > Auto-Lock** to **Never** while measuring. Keep it on the cable: the first
+   run copies the 2.5 GB model to it.
+3. **Check it works (about 5 minutes):** `python3 ios/iphone_bench.py --smoke`. The first time, iOS
+   refuses to open the app until you trust it (**Settings > General > VPN & Device Management**, your
+   Apple ID, **Trust**); then run it again. Look for `parity: PASS`.
 4. **Measure (30–60 minutes):** `python3 ios/iphone_bench.py`. Leave the phone unlocked, still and
    cool. Each timed job waits for iOS to report the thermal state as nominal. Add
    `--battery-wh WH` with the phone unplugged to measure energy per token (the iPhone 17 Pro's

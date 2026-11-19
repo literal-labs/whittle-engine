@@ -15,7 +15,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 ROOT=${WHITTLE_BENCH_DIR:-$HOME/whittle-bench}
-LLAMA_REPO=${WHITTLE_LLAMA_REPO:-git@github.com:literal-labs/whittle-llama.cpp.git}
+LLAMA_REPO=${WHITTLE_LLAMA_REPO:-https://github.com/literal-labs/whittle-llama.cpp.git}
 LLAMA=""
 for arg in "$@"; do case $arg in
   --with-llama-cpp) LLAMA="$ROOT/whittle-llama.cpp" ;;
