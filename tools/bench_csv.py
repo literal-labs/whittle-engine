@@ -439,7 +439,7 @@ def write(folder, by=None, model_id=MODEL_ID):
             w.writerows(rs)
     n = sum(len(r) for k, r in rows.items() if k != "device")
     print(f"{d}: {n} rows, by {by!r} (--by to change)"
-          + ("" if clean else " (smoke checks or on battery: the device only, no measurements)"),
+          + ("" if clean else " (a parity or smoke check, or on battery: the device only, no measurements)"),
           file=sys.stderr)
     return d
 
