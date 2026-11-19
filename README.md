@@ -18,7 +18,7 @@ group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head
   other one.
 - **In-place weights.** The GPU reads the memory-mapped file directly, so the model's weights cost
   no allocated memory beyond the file's pages.
-- **An OpenAI-compatible server with a bundled chat UI**, a command-line tool, an iOS app, and the
+- **An OpenAI-compatible server with a bundled chat UI** (on the Mac), a command-line tool, an iOS app, and the
   benches to measure all of it.
 
 ## Build
@@ -67,14 +67,59 @@ context).
 ### Server and chat UI
 
 ```sh
+make demo                                   # starts tg_server and opens the chat UI in the browser
+```
+
+`make demo` runs `tg_server` on `~/whittle-bench/models/whittle-9b.whittlebin` (`WHITTLE_MODEL` for
+another file, `WHITTLE_PORT` for another port than 8080) unless one is already running, then opens
+http://127.0.0.1:8080. `pkill -x tg_server` stops it. By hand:
+
+```sh
 ./tg_server model.whittlebin --port 8080
 open http://localhost:8080
 ```
 
+The chat UI runs on Apple-silicon Macs and works only on the Mac that runs the server: it is served
+on 127.0.0.1, and a server opened to the network (`--host`, which requires `--api-key`) asks for the
+key on every request, including the one for the page, and a browser opening the page cannot send it. The iPhone app has no chat
+screen (see [iPhone](#iphone)). The page has:
+
+- **Thinking effort** (Auto, Off, Low, Medium, High; Auto thinks only when the question needs it) and
+  **presets** (Balanced, Precise, Creative, Code) that set it with the sampler.
+- **Tools**, which the model calls on its own: Wikipedia, web search, read a page (a URL's text),
+  calculator, and Python (off by default; it runs in a macOS sandbox with no network, no files outside a
+  scratch folder and 10 s of CPU). Answers that used a lookup cite their sources as numbered links.
+- **Settings**: the system prompt, every sampling and tool setting, the server's request and
+  prefix-cache statistics, and export or import of the settings. Each reply shows its speed, and its
+  Debug panel where the time went: prefill (and how much came from the prefix cache), thinking, each
+  tool call, MTP drafts accepted.
+
+**Tools are on by default, and lookups leave the Mac.** With them on, the model can send what you
+ask to Wikipedia, to the search provider and to any page it reads; the model itself always runs
+locally. The tools button by the message box turns them all off, and Settings turns off each one.
+Web search uses Tavily's keyless, rate-limited mode unless a key is set: put `TAVILY_API_KEY=...`, or
+`BRAVE_API_KEY`, `EXA_API_KEY` or `SEARXNG_URL` (a SearXNG instance) to choose that provider in
+Settings, in `~/.config/whittle/keys.env` or the environment. Keys stay on the server and never
+reach the page or a log.
+
 Any OpenAI client works with `base_url="http://localhost:8080/v1"`: chat completions (streaming
-or not), completions, tool calls. MTP is on by default, at the draft count measured fastest on
-this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
-`--api-key`.
+or not), completions, tool calls; the built-in tools are for the page, and an API request uses them
+only if it asks for them (`builtin_tools`). MTP is on by default, at the draft count measured fastest
+on this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
+`--api-key`; from another device, use an API client with the key.
+
+To check the server and the UI against a running `tg_server`:
+
+```sh
+python3 tests/tg_server_test.py ~/whittle-bench/models/whittle-9b-mlx   # OpenAI client and chat template; pip install openai transformers
+node tests/tg_ui_e2e.mjs                                               # the page in headless Chrome (Node 22 or newer)
+```
+
+The first checks the chat template against Hugging Face's (it needs only the tokenizer and template
+files from the MLX folder) and every endpoint through the `openai` client. The second sends prompts
+through the page as a user would and checks what it shows: no leaked markup, tool calls and citations
+linked to their sources, maths, code, tables and lists rendered, no horizontal scroll at phone width.
+It saves screenshots of each reply to `tests/ui_runs/`.
 
 ## iPhone
 
@@ -196,8 +241,8 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `whittle_bpe.c`, `whittle_unicode.h` | byte-level BPE tokeniser |
 | `tg_cli.c`, `tg_server.c`, `tg_tools.c`, `tg_ui.html` | command-line tool, server, its built-in tools, chat UI |
 | `ios/` | WhittleBench and its drivers |
-| `tests/` | server soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
-| `tools/` | the Mac bench, the MLX bench (`mlx_bench/`), their setup, the CSV writer (`bench_csv.py`) and the build helpers |
+| `tests/` | server checks through the OpenAI client (`tg_server_test.py`), the chat UI in a browser (`tg_ui_e2e.mjs`), soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
+| `tools/` | `make demo`'s script, the Mac bench, the MLX bench (`mlx_bench/`), their setup, the CSV writer (`bench_csv.py`) and the build helpers |
 
 ## Licence
 

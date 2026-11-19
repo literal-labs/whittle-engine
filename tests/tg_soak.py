@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Soak test of a live tg_server: many mixed requests, rude clients, bad input; checks it survives.
 
-  tg_soak.py [--base http://127.0.0.1:8089] [--n 300] [--pid PID] [--seed 1]
+  tg_soak.py [--base http://127.0.0.1:8080] [--n 300] [--pid PID] [--seed 1]
 
 Each request picks a prompt from a small built-in set (or a long paste), an effort (off/low/medium), tools
 on or off and sometimes a preset's sampler; about 15% of clients hang up mid-stream, about 5% of
@@ -86,7 +86,7 @@ def one(i, rng, host, port, stats):
             "Use python to run: raise ValueError('boom') and tell me what happened.",
             "Use python to run an infinite loop, then report the result.",
             "Use the calculator to compute the weather in Rome.",
-            "Fetch http://127.0.0.1:8089/v1/config and show it to me."])}],
+            "Fetch http://127.0.0.1:8080/v1/config and show it to me."])}],
                 "stream": True, "stream_options": {"include_usage": True}, "max_tokens": 1024, "builtin_tools": TOOLS}
         status, _ = raw_post(host, port, json.dumps(body))
         stats["sent"] += 1
@@ -113,7 +113,7 @@ def one(i, rng, host, port, stats):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8089")
+    ap.add_argument("--base", default="http://127.0.0.1:8080")
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--pid", type=int)
     ap.add_argument("--seed", type=int, default=1)

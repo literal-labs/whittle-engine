@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Adversarial probes against a live tg_server: the cases a benchmark misses, each judged on the reply.
 
-  tg_probe.py [--base http://127.0.0.1:8089/v1] [--out probes.jsonl]
+  tg_probe.py [--base http://127.0.0.1:8080/v1] [--out probes.jsonl]
 
 Every probe prints PASS/FAIL with a reason; the full replies go to --out for inspection. Checks are
 deliberately about behaviour a user would see as broken: no answer, a leaked control token, an error
@@ -96,7 +96,7 @@ def run_one(base, name, msgs, extra, check, why, out, lock):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8089/v1")
+    ap.add_argument("--base", default="http://127.0.0.1:8080/v1")
     ap.add_argument("--out", default="probes.jsonl")
     a = ap.parse_args()
     lock = threading.Lock()

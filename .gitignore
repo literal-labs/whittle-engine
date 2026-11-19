@@ -20,3 +20,4 @@ iphone_bench_*/
 bench_std*/
 __pycache__/
 .DS_Store
+tests/ui_runs/

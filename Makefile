@@ -63,6 +63,9 @@ GEN_SRC := whittle_gen.c
 
 tg: tg_cli tg_server
 
+# The chat UI in the browser, starting tg_server if it is not running (WHITTLE_MODEL=... for another model).
+demo: tg_server
+	./tools/tg_demo_up.sh
 
 tg_cli: tg_cli.c whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BPE_SRC) $(BPE_HDR) $(METAL_OBJ)
 	$(CC) $(CFLAGS) -o $@ tg_cli.c $(GEN_SRC) whittle_engine.c $(BPE_SRC) $(METAL_OBJ) -lm $(METAL_LD)
@@ -74,7 +77,7 @@ tg_ui_src.h: tg_ui.html tools/tg_embed.py
 tg_server: tg_server.c tg_tools.c tg_ui_src.h whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BPE_SRC) $(BPE_HDR) $(METAL_OBJ)
 	$(CC) $(CFLAGS) -D_DARWIN_C_SOURCE -o $@ tg_server.c $(GEN_SRC) whittle_engine.c $(BPE_SRC) $(METAL_OBJ) -lm $(METAL_LD) -lpthread
 
-.PHONY: all clean tg ios mac
+.PHONY: all clean demo tg ios mac
 clean:
 	rm -f whittle_engine_metal.o whittle_tg_fa_src.h
 	rm -f tg_cli tg_server tg_ui_src.h

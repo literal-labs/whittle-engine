@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""End-to-end checks of tg_server against a running instance.
+
+1. The native chat template equals HF's apply_chat_template on the model's own
+   chat_template.jinja, text and token ids, over a spread of conversations.
+2. A stock OpenAI client (``openai`` with base_url) completes chat (streaming and not), plain
+   completions (streaming and not), honours stop strings and max_tokens, and gets tool calls back.
+
+Usage: tg_server_test.py <tokenizer dir> [base_url]   (default http://127.0.0.1:8080/v1)
+
+The tokenizer dir is any folder with the model's tokenizer.json, tokenizer_config.json and
+chat_template.jinja: the whittle-9b-mlx folder (see Model files in the README) has them. Needs
+`pip install openai transformers`.
+"""
+
+import json
+import sys
+import urllib.request
+
+from openai import OpenAI
+from transformers import AutoTokenizer
+
+TOKENIZER = sys.argv[1]
+BASE = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8080/v1"
+
+WEATHER = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City name"},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            },
+            "required": ["city"],
+        },
+    },
+}
+
+CONVERSATIONS = [
+    {"messages": [{"role": "user", "content": "Hello!"}]},
+    {"messages": [{"role": "system", "content": "  You are terse.  "}, {"role": "user", "content": "Hi"}]},
+    {"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": False},
+    {"messages": [
+        {"role": "user", "content": "What is 2+2?"},
+        {"role": "assistant", "content": "<think>\nadd them\n</think>\n\n4"},
+        {"role": "user", "content": "And 3+3?"},
+    ]},
+    {"messages": [
+        {"role": "system", "content": "Be helpful."},
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "unit": "celsius"}}}]},
+        {"role": "tool", "content": "{\"temp\": 18}"},
+        {"role": "tool", "content": "{\"sky\": \"clear\"}"},
+    ], "tools": [WEATHER]},
+    {"messages": [{"role": "user", "content": [{"type": "text", "text": "part one, "}, {"type": "text", "text": "part two"}]}]},
+    {"messages": [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "a2", "reasoning_content": "r2"},
+    ], "add_generation_prompt": False},
+    {"messages": [{"role": "user", "content": "Use a tool if useful: what's the weather in Oslo?"}], "tools": [WEATHER]},
+]
+
+
+def post(path, body):
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req) as r:
+        return json.loads(r.read())
+
+
+def check_template(tok):
+    ok = 0
+    for i, conv in enumerate(CONVERSATIONS):
+        msgs = conv["messages"]
+        agp = conv.get("add_generation_prompt", True)
+        think = conv.get("enable_thinking", True)
+        hf = tok.apply_chat_template(msgs, tools=conv.get("tools"), tokenize=False, add_generation_prompt=agp,
+                                     enable_thinking=think)
+        body = {"messages": msgs, "add_generation_prompt": agp, "chat_template_kwargs": {"enable_thinking": think}}
+        if conv.get("tools"):
+            body["tools"] = conv["tools"]
+        ours = post("/render", body)
+        same_text = ours["prompt"] == hf
+        same_ids = ours["tokens"] == tok(hf, add_special_tokens=False)["input_ids"]
+        print(f"  template {i}: text {'==' if same_text else '!='} HF, tokens {'==' if same_ids else '!='} HF")
+        if not same_text:
+            import difflib
+            for line in difflib.unified_diff(hf.splitlines(), ours["prompt"].splitlines(), "hf", "tg", lineterm=""):
+                print("    " + line)
+        ok += same_text and same_ids
+    return ok == len(CONVERSATIONS)
+
+
+def main():
+    tok = AutoTokenizer.from_pretrained(TOKENIZER)
+    results = {}
+    print("chat template vs HF apply_chat_template:")
+    results["template"] = check_template(tok)
+
+    client = OpenAI(base_url=BASE, api_key="none")
+    model = client.models.list().data[0].id
+    print(f"model: {model}")
+
+    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is the capital of France? Answer in one word."}],
+                                       max_tokens=400, temperature=0, extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    print(f"chat (no stream, no thinking): {r.choices[0].message.content!r} finish={r.choices[0].finish_reason} usage={r.usage}")
+    results["chat"] = "paris" in (r.choices[0].message.content or "").lower() and r.usage.completion_tokens > 0
+
+    # thinking on request (the default is reasoning_effort "auto", which skips it for a sum like this)
+    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is 17 * 3? Reply with the number only."}],
+                                       max_tokens=3000, temperature=0, extra_body={"reasoning_effort": "low"})
+    rc = getattr(r.choices[0].message, "reasoning_content", None) or (r.choices[0].message.model_extra or {}).get("reasoning_content")
+    print(f"chat (thinking): content={r.choices[0].message.content!r} reasoning={(rc or '')[:80]!r}... finish={r.choices[0].finish_reason}")
+    results["thinking"] = "51" in (r.choices[0].message.content or "") and bool(rc)
+
+    # the default, auto: the right answer either way
+    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is 17 * 3? Reply with the number only."}],
+                                       max_tokens=3000, temperature=0)
+    print(f"chat (auto): content={r.choices[0].message.content!r} finish={r.choices[0].finish_reason}")
+    results["auto"] = "51" in (r.choices[0].message.content or "")
+
+    chunks, content, reasoning, usage = 0, "", "", None
+    for ch in client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Count from 1 to 5, comma separated."}],
+                                             max_tokens=300, temperature=0, stream=True, stream_options={"include_usage": True},
+                                             extra_body={"chat_template_kwargs": {"enable_thinking": False}}):
+        chunks += 1
+        if ch.usage:
+            usage = ch.usage
+        if ch.choices:
+            d = ch.choices[0].delta
+            content += d.content or ""
+            reasoning += (d.model_extra or {}).get("reasoning_content") or ""
+    print(f"chat (stream): {chunks} chunks, content={content!r}, usage={usage}")
+    results["chat_stream"] = "1, 2, 3, 4, 5" in content and usage is not None and chunks > 3
+
+    r = client.completions.create(model=model, prompt="The capital of France is", max_tokens=8, temperature=0)
+    print(f"completion: {r.choices[0].text!r} finish={r.choices[0].finish_reason} usage={r.usage}")
+    results["completion"] = "Paris" in r.choices[0].text and r.choices[0].finish_reason == "length"
+
+    text = ""
+    for ch in client.completions.create(model=model, prompt="The capital of France is", max_tokens=8, temperature=0, stream=True):
+        text += ch.choices[0].text if ch.choices else ""
+    print(f"completion (stream): {text!r}")
+    results["completion_stream"] = text == r.choices[0].text
+
+    r = client.completions.create(model=model, prompt="Count: 1, 2, 3,", max_tokens=32, temperature=0, stop=[" 6"])
+    print(f"stop string: {r.choices[0].text!r} finish={r.choices[0].finish_reason}")
+    results["stop"] = r.choices[0].finish_reason == "stop" and " 6" not in r.choices[0].text and "5" in r.choices[0].text
+
+    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What's the weather like in Oslo right now?"}],
+                                       tools=[WEATHER], max_tokens=3000, temperature=0)
+    tc = r.choices[0].message.tool_calls
+    print(f"tools: finish={r.choices[0].finish_reason} tool_calls={[(t.function.name, t.function.arguments) for t in tc or []]}")
+    results["tools"] = bool(tc) and tc[0].function.name == "get_weather" and "Oslo" in tc[0].function.arguments
+
+    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Write a haiku about the sea."}],
+                                       max_tokens=200, extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    print(f"sampled (the model's default sampler): {r.choices[0].message.content!r}")
+    results["sampled"] = bool(r.choices[0].message.content)
+
+    print("\nRESULTS: " + ", ".join(f"{k} {'ok' if v else 'FAIL'}" for k, v in results.items()))
+    sys.exit(0 if all(results.values()) else 1)
+
+
+if __name__ == "__main__":
+    main()

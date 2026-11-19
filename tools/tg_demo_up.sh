@@ -1,0 +1,36 @@
+#!/bin/sh
+# make demo: the chat UI in the browser, starting tg_server first if it is not already up.
+#   make demo                                                (the model in ~/whittle-bench/models)
+#   WHITTLE_MODEL=path/to/model.whittlebin WHITTLE_PORT=8080 make demo
+set -e
+cd "$(dirname "$0")/.."
+MODEL=${WHITTLE_MODEL:-$HOME/whittle-bench/models/whittle-9b.whittlebin}
+PORT=${WHITTLE_PORT:-8080}
+URL="http://127.0.0.1:$PORT"
+if curl -s -m 2 "$URL/health" >/dev/null 2>&1; then
+  echo "tg_server already running on $URL"
+else
+  [ -f "$MODEL" ] || { echo "model not found: $MODEL (see Model files in the README, or set WHITTLE_MODEL)"; exit 1; }
+  # one model at a time: two would compete for the GPU and memory
+  if pgrep -x tg_server >/dev/null || pgrep -x tg_cli >/dev/null; then
+    echo "another tg_server or tg_cli is running; stop it first"; exit 1
+  fi
+  # the model file plus about 1.5 GB for a 16k context
+  need=$(( $(stat -f %z "$MODEL") / 1048576 + 1536 ))
+  free=$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/{gsub("%","",$2); print $2}')
+  total=$(( $(sysctl -n hw.memsize) / 1048576 ))
+  if [ -n "$free" ] && [ $(( total * free / 100 )) -lt "$need" ]; then
+    echo "only $(( total * free / 100 )) MB free and the model needs about $need MB: close something first"; exit 1
+  fi
+  LOG=${TMPDIR:-/tmp}/tg_server.$PORT.log
+  nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 >"$LOG" 2>&1 &
+  printf "starting tg_server (log: %s)" "$LOG"
+  i=0
+  until curl -s -m 2 "$URL/health" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ $i -gt 120 ] || ! kill -0 $! 2>/dev/null; then echo " failed"; tail -5 "$LOG"; exit 1; fi
+    printf "."; sleep 1
+  done
+  echo " ready (stop it with: pkill -x tg_server)"
+fi
+open "$URL" 2>/dev/null || echo "open $URL"
