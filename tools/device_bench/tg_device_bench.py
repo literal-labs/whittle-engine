@@ -80,7 +80,16 @@ def machine():
             "cpu_cores": hw.get("number_processors"), "gpu_cores": gpu.get("sppci_cores"),
             "metal": gpu.get("spdisplays_mtlgpufamilysupport"),
             "mem_gb": int(sh("sysctl", "-n", "hw.memsize")) / 2**30, "os": platform.mac_ver()[0],
-            "power": bs.power_source()}
+            "os_build": sh("sw_vers", "-buildVersion"), "power": bs.power_source(), "low_power": low_power()}
+
+
+def low_power():
+    """pmset's lowpowermode: True, False, or "" when this Mac has no such setting."""
+    for line in sh("pmset", "-g").splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0] == "lowpowermode":
+            return f[1] == "1"
+    return ""
 
 
 def engine_rev(bin_dir):
