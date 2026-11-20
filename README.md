@@ -104,9 +104,15 @@ reach the page or a log.
 
 Any OpenAI client works with `base_url="http://localhost:8080/v1"`: chat completions (streaming
 or not), completions, tool calls; the built-in tools are for the page, and an API request uses them
-only if it asks for them (`builtin_tools`). MTP is on by default, at the draft count measured fastest
-on this GPU (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
+only if it asks for them (`builtin_tools`). MTP is on by default, at a draft count set per GPU family
+(`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
 `--api-key`; from another device, use an API client with the key.
+
+An API request gets the page's defaults wherever it doesn't set its own: the server's system prompt
+when it brings none, and a thinking budget picked from the kind of request (`"reasoning_effort":
+"auto"`, which turns thinking off for code, maths, facts and creative writing). That suits chat; to time
+the server beside another, set them, per request (`"system_prompt": ""`, `"reasoning_effort":
+"medium"`) or for the whole server (`--config file.json`). `GET /v1/config` lists every default.
 
 To check the server and the UI against a running `tg_server`. They need, beyond the build:
 `pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2, which its chat
