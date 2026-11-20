@@ -24,6 +24,8 @@ static int argmax(const float *l, int n) {
     return best;
 }
 
+void whittle_bench_vision(void); /* WhittleVisionCheck.m */
+
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
@@ -214,6 +216,11 @@ static void quit(int rc) {
     if (proto0 && !strcmp(proto0, "cli")) {
         [self runCli];
         return;
+    }
+    if (proto0 && !strcmp(proto0, "vision")) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self.label.text = @"vision"; });
+        whittle_bench_vision();
+        quit(0);
     }
     NSString *docs = NSSearchPathForDirectoriesInDomains(
         NSDocumentDirectory, NSUserDomainMask, YES)[0];

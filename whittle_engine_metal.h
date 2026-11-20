@@ -147,4 +147,14 @@ int whittle_metal_verify(void *ctx, void *sess, const int32_t *tokens, int n, in
 int whittle_metal_mtp(void *ctx, void *sess, int src, int row0, const int32_t *next, int n,
                       int pos0, float *draft_logits);
 
+/* Images. whittle_metal_set_rope: from now on every RoPE turns slot p by its (t, h, w) positions,
+ * pos3[3 (p - pos0) ..], for the slots given (the caller fills every slot it evaluates, a text
+ * slot with one position three times), interleaved as Qwen3.5's mrope_section (sec_h row and
+ * sec_w column frequencies). whittle_metal_clear_rope returns to the slot's own position.
+ * whittle_metal_set_image: until the next call, slots pos0 .. pos0 + n - 1 take their input
+ * rows (n x d floats, bf16-valued) from rows instead of the token embedding. 0 on success. */
+int whittle_metal_set_rope(void *sess, int pos0, int n, const int32_t *pos3, int sec_h, int sec_w);
+void whittle_metal_clear_rope(void *sess);
+int whittle_metal_set_image(void *sess, int pos0, int n, const float *rows, int d);
+
 #endif /* WHITTLE_ENGINE_METAL_H */

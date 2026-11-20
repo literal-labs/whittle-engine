@@ -31,7 +31,7 @@ xcodebuild -version >/dev/null 2>&1 || {
   exit 1; }
 command -v brew >/dev/null || { echo "needs Homebrew (https://brew.sh)"; exit 1; }
 command -v xcodegen >/dev/null || brew install xcodegen
-[ -z "$LLAMA" ] || command -v cmake >/dev/null || brew install cmake
+command -v cmake >/dev/null || brew install cmake  # the image decoders (tools/build_image_libs.sh), and llama.cpp
 
 echo "== Apple developer team"
 TEAM=${WHITTLE_DEVELOPMENT_TEAM:-}
@@ -57,11 +57,11 @@ if [ -n "$LLAMA" ]; then
     -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_BLAS=OFF >/dev/null
   cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl >/dev/null
   ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
-  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG.gguf, from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) in $ROOT/models."
+  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG.gguf, from https://drive.google.com/drive/folders/1qJY_1v8_nm-NEhXH7_ziigsnOVWJxosy) in $ROOT/models."
 fi
 
 W=$(ls "$ROOT"/models/*.whittlebin 2>/dev/null | head -1 || true)
 echo
-[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
+[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/1qJY_1v8_nm-NEhXH7_ziigsnOVWJxosy) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
 echo "Next, with the iPhone plugged in by cable, unlocked, and prepared as in the README:"
 echo "  python3 $HERE/iphone_bench.py --model $W"

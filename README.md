@@ -23,7 +23,9 @@ group of 128 inputs and a scale per row) and a multi-token-prediction (MTP) head
 
 ## Build
 
-Needs an Apple-silicon Mac with the Xcode command-line tools (`xcode-select --install`).
+Needs an Apple-silicon Mac with the Xcode command-line tools (`xcode-select --install`) and cmake
+(`brew install cmake`): the first build fetches and builds the image decoders `tg_server` and the iOS app
+link, libjpeg-turbo and libpng (`tools/build_image_libs.sh`, into `build/deps/`).
 
 ```sh
 git clone https://github.com/literal-labs/whittle-engine.git && cd whittle-engine   # or: gh repo clone literal-labs/whittle-engine
@@ -33,21 +35,26 @@ make ios        # build/ios/libwhittle_engine.a, for the iOS app
 
 ## Model files
 
-Whittle 9B, internal for now: the [whittle-qwen3.5-9b folder](https://drive.google.com/drive/folders/1s96BQENZaywrfhd3gIq7ri4faiXwD65X) on the Literal Labs Share drive
-(1. Engineering / Research / Whittle / whittle-qwen3.5-9b). Download into `~/whittle-bench/models/`, then check them:
+Whittle 9B (the v15214 release), internal for now: the
+[v15214 release folder](https://drive.google.com/drive/folders/1qJY_1v8_nm-NEhXH7_ziigsnOVWJxosy)
+on the Literal Labs Share drive (1. Engineering / Research / Whittle). Download into `~/whittle-bench/models/`,
+then check them:
 
 | File | Size | For | sha256 |
 |---|---|---|---|
-| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `10983aac71a78452dae9380f161e6a3a9adb54a9d2afc9aece42ede6d2a09331` |
-| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `ae3e5afda6c3788643553b6b838082b4813f98e041582ae71ac8f0e7bfd86b4c` |
-| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `bf2b522979ca05acb0f290ddbf1529a8a297901bd4f2291ad05e285661d51d9f` |
+| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `5dbf0469e0b3ded63f23ac61bcbc13571ba2c1a994f290b2307f346c2078877e` |
+| `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional, [Images](#images)): Qwen3.5-9B's vision tower, bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
+| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `fdbd6e3acad61f131ede1b16d61c199eeba620659d0031009218eb9c9be42e03` |
+| `mmproj-whittle-9b-bf16.gguf` | 0.92 GB | images on whittle-llama.cpp (optional): the same tower, `--mmproj`, with the served image-size limits | `40b39dabccd1879c0fa7436cff9712010657d7b4f9d063e47da3225fa2dc1d2c` |
+| `mmproj-whittle-9b-q8_0.gguf` | 0.62 GB | the same at 8 bits (optional; the same A-OKVQA score) | `557481efac3cad6885bf2ff7a4739e005c88b73d056d28310772d39c23ae3455` |
+| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `9ab979bd28f42e04f1792392b05df83a5b9f65b14906077bb5ab8e238f5d2dfd` |
 
 ```sh
-cd ~/whittle-bench/models && shasum -a 256 -c SHA256SUMS                     # SHA256SUMS is in the same folder
+cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS    # SHA256SUMS is in the same folder; skips the optional files you left out
 cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS      # the MLX folder has its own
 ```
 
-The benches' parity references are for exactly these files: another file reports "no reference".
+The benches' parity references are for exactly these files (and the previous release's): another file reports "no reference".
 
 ## Run
 
@@ -78,6 +85,9 @@ http://127.0.0.1:8080. `pkill -x tg_server` stops it. By hand:
 ./tg_server model.whittlebin --port 8080
 open http://localhost:8080
 ```
+
+With `whittle-9b-vision.whittlebin` beside the model, `make demo` starts the server with images on
+(see [Images](#images)).
 
 The chat UI runs on Apple-silicon Macs and works only on the Mac that runs the server: it is served
 on 127.0.0.1, and a server opened to the network (`--host`, which requires `--api-key`) asks for the
@@ -129,6 +139,41 @@ files from the MLX folder) and every endpoint through the `openai` client. The s
 through the page as a user would and checks what it shows: no leaked markup, tool calls and citations
 linked to their sources, maths, code, tables and lists rendered, no horizontal scroll at phone width.
 It saves screenshots of each reply to `tests/ui_runs/`.
+
+## Images
+
+Whittle 9B reads images through its vision tower, Qwen3.5-9B's own (frozen in training, so the same file
+serves every Whittle 9B), in a second file: `whittle-9b-vision.whittlebin` (see [Model files](#model-files)).
+A text-only deployment needs neither the file nor its memory.
+
+```sh
+./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin --port 8080
+```
+
+- **API.** OpenAI's image parts: `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`
+  in a user message, up to 16 a request. Only `data:` URLs: the server does not fetch URLs.
+  `/v1/models` and `/v1/config` say `"vision": true`. JPEG, PNG, HEIC and anything else ImageIO reads.
+- **Chat UI.** The Image button, a paste or a drop on the message box attaches images. They are sent as
+  their own bytes; the chat history keeps a thumbnail and the browser's IndexedDB the original, so a
+  conversation reopened later still sends the full image.
+- **The same input as the served model.** The image becomes the tower's patch rows exactly as the served
+  model's processor makes them (Pillow 12.3.0, then transformers' Qwen2VLImageProcessor): a JPEG decoded
+  by the libjpeg-turbo Pillow bundles, a PNG by libpng with Pillow's conversions, the resize as
+  torchvision's antialiased bicubic on uint8, bit for bit on a Mac and an iPhone. iOS's own JPEG decoder
+  differs from Pillow's, and from a Mac's.
+- **The encoder** (`whittle_vision.h`) runs on the GPU in float32 (and on the CPU with Accelerate, the
+  reference): within 4e-5 relative of transformers' encoder in float64, closer than transformers' own
+  float32. An image's embeddings enter the language model as bf16, as the served model holds them, at
+  Qwen3.5's multimodal (t, h, w) positions.
+- **Speed** (a 640 x 480 image, 300 image tokens): 0.39 s to encode on an M5 MacBook Pro, 0.70 s on an
+  iPhone 17 Pro; the largest image (0.8 MP, 3,136 patches) 1.3 s and 2.35 s.
+- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.3%, against 87.0%
+  on the served path (vLLM).
+
+`tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files
+(`--photos DIR` holding `big.jpg`, `photo.heic` and `alpha.png`). On an iPhone, WhittleBench's
+`WHITTLE_PROTOCOL=vision` checks the encoder and the image decoding against references made on the Mac
+(`ios/WhittleBench/WhittleVisionCheck.m`).
 
 ## iPhone
 

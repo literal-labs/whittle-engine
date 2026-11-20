@@ -198,6 +198,9 @@ struct whittle_engine {
     whittle_engine_options opts;
     int n_threads;    /* resolved from opts.n_threads (0 = auto) */
     void *metal;      /* opts.backend == 1 → GPU decode path */
+    /* Images (whittle_engine_set_mrope): the image token and the multimodal RoPE's row and
+     * column frequency counts, interleaved; mm_on once set. */
+    int mm_on, mm_image_token, mm_sec_h, mm_sec_w;
 
     /* The byte-level BPE tokeniser (whittle_bpe.c); NULL when the file carries none. */
     int n_pieces;
@@ -1368,6 +1371,12 @@ struct whittle_session {
     int *snap_pos;           /* [snap_cap] absolute pos each slot holds, -1 if empty */
     float *snap_state;       /* [snap_cap·lin_layers·lin_state_stride] */
     float *snap_conv;        /* [snap_cap·lin_layers·lin_conv_stride] */
+    /* Multimodal RoPE, from the first image on (mrope): each slot's (t, h, w) rotary positions,
+     * rope3[3·slot], and rope_delta, how far the next text slot's position runs ahead of the
+     * slot (an image of gh x gw merged patches takes gh·gw slots but advances the position by
+     * max(gh, gw)). Text slots hold their position three times. */
+    int mrope, rope_delta;
+    int32_t *rope3;
 };
 
 /* bytes rounded up to whole pages, page-aligned; free() releases it. */
@@ -1498,11 +1507,17 @@ void whittle_session_free(whittle_session *s) {
     free(s->lin_slot);
     if (s->lin_state_owned) { free(s->lin_state); free(s->lin_conv); }
     free(s->snap_pos); free(s->snap_state); free(s->snap_conv);
+    free(s->rope3);
     free(s);
 }
 
 void whittle_session_reset(whittle_session *s) {
     s->pos = 0;
+    s->mrope = 0;
+    s->rope_delta = 0;
+#ifdef WHITTLE_HAVE_METAL
+    if (s->metal_sess) whittle_metal_clear_rope(s->metal_sess);
+#endif
     /* DeltaNet state is not overwrite-on-reuse like the KV cache — clear it so a
      * reset session decodes from a genuinely fresh recurrence. */
     if (s->lin_layers > 0) {
@@ -1527,6 +1542,35 @@ int whittle_session_state_save(const whittle_session *s, void *buf) {
     return 0;
 }
 
+/* After a move to s->pos (rollback, a loaded prefix): the next text slot's position follows the
+ * slot before it. */
+static void rope_resync(whittle_session *s) {
+    if (!s->mrope) return;
+    if (s->pos == 0) {
+        s->rope_delta = 0;
+        return;
+    }
+    const int32_t *r = s->rope3 + (size_t)(s->pos - 1) * 3;
+    int m = r[0] > r[1] ? r[0] : r[1];
+    if (r[2] > m) m = r[2];
+    s->rope_delta = m + 1 - s->pos;
+}
+
+/* Text slots [from, to) at their positions, into the GPU's table; nothing without images. */
+static int rope_text(whittle_session *s, int from, int to) {
+    if (!s->mrope || from >= to) return 0;
+    for (int p = from; p < to; p++) {
+        const int32_t r = (int32_t)(p + s->rope_delta);
+        s->rope3[(size_t)p * 3] = s->rope3[(size_t)p * 3 + 1] = s->rope3[(size_t)p * 3 + 2] = r;
+    }
+#ifdef WHITTLE_HAVE_METAL
+    return whittle_metal_set_rope(s->metal_sess, from, to - from, s->rope3 + (size_t)from * 3,
+                                  s->eng->mm_sec_h, s->eng->mm_sec_w);
+#else
+    return 1;
+#endif
+}
+
 int whittle_session_state_load(whittle_session *s, const void *buf, int pos) {
     if (!s || pos < 0 || pos > s->max_ctx) return 1;
     if (s->lin_layers > 0) {
@@ -1537,6 +1581,7 @@ int whittle_session_state_load(whittle_session *s, const void *buf, int pos) {
             if (s->snap_pos[i] >= pos) s->snap_pos[i] = -1; /* a later timeline's snapshots */
     }
     s->pos = pos;
+    rope_resync(s);
     return 0;
 }
 
@@ -1582,6 +1627,7 @@ int whittle_session_set_pos(whittle_session *s, int pos) {
         if (cv) memcpy(s->lin_conv, s->snap_conv + (size_t)slot * cv, cv * sizeof(float));
     }
     s->pos = pos;
+    rope_resync(s);
     return 0;
 }
 
@@ -1918,12 +1964,93 @@ done:
     return rc;
 }
 
+/* whittle_session_eval with the slots' RoPE positions already in place. */
+static int session_eval(whittle_session *s, const int32_t *tokens, int n_tokens, float *logits_out);
+
 int whittle_session_eval(whittle_session *s, const int32_t *tokens, int n_tokens,
                       float *logits_out) {
     if (n_tokens <= 0) return 1;
     if (s->pos + n_tokens > s->max_ctx) return 1;
+    if (rope_text(s, s->pos, s->pos + n_tokens)) return 1;
+    return session_eval(s, tokens, n_tokens, logits_out);
+}
+
+int whittle_engine_set_mrope(whittle_engine *eng, int image_token_id, const int section[3],
+                             int interleaved) {
+    if (!eng || !interleaved || image_token_id < 0 || image_token_id >= eng->cfg.n_vocab ||
+        section[0] + section[1] + section[2] != eng->cfg.rotary_dim / 2)
+        return 1;
+    eng->mm_image_token = image_token_id;
+    eng->mm_sec_h = section[1];
+    eng->mm_sec_w = section[2];
+    eng->mm_on = 1;
+    return 0;
+}
+
+/* bf16 round to nearest even, as the served model holds an image's embeddings */
+static float round_bf16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+    u &= 0xffff0000u;
+    float y;
+    memcpy(&y, &u, 4);
+    return y;
+}
+
+int whittle_session_eval_image(whittle_session *s, const float *embd, int grid_h, int grid_w,
+                               float *logits_out) {
+    whittle_engine *eng = s->eng;
+    const int n = grid_h * grid_w, d = eng->cfg.n_embd;
+    if (!eng->mm_on || !s->metal_sess || grid_h <= 0 || grid_w <= 0 || s->pos + n > s->max_ctx)
+        return 1;
+#ifdef WHITTLE_HAVE_METAL
+    if (!s->rope3) {
+        s->rope3 = calloc((size_t)s->max_ctx * 3, sizeof(int32_t));
+        if (!s->rope3) return 1;
+    }
+    if (!s->mrope) { /* the text so far at its own positions, for a rollback into it */
+        for (int p = 0; p < s->pos; p++)
+            s->rope3[(size_t)p * 3] = s->rope3[(size_t)p * 3 + 1] = s->rope3[(size_t)p * 3 + 2] = p;
+        s->mrope = 1;
+        s->rope_delta = 0;
+    }
+    /* the image's patches at (r, r + row, r + column), r the position the image starts at */
+    const int pos0 = s->pos, r = pos0 + s->rope_delta;
+    for (int i = 0; i < n; i++) {
+        int32_t *q = s->rope3 + (size_t)(pos0 + i) * 3;
+        q[0] = r;
+        q[1] = r + i / grid_w;
+        q[2] = r + i % grid_w;
+    }
+    float *rows = malloc(sizeof(float) * (size_t)n * d);
+    int32_t *toks = malloc(sizeof(int32_t) * (size_t)n);
+    float *lg = logits_out ? logits_out : malloc(sizeof(float) * (size_t)eng->cfg.n_vocab);
+    int rc = (!rows || !toks || !lg) ? 1 : 0;
+    if (!rc) {
+        for (size_t k = 0; k < (size_t)n * d; k++) rows[k] = round_bf16(embd[k]);
+        for (int i = 0; i < n; i++) toks[i] = eng->mm_image_token;
+        rc = whittle_metal_set_rope(s->metal_sess, pos0, n, s->rope3 + (size_t)pos0 * 3, eng->mm_sec_h,
+                                    eng->mm_sec_w);
+        if (!rc) rc = whittle_metal_set_image(s->metal_sess, pos0, n, rows, d);
+        if (!rc) rc = session_eval(s, toks, n, lg);
+        whittle_metal_set_image(s->metal_sess, 0, 0, NULL, d);
+    }
+    if (!rc) s->rope_delta = r + (grid_h > grid_w ? grid_h : grid_w) - s->pos;
+    free(rows);
+    free(toks);
+    if (lg != logits_out) free(lg);
+    return rc;
+#else
+    (void)embd; (void)logits_out;
+    return 1;
+#endif
+}
+
+static int session_eval(whittle_session *s, const int32_t *tokens, int n_tokens, float *logits_out) {
     /* The CPU path: full-attention KV and the DeltaNet recurrence, a token at a time. */
     if (!s->metal_sess) {
+        if (s->mrope) return 1; /* images run on the GPU only */
         for (int t = 0; t < n_tokens; t++) {
             const int rc = qwen_session_step(s, tokens[t], t == n_tokens - 1, logits_out);
             if (rc) return rc;
@@ -2065,6 +2192,7 @@ int whittle_session_verify_logits(whittle_session *s, const int32_t *tokens, int
                                   float *logits) {
     if (!WHITTLE_MTP_SESSION(s)) return 5;
     if (n < 1 || n > s->snap_cap || s->pos + n > s->max_ctx) return 1;
+    if (rope_text(s, s->pos, s->pos + n)) return 1;
     int rc = 5;
 #ifdef WHITTLE_HAVE_METAL
     for (int t = 0; t < n; t++) s->snap_pos[(s->pos + t) % s->snap_cap] = -1;
@@ -2085,6 +2213,10 @@ int whittle_session_mtp(whittle_session *s, int src, int row0, const int32_t *ne
                         int pos0, float *draft_logits) {
     if (!WHITTLE_MTP_SESSION(s)) return 5;
 #ifdef WHITTLE_HAVE_METAL
+    /* the head's slots past the trunk are text the trunk has not yet run */
+    if (pos0 + n > s->pos && pos0 + n <= s->max_ctx &&
+        rope_text(s, pos0 > s->pos ? pos0 : s->pos, pos0 + n))
+        return 1;
     return whittle_metal_mtp(s->eng->metal, s->metal_sess, src, row0, next, n, pos0,
                              draft_logits);
 #else

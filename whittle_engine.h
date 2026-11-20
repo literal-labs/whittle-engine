@@ -107,6 +107,20 @@ int whittle_session_eval(whittle_session *s,
                       int n_tokens,
                       float *logits_out);
 
+/* ---- Images (Qwen3.5's vision tower: whittle_vision.h; Metal sessions only) ----
+ * whittle_engine_set_mrope: the image token and multimodal RoPE of the model's vision file
+ * (whittle_vision_text: image_token_id, mrope_section, mrope_interleaved); 0 on success.
+ * whittle_session_eval_image: an image's embeddings (grid_h x grid_w merged patches, row-major,
+ * n_embd floats each, as whittle_vision_encode writes them) into the context at the current
+ * position, where the chat template's <|image_pad|> stands (the caller evals <|vision_start|>
+ * before and <|vision_end|> after as text). The rows enter as bf16, as the served model holds
+ * them; the patches take Qwen3.5's (t, h, w) positions and the text after the image continues
+ * from max(grid_h, grid_w) past the image's start. logits_out (n_vocab) may be NULL. */
+int whittle_engine_set_mrope(whittle_engine *eng, int image_token_id, const int section[3],
+                             int interleaved);
+int whittle_session_eval_image(whittle_session *s, const float *embd, int grid_h, int grid_w,
+                               float *logits_out);
+
 /* ---- Speculative decoding with the model's MTP head (Metal; models that carry one) ----
  * MTP slot i reads the trunk's final-normed hidden at position i and token i + 1, and
  * predicts token i + 2. Drafts are over the head's draft vocabulary. */

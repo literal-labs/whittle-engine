@@ -36,7 +36,11 @@ IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
 IOS_TARGET := arm64-apple-ios17.0
 IOS_CFLAGS := -O2 -Wall -Wextra -Werror -fPIC -target $(IOS_TARGET) -isysroot $(IOS_SDK)
 
-ios: build/ios/libwhittle_engine.a
+# WhittleBench links the image decoders too (tools/build_image_libs.sh builds the macOS and iOS ones)
+ios: build/ios/libwhittle_engine.a build/deps/ios/lib/libjpeg.a
+
+build/deps/ios/lib/libjpeg.a: tools/build_image_libs.sh
+	tools/build_image_libs.sh
 
 build/ios/libwhittle_engine.a: whittle_engine.c whittle_engine.h whittle_engine_metal.m whittle_engine_metal.h whittle_tg_fa_src.h
 	mkdir -p build/ios
@@ -74,12 +78,27 @@ tg_cli: tg_cli.c whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BP
 tg_ui_src.h: tg_ui.html tools/tg_embed.py
 	python3 tools/tg_embed.py tg_ui_src tg_ui.html > $@
 
-tg_server: tg_server.c tg_tools.c tg_ui_src.h whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BPE_SRC) $(BPE_HDR) $(METAL_OBJ)
-	$(CC) $(CFLAGS) -D_DARWIN_C_SOURCE -o $@ tg_server.c $(GEN_SRC) whittle_engine.c $(BPE_SRC) $(METAL_OBJ) -lm $(METAL_LD) -lpthread
+# Images: the vision tower and the image processing (JPEG through libjpeg-turbo, PNG through libpng:
+# tools/build_image_libs.sh).
+JPEG_DIR := build/deps/mac
+VISION_OBJ := whittle_vision.o whittle_image.o
+VISION_LD := -L$(JPEG_DIR)/lib -ljpeg -lpng16 -lz -framework Accelerate -framework ImageIO -framework CoreGraphics
+
+$(JPEG_DIR)/lib/libjpeg.a: tools/build_image_libs.sh
+	tools/build_image_libs.sh
+
+whittle_vision.o: whittle_vision.m whittle_vision.h whittle_image.h
+	$(CC) -O2 -Wall -Wextra -Werror -fPIC -fobjc-arc -c -o $@ whittle_vision.m
+
+whittle_image.o: whittle_image.m whittle_image.h $(JPEG_DIR)/lib/libjpeg.a
+	$(CC) -O2 -Wall -Wextra -Werror -fPIC -fobjc-arc -I$(JPEG_DIR)/include -c -o $@ whittle_image.m
+
+tg_server: tg_server.c tg_tools.c tg_ui_src.h whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BPE_SRC) $(BPE_HDR) $(METAL_OBJ) $(VISION_OBJ)
+	$(CC) $(CFLAGS) -D_DARWIN_C_SOURCE -o $@ tg_server.c $(GEN_SRC) whittle_engine.c $(BPE_SRC) $(METAL_OBJ) $(VISION_OBJ) -lm $(METAL_LD) $(VISION_LD) -lpthread
 
 .PHONY: all clean demo tg ios mac
 clean:
-	rm -f whittle_engine_metal.o whittle_tg_fa_src.h
+	rm -f whittle_engine_metal.o whittle_tg_fa_src.h $(VISION_OBJ)
 	rm -f tg_cli tg_server tg_ui_src.h
 	rm -rf build/ios build/mac
 

@@ -186,7 +186,8 @@ static inline void qknorm_rope_kv_body(device float *q, device float *k, device 
                                        device kv_t *kc, device kv_t *vc, device const float *qw,
                                        device const float *kw, int pos, int n_head, int n_kv,
                                        int head_dim, float eps, float theta, int rotary_dim,
-                                       int kv_dim, uint hd, uint tiisg, uint sgw) {
+                                       int kv_dim, device const int *rp, int4 mr, uint hd,
+                                       uint tiisg, uint sgw) {
     const int total = n_head + n_kv;
     /* threadgroup-uniform, so no lane can desert the simd_sum below */
     if ((int)hd >= total) return;
@@ -210,10 +211,19 @@ static inline void qknorm_rope_kv_body(device float *q, device float *k, device 
     simdgroup_barrier(mem_flags::mem_device);
 
     /* --- stage 2: partial RoPE (was eng_rope_partial) --- */
+    /* Multimodal RoPE (mr.x, after an image): frequency i turns by the slot's temporal, row or
+     * column position, rp[pos][0..2], interleaved as Qwen3.5's mrope_section: i % 3 == 1 for
+     * i < 3 * mr.y the row, i % 3 == 2 for i < 3 * mr.z the column, the rest temporal. A text
+     * slot holds the same position three times. Off, the angle is the slot's own position. */
     const int half_r = rotary_dim / 2;
     for (int i = (int)tiisg; i < half_r; i += stride) {
         const float freq = pow(theta, -(float)(2 * i) / (float)rotary_dim);
-        const float a = (float)pos * freq;
+        int ap = pos;
+        if (mr.x) {
+            const int j3 = i % 3;
+            ap = rp[(ulong)pos * 3ul + (ulong)((j3 == 1 && i < 3 * mr.y) ? 1 : (j3 == 2 && i < 3 * mr.z) ? 2 : 0)];
+        }
+        const float a = (float)ap * freq;
         const float c = cos(a), sn = sin(a);
         const float x1 = vec[i], x2 = vec[i + half_r];
         vec[i]          = x1 * c - x2 * sn;
@@ -261,14 +271,15 @@ static inline void qknorm_rope_kv_body(device float *q, device float *k, device 
         constant int &n_head [[buffer(8)]], constant int &n_kv [[buffer(9)]],         \
         constant int &head_dim [[buffer(10)]], constant float &eps [[buffer(11)]],     \
         constant float &theta [[buffer(12)]], constant int &rotary_dim [[buffer(13)]], \
-        constant int &kv_dim [[buffer(14)]]
+        constant int &kv_dim [[buffer(14)]], device const int *rp [[buffer(17)]],           \
+        constant int4 &mr [[buffer(18)]]
 
 kernel void eng_qknorm_rope_kv(WM_QKNORM_ROPE_KV_ARGS,
                                uint hd    [[threadgroup_position_in_grid]],
                                uint tiisg [[thread_index_in_simdgroup]],
                                uint sgw   [[threads_per_simdgroup]]) {
     qknorm_rope_kv_body(q, k, v, kc, vc, qw, kw, pos, n_head, n_kv, head_dim, eps, theta,
-                        rotary_dim, kv_dim, hd, tiisg, sgw);
+                        rotary_dim, kv_dim, rp, mr, hd, tiisg, sgw);
 }
 
 /* eng_qknorm_rope_kv over a prefill chunk's m tokens in one dispatch: threadgroup (hd, t)
@@ -282,7 +293,7 @@ kernel void eng_qknorm_rope_kv_m(WM_QKNORM_ROPE_KV_ARGS, constant uint &q_rs [[b
     const ulong t = tg.y;
     qknorm_rope_kv_body(q + t * q_rs, k + t * kv_rs, v + t * kv_rs, kc, vc, qw, kw,
                         pos + (int)t, n_head, n_kv, head_dim, eps, theta, rotary_dim, kv_dim,
-                        tg.x, tiisg, sgw);
+                        rp, mr, tg.x, tiisg, sgw);
 }
 
 /* GQA attention: query head h reads kv head h / (n_head / n_kv), and the cache
@@ -1641,7 +1652,7 @@ typedef struct {
     /* the integer GEMV, the head plane, the prefill GEMMs, the flash attention and the
      * ternary embedding */
     id<MTLComputePipelineState> p_tg_gemv[4], p_tg_plane[4], p_tg_gemm, p_tg_gemm_fast,
-        p_tg_copy, p_tg_fa, p_tg_fa_blk, p_tg_fa_mask, p_tg_draft[2], p_embed_tg;
+        p_tg_copy, p_tg_fa, p_tg_fa_blk, p_tg_fa_mask, p_tg_draft[2], p_embed_tg, p_embed_img;
     wm_config cfg;
     wm_block *blocks;
     wm_bindcache bc; /* valid for the encoder being built (single-threaded) */
@@ -1731,6 +1742,12 @@ typedef struct {
     int pf_kv_only; /* wm_pf_attn stops once the K/V rows are stored (last layer, see wm_pf_chunk) */
     id<MTLBuffer> fa_mask, fa_blk; /* eng_tg_fa's causal mask and its per-block summary */
     id<MTLBuffer> fa_qh; /* eng_fa_mm's queries: half, grouped by KV head, pre-scaled */
+    /* Images (whittle_metal_set_rope, whittle_metal_set_image): once mrope is set, every RoPE
+     * reads its slot's (t, h, w) positions from rope3 (int, 3 a slot, max_ctx slots), with the
+     * mrope_section counts mr_h, mr_w; and while mm_n > 0 the slots mm_pos0 .. mm_pos0 + mm_n - 1
+     * take their input rows from mm_embd instead of the token embedding. */
+    id<MTLBuffer> rope3, mm_embd;
+    int mrope, mr_h, mr_w, mm_pos0, mm_n;
 } wm_sess;
 
 /* NOTE: a (buffer, offset) skip-cache here is a trap — setBytes calls
@@ -1760,6 +1777,29 @@ static void wm_embed_tg(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, id<MTLBuf
     [enc setBytes:&rc length:4 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d / 512, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+}
+
+/* Bind the RoPE's position table (buffers 17 and 18 of eng_qknorm_rope_kv and _m): the
+ * session's rope3 once an image set it, else any buffer, unread. */
+static void wm_bind_rope(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> enc) {
+    const int mr[4] = {s->mrope && s->rope3 ? 1 : 0, s->mr_h, s->mr_w, 0};
+    wm_bind(ctx, enc, s->rope3 ? s->rope3 : s->x, 0, 17);
+    [enc setBytes:mr length:sizeof mr atIndex:18];
+}
+
+/* The input row of slot `slot` into x at x_off: an image's row (whittle_metal_set_image) where
+ * one is set, else token's embedding. */
+static void wm_embed_slot(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> enc,
+                          id<MTLBuffer> x, NSUInteger x_off, int32_t token, int slot) {
+    if (s->mm_n > 0 && slot >= s->mm_pos0 && slot < s->mm_pos0 + s->mm_n) {
+        const int d = ctx->cfg.n_embd;
+        [enc setComputePipelineState:ctx->p_embed_img];
+        wm_bind(ctx, enc, s->mm_embd, (NSUInteger)(slot - s->mm_pos0) * (NSUInteger)d * 4, 0);
+        wm_bind(ctx, enc, x, x_off, 1);
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)d, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    wm_embed_tg(ctx, enc, x, x_off, token);
 }
 
 static inline void wm_bind_reset(wm_ctx *ctx) {
@@ -2415,6 +2455,12 @@ kernel void eng_embed_tg(device const uint *pn [[buffer(0)]], device float *x [[
         acc = fma(buf[k], (popcount(l & k) & 1u) ? -cs : cs, acc);
     x[i] = tg_rbf(acc);
 }
+
+/* An image's input row (whittle_metal_set_image) into x: already bf16-valued floats, copied. */
+kernel void eng_embed_img(device const float *src [[buffer(0)]], device float *x [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    x[i] = src[i];
+}
 )MSL";
 
 void *whittle_metal_create(const void *map_base, size_t map_size,
@@ -2580,14 +2626,14 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
             id<MTLLibrary> tl = ok ? [ctx->device newLibraryWithSource:kWhittleTgMSL options:o
                                                                   error:&nserr]
                                    : nil;
-            NSString *names[18] = {@"eng_tg_copy", @"eng_tg_draft_head", @"eng_tg_draft_plane",
+            NSString *names[19] = {@"eng_tg_copy", @"eng_tg_draft_head", @"eng_tg_draft_plane",
                                    @"eng_tg_gemm", @"eng_tg_rms", @"eng_tg_silu",
                                    @"eng_tg_gate_mul", @"eng_tg_cvt",
                                    @"eng_tg_gemv_m1", @"eng_tg_gemv_m2", @"eng_tg_gemv_m4",
                                    @"eng_tg_gemv_m8", @"eng_tg_plane_m1", @"eng_tg_plane_m2",
                                    @"eng_tg_plane_m4", @"eng_tg_plane_m8", @"eng_tg_gemm_bulk",
-                                   @"eng_embed_tg"};
-            id<MTLComputePipelineState> __strong *pipes[18] = {
+                                   @"eng_embed_tg", @"eng_embed_img"};
+            id<MTLComputePipelineState> __strong *pipes[19] = {
                 &ctx->p_tg_copy, &ctx->p_tg_draft[0], &ctx->p_tg_draft[1], &ctx->p_tg_gemm, &ctx->p_rms_q8,
                 &ctx->p_silu_q8, &ctx->p_gate_mul_q8, &ctx->p_q8_cvt};
             for (int i = 0; i < 4; i++) {
@@ -2596,7 +2642,8 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
             }
             pipes[16] = &ctx->p_tg_gemm_fast;
             pipes[17] = &ctx->p_embed_tg;
-            for (int i = 0; i < 18 && tl; i++) {
+            pipes[18] = &ctx->p_embed_img;
+            for (int i = 0; i < 19 && tl; i++) {
                 id<MTLFunction> fn = [tl newFunctionWithName:names[i]];
                 *pipes[i] = fn ? [ctx->device newComputePipelineStateWithFunction:fn error:&nserr]
                                : nil;
@@ -2604,7 +2651,7 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
             }
             /* A kernel whose static threadgroup memory exceeds this device's limit runs as
              * undefined behaviour (a hang on an M5) rather than failing to build: refuse it. */
-            for (int i = 0; i < 18 && tl; i++)
+            for (int i = 0; i < 19 && tl; i++)
                 if (*pipes[i] && (*pipes[i]).staticThreadgroupMemoryLength >
                                      ctx->device.maxThreadgroupMemoryLength) {
                     fprintf(stderr, "[whittle-metal] %s needs %lu B of threadgroup memory, over this "
@@ -2809,6 +2856,7 @@ void whittle_metal_session_destroy(void *sess_) {
     if (!s) return;
     @autoreleasepool {
         s->kc = nil; s->vc = nil; s->x = nil; s->h = nil; s->q = nil;
+        s->rope3 = nil; s->mm_embd = nil;
         s->k = nil; s->v = nil; s->ctxv = nil; s->outv = nil;
         s->gate = nil; s->up = nil; s->logits = nil;
         s->qkv = nil;
@@ -2823,6 +2871,40 @@ void whittle_metal_session_destroy(void *sess_) {
         s->pf_z = nil; s->pf_core = nil;
     }
     free(s);
+}
+
+int whittle_metal_set_rope(void *sess_, int pos0, int n, const int32_t *pos3, int sec_h, int sec_w) {
+    wm_sess *s = sess_;
+    if (!s || pos0 < 0 || n < 0 || pos0 + n > s->max_ctx) return 1;
+    if (!s->rope3) {
+        s->rope3 = [MTLCreateSystemDefaultDevice() newBufferWithLength:(NSUInteger)s->max_ctx * 3 * 4
+                                                               options:MTLResourceStorageModeShared];
+        if (!s->rope3) return 1;
+    }
+    memcpy((int32_t *)s->rope3.contents + (size_t)pos0 * 3, pos3, (size_t)n * 3 * sizeof(int32_t));
+    s->mrope = 1;
+    s->mr_h = sec_h;
+    s->mr_w = sec_w;
+    return 0;
+}
+
+void whittle_metal_clear_rope(void *sess_) {
+    wm_sess *s = sess_;
+    if (s) s->mrope = 0;
+}
+
+int whittle_metal_set_image(void *sess_, int pos0, int n, const float *rows, int d) {
+    wm_sess *s = sess_;
+    if (!s || n < 0 || pos0 < 0 || pos0 + n > s->max_ctx) return 1;
+    s->mm_n = 0;
+    s->mm_embd = nil;
+    if (n == 0) return 0;
+    s->mm_embd = [MTLCreateSystemDefaultDevice() newBufferWithBytes:rows length:(NSUInteger)n * (NSUInteger)d * 4
+                                                            options:MTLResourceStorageModeShared];
+    if (!s->mm_embd) return 1;
+    s->mm_pos0 = pos0;
+    s->mm_n = n;
+    return 0;
 }
 
 void whittle_metal_session_deltanet_state(void *sess_, float **state, float **conv) {
@@ -3333,7 +3415,7 @@ static int wm_step_qwen(wm_ctx *ctx, wm_sess *s, int32_t token, int pos,
         if (c->concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
     } while (0)
 
-        wm_embed_tg(ctx, enc, s->x, 0, token);
+        wm_embed_slot(ctx, s, enc, s->x, 0, token, pos);
         WM_GB_BARRIER();
 
         /* wm_dn_block takes the barrier as a block because WM_GB_BARRIER closes
@@ -3409,6 +3491,7 @@ static int wm_step_qwen(wm_ctx *ctx, wm_sess *s, int32_t token, int pos,
             [enc setBytes:&c->rope_theta length:4 atIndex:12];
             [enc setBytes:&c->rotary_dim length:4 atIndex:13];
             [enc setBytes:&kv_dim length:4 atIndex:14];
+            wm_bind_rope(ctx, s, enc);
             /* One simdgroup-wide threadgroup per head. The kernel reads its
              * element stride from [[threads_per_simdgroup]], so the launch
              * shape is stated once, here. */
@@ -4434,6 +4517,7 @@ static void wm_pf_attn(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> enc
     [enc setBytes:&c->rope_theta length:4 atIndex:12];
     [enc setBytes:&c->rotary_dim length:4 atIndex:13];
     [enc setBytes:&kv_dim length:4 atIndex:14];
+    wm_bind_rope(ctx, s, enc);
     {
         const uint32_t q_rs = (uint32_t)(arow / 4), kv_rs = (uint32_t)(kvrow / 4);
         wm_bind(ctx, enc, s->pf_q, 0, 0);
@@ -4590,7 +4674,7 @@ static id<MTLCommandBuffer> wm_pf_chunk(wm_ctx *ctx, wm_sess *s, const int32_t *
     };
 
     for (int t = 0; t < m; t++)
-        wm_embed_tg(ctx, enc, s->pf_x, (NSUInteger)t * (NSUInteger)d * 4, tokens[t]);
+        wm_embed_slot(ctx, s, enc, s->pf_x, (NSUInteger)t * (NSUInteger)d * 4, tokens[t], pos0 + t);
     barrier();
 
     /* The last layer's output is read only for the logits row: every other row of it is
@@ -4786,7 +4870,7 @@ static void wm_mtp_rows(wm_ctx *ctx, wm_sess *s, id<MTLComputeCommandEncoder> en
     const wm_config *c = &ctx->cfg;
     const int d = c->n_embd, d2 = 2 * c->n_embd;
     const NSUInteger drow = (NSUInteger)d * 4, crow = (NSUInteger)d2 * 4;
-    for (int t = 0; t < m; t++) wm_embed_tg(ctx, enc, s->pf_x, (NSUInteger)t * drow, next[t]);
+    for (int t = 0; t < m; t++) wm_embed_slot(ctx, s, enc, s->pf_x, (NSUInteger)t * drow, next[t], pos0 + t + 1);
     barrier();
     [enc setComputePipelineState:ctx->p_rms];
     [enc setBytes:&d length:4 atIndex:3];
