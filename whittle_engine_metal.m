@@ -2849,13 +2849,16 @@ static inline NSUInteger wm_rms_tg(id<MTLComputePipelineState> p) {
 }
 
 /* MTP drafts per step that decode fastest on this GPU: verifying 3 rows costs about one GEMV
- * pass more than 2 on any Apple GPU, but on Apple10 (M5) the GEMV's bandwidth leaves room for
- * it: 2 drafts measured 75-79 tok/s against 67-69 for 1 there, at T 0, 0.6 and 1.0 alike. */
+ * pass more than 2, which the ALU-bound M2 Pro (Apple8) does not earn back. On Apple10 (M5) the
+ * GEMV's bandwidth leaves room for it: 2 drafts measured 75-79 tok/s against 67-69 for 1, at
+ * T 0, 0.6 and 1.0 alike. On an M4 (Apple9), served chat: 61.7 against 57.2 tok/s over 12
+ * requests, 2 faster on code, arithmetic and copying, 1 on prose. M3, A17 Pro and A18 (also
+ * Apple9) are not measured. Apple9 includes Apple10. */
 int whittle_metal_mtp_drafts(void *ctx_) {
     wm_ctx *ctx = (wm_ctx *)ctx_;
     if (!ctx) return 1;
-    if (@available(macOS 26.0, iOS 26.0, *))
-        if ([ctx->device supportsFamily:MTLGPUFamilyApple10]) return 2;
+    if (@available(macOS 14.0, iOS 17.0, *))
+        if ([ctx->device supportsFamily:MTLGPUFamilyApple9]) return 2;
     return 1;
 }
 

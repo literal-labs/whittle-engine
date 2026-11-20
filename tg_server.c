@@ -2690,7 +2690,7 @@ int main(int argc, char **argv) {
     const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL;
     int port = 8080, ctx = 32768, cpu = 0;
     server *sv = &g_srv;
-    /* -1: the device's best (whittle_engine_mtp_default: 1 on an M2 Pro, 2 on an M5) */
+    /* -1: the device's default (whittle_engine_mtp_default: 2 drafts from Apple9 GPUs on, 1 before) */
     sv->mtp_greedy = -1;
     sv->mtp_sampled = -1;
     sv->reasoning_separate = 1;
