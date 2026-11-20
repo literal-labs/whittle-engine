@@ -44,6 +44,8 @@
 
 #include "tg_ui_src.h" /* generated from tg_ui.html */
 #include "whittle_gen.h"
+#include "whittle_image.h"
+#include "whittle_vision.h"
 
 typedef struct tg_json {
     int type;
@@ -375,17 +377,148 @@ static char *trim_dup(const char *s) {
 /* ------------------------------------------------------- chat template -- */
 
 /* render_content: a string, or an array of parts whose text parts are joined (images refused). */
-static int render_content(const tg_json *content, sbuf *out, char *err, size_t errn) {
+/* Images (--vision): the vision tower, and a request's images in the order its prompt renders them.
+ * Each image is decoded and cut into patch rows as the served processor does (whittle_image.h) when
+ * the prompt is rendered, and encoded only when the session evaluates it (eval_span): a turn whose
+ * prefix the cache holds never encodes its images again. In the prompt's tokens an image is gh·gw
+ * negative keys derived from its bytes, so the prefix cache matches an image by content. */
+static whittle_vision *g_vision;
+#define TG_MAX_IMAGES 16
+
+typedef struct {
+    whittle_image_patches p;
+    int gh, gw;     /* merged patches: the image's tokens are gh·gw */
+    uint32_t hash;  /* of the image's bytes */
+    int32_t key0;   /* the key of its first token */
+} req_image;
+
+typedef struct {
+    req_image v[TG_MAX_IMAGES];
+    int n;
+} req_images;
+
+static void imgs_clear(req_images *im) {
+    for (int i = 0; i < im->n; i++) whittle_image_patches_free(&im->v[i].p);
+    im->n = 0;
+}
+
+/* tokens an image adds beyond the one <|image_pad|> the template writes */
+static int imgs_extra(const req_images *im) {
+    int e = 0;
+    for (int i = 0; i < im->n; i++) e += im->v[i].gh * im->v[i].gw - 1;
+    return e;
+}
+
+static int b64_val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+/* A data: URL's bytes (base64 only). NULL with err set when it is not one. */
+static uint8_t *data_url(const char *url, size_t *n, char *err, size_t errn) {
+    const char *comma = strncmp(url, "data:", 5) ? NULL : strchr(url, ',');
+    if (!comma || (size_t)(comma - url) < 7 || strncmp(comma - 7, ";base64", 7)) {
+        snprintf(err, errn, "an image must be a base64 data: URL (data:image/...;base64,...); URLs are not fetched");
+        return NULL;
+    }
+    const char *p = comma + 1;
+    uint8_t *out = malloc(strlen(p) / 4 * 3 + 3);
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (; *p && *p != '='; p++) {
+        const int v = b64_val((unsigned char)*p);
+        if (v < 0) {
+            if (*p == '\n' || *p == '\r' || *p == ' ') continue;
+            free(out);
+            snprintf(err, errn, "the image's base64 is malformed");
+            return NULL;
+        }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (uint8_t)(acc >> bits);
+        }
+    }
+    *n = o;
+    return out;
+}
+
+/* An image content part's URL: OpenAI's {"type":"image_url","image_url":{"url":..}} (or a string),
+ * or {"type":"image","image":..}. NULL when the part is not an image. */
+static const char *image_part_url(const tg_json *it) {
+    const tg_json *u = tg_json_get(it, "image_url");
+    if (u && u->type == TG_JS_STR) return u->str;
+    if (u && u->type == TG_JS_OBJ) return jstr(u, "url");
+    const tg_json *im = tg_json_get(it, "image");
+    if (im && im->type == TG_JS_STR) return im->str;
+    return NULL;
+}
+
+/* Decode an image part into im (the prompt's next image). */
+static int image_add(req_images *im, const char *url, char *err, size_t errn) {
+    if (im->n >= TG_MAX_IMAGES) {
+        snprintf(err, errn, "at most %d images a request", TG_MAX_IMAGES);
+        return -1;
+    }
+    size_t nb = 0;
+    uint8_t *bytes = data_url(url, &nb, err, errn), *rgb = NULL;
+    if (!bytes) return -1;
+    req_image *r = &im->v[im->n];
+    memset(r, 0, sizeof *r);
+    int w, h;
+    char e2[256];
+    if (whittle_image_decode(bytes, nb, &rgb, &w, &h, e2, sizeof e2) ||
+        whittle_image_patches_rgb(rgb, w, h, whittle_vision_image_cfg(g_vision), &r->p, e2, sizeof e2)) {
+        snprintf(err, errn, "image %d: %s", im->n + 1, e2);
+        free(bytes);
+        free(rgb);
+        return -1;
+    }
+    uint32_t hv = 2166136261u;
+    for (size_t i = 0; i < nb; i++) hv = (hv ^ bytes[i]) * 16777619u;
+    free(bytes);
+    free(rgb);
+    r->hash = hv;
+    r->gh = r->p.grid_h / whittle_vision_image_cfg(g_vision)->merge;
+    r->gw = r->p.grid_w / whittle_vision_image_cfg(g_vision)->merge;
+    im->n++;
+    return 0;
+}
+
+static int has_image_part(const tg_json *content) {
+    for (int i = 0; content && content->type == TG_JS_ARR && i < content->n; i++)
+        if (image_part_url(content->kids[i])) return 1;
+    return 0;
+}
+
+/* imgs: where the prompt's images go, in render order (NULL: render the placeholder only) */
+static int render_content(const tg_json *content, sbuf *out, char *err, size_t errn, req_images *imgs) {
     if (!content || content->type == TG_JS_NULL) return 0;
     if (content->type == TG_JS_STR) { sb_puts(out, content->str); return 0; }
     if (content->type == TG_JS_ARR) {
         for (int i = 0; i < content->n; i++) {
             const tg_json *it = content->kids[i];
             const char *type = jstr(it, "type");
-            if (tg_json_get(it, "image") || tg_json_get(it, "image_url") || (type && !strcmp(type, "image")) ||
-                tg_json_get(it, "video") || (type && !strcmp(type, "video"))) {
-                snprintf(err, errn, "this model serves text only: image and video parts are not supported");
+            if (tg_json_get(it, "video") || (type && !strcmp(type, "video"))) {
+                snprintf(err, errn, "video parts are not supported");
                 return -1;
+            }
+            const char *url = image_part_url(it);
+            if (url || (type && (!strcmp(type, "image") || !strcmp(type, "image_url")))) {
+                if (!g_vision) {
+                    snprintf(err, errn, "this server runs without the vision tower (--vision): image parts are not supported");
+                    return -1;
+                }
+                if (!url) { snprintf(err, errn, "an image part without its image"); return -1; }
+                if (imgs && image_add(imgs, url, err, errn)) return -1;
+                sb_puts(out, "<|vision_start|><|image_pad|><|vision_end|>");
+                continue;
             }
             const char *text = jstr(it, "text");
             if (!text) { snprintf(err, errn, "unexpected content part"); return -1; }
@@ -397,9 +530,9 @@ static int render_content(const tg_json *content, sbuf *out, char *err, size_t e
     return -1;
 }
 
-static char *content_trim(const tg_json *msg, char *err, size_t errn, int *rc) {
+static char *content_trim(const tg_json *msg, char *err, size_t errn, int *rc, req_images *imgs) {
     sbuf b = {0};
-    *rc = render_content(tg_json_get(msg, "content"), &b, err, errn);
+    *rc = render_content(tg_json_get(msg, "content"), &b, err, errn, imgs);
     char *t = trim_dup(b.p ? b.p : "");
     sb_free(&b);
     return t;
@@ -451,9 +584,16 @@ static char *system_text(char *c) {
  * message (one is made if there is none): the server's own instructions, e.g. for its tools.
  * Returns 0 or -1 with err. */
 static int render_chat(const tg_json *messages, const tg_json *tools, int add_generation_prompt,
-                       int enable_thinking, const char *sys_extra, sbuf *out, char *err, size_t errn) {
+                       int enable_thinking, const char *sys_extra, sbuf *out, char *err, size_t errn,
+                       req_images *imgs) {
+    if (imgs) imgs_clear(imgs);
     if (!messages || messages->type != TG_JS_ARR || messages->n == 0) {
         snprintf(err, errn, "No messages provided.");
+        return -1;
+    }
+    if (messages->kids[0] && jstr(messages->kids[0], "role") && !strcmp(jstr(messages->kids[0], "role"), "system") &&
+        has_image_part(tg_json_get(messages->kids[0], "content"))) {
+        snprintf(err, errn, "System message cannot contain images.");
         return -1;
     }
     const int nm = messages->n;
@@ -469,7 +609,7 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         sb_puts(out, "\n</tools>");
         sb_puts(out, TOOLS_INSTRUCTIONS);
         if (r0 && !strcmp(r0, "system")) {
-            char *c = content_trim(m0, err, errn, &rc);
+            char *c = content_trim(m0, err, errn, &rc, NULL);
             if (rc) { free(c); return -1; }
             c = system_text(c);
             if (*c) { sb_puts(out, "\n\n"); sb_puts(out, c); }
@@ -478,7 +618,7 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         if (sys_extra && *sys_extra) { char *x = system_text(strdup(sys_extra)); sb_puts(out, "\n\n"); sb_puts(out, x); free(x); }
         sb_puts(out, "<|im_end|>\n");
     } else if ((r0 && !strcmp(r0, "system")) || (sys_extra && *sys_extra)) {
-        char *c = r0 && !strcmp(r0, "system") ? content_trim(m0, err, errn, &rc) : strdup("");
+        char *c = r0 && !strcmp(r0, "system") ? content_trim(m0, err, errn, &rc, NULL) : strdup("");
         if (rc) { free(c); return -1; }
         c = system_text(c);
         sb_puts(out, "<|im_start|>system\n");
@@ -493,7 +633,7 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         const tg_json *m = messages->kids[i];
         const char *role = jstr(m, "role");
         if (multi_step_tool && role && !strcmp(role, "user")) {
-            char *c = content_trim(m, err, errn, &rc);
+            char *c = content_trim(m, err, errn, &rc, NULL);
             if (rc) { free(c); return -1; }
             if (!(starts_with(c, "<tool_response>") && ends_with(c, "</tool_response>"))) {
                 multi_step_tool = 0;
@@ -507,7 +647,7 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         const tg_json *m = messages->kids[i];
         const char *role = jstr(m, "role");
         if (!role) { snprintf(err, errn, "Unexpected message role."); return -1; }
-        char *content = content_trim(m, err, errn, &rc);
+        char *content = content_trim(m, err, errn, &rc, imgs);
         if (rc) { free(content); return -1; }
         if (!strcmp(role, "system")) {
             if (i != 0) { free(content); snprintf(err, errn, "System message must be at the beginning."); return -1; }
@@ -1448,8 +1588,10 @@ static void stream_event(int fd, server *sv, const char *id, long created, const
  * request will begin with (this prompt, minus its generation prompt, plus the reply as an assistant
  * turn and the next "<|im_start|>"), and snapshot the state there. A follow-up then reads only its
  * own new message. It changes no output: the next request still matches token by token, or misses. */
-static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit);
+static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit,
+                          const req_images *im);
 static void history_preread(server *sv, const char *prompt_text, const char *reply) {
+    if (strstr(prompt_text, "<|image_pad|>")) return; /* its images are not at hand here */
     pthread_mutex_lock(&sv->mu);
     if (sv->queued) { pthread_mutex_unlock(&sv->mu); return; }
     const unsigned long ticket = sv->next_ticket++;
@@ -1469,7 +1611,7 @@ static void history_preread(server *sv, const char *prompt_text, const char *rep
         double tp = 0, tl = 0;
         int hit = 0;
         if (n > 0 && n + 64 < sv->ctx) {
-            const int at = prefix_prepare(sv, ids, n, 1, 1, &tp, &tl, &hit);
+            const int at = prefix_prepare(sv, ids, n, 1, 1, &tp, &tl, &hit, NULL);
             fprintf(stderr, "[tg_server] history pre-read: %d tokens ready (%d read in %.0f ms)\n", at, at - hit, tp * 1e3);
         }
         free(ids);
@@ -1607,13 +1749,58 @@ static void split_round(gen_req *g, char **reasoning, char **content) {
 /* Bring the session to the longest cached prefix of ids[0, n) and prefill the rest up to the last
  * <|im_start|> (the generation prompt's), saving the state there and at the end of the system block
  * on the way. Returns where the caller's feed starts (the remaining tokens, at least one), or -1. */
-static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit) {
+/* The prompt's tokens [from, to) into the session: text runs as tokens, each image (a run of negative
+ * keys, which must start at its first token) encoded now and evaluated as embeddings. 0 on success. */
+static int eval_span(server *sv, const int32_t *ids, int from, int to, const req_images *im, float *lg) {
+    for (int i = from; i < to;) {
+        int j = i;
+        if (ids[i] >= 0) {
+            while (j < to && ids[j] >= 0) j++;
+            if (whittle_session_eval(sv->s, ids + i, j - i, lg)) return 1;
+            i = j;
+            continue;
+        }
+        const req_image *r = NULL;
+        for (int k = 0; im && k < im->n && !r; k++)
+            if (im->v[k].key0 == ids[i]) r = &im->v[k];
+        if (!r || i + r->gh * r->gw > to) return 1;
+        const size_t ne = (size_t)r->gh * r->gw * whittle_vision_out_dim(g_vision);
+        float *e = malloc(ne * sizeof(float));
+        char err[256];
+        const double t0 = tg_now();
+        int rc = !e || whittle_vision_encode(g_vision, &r->p, e, err, sizeof err);
+        if (rc) fprintf(stderr, "[tg_server] vision: %s\n", e ? err : "out of memory");
+        const double t1 = tg_now();
+        if (!rc) rc = whittle_session_eval_image(sv->s, e, r->gh, r->gw, lg);
+        fprintf(stderr, "[tg_server] image %dx%d -> %d tokens: encoded in %.0f ms, read in %.0f ms\n", r->p.width, r->p.height,
+                r->gh * r->gw, (t1 - t0) * 1e3, (tg_now() - t1) * 1e3);
+        free(e);
+        if (rc) return 1;
+        i += r->gh * r->gw;
+    }
+    return 0;
+}
+
+static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit,
+                          const req_images *im) {
     whittle_session *ss = sv->s;
     if (!use_cache || !sv->pc_bytes) {
         whittle_session_reset(ss);
         sv->pc_n = 0;
         sv->pc_snap[0].pos = sv->pc_snap[1].pos = 0;
-        return 0;
+        /* images go in here, through the last turn's start: the generation feeds tokens only */
+        int last = -1, cut = 0;
+        for (int i = 0; i < n; i++) if (ids[i] < 0) last = i;
+        if (last < 0) return 0;
+        for (int i = last; i < n; i++) if (ids[i] == sv->im_start) cut = i + 1;
+        if (!cut || cut >= n) return -1;
+        float *lg = malloc((size_t)sv->n_vocab * sizeof(float));
+        const double t0 = tg_now();
+        const int rc = !lg || eval_span(sv, ids, 0, cut, im, lg);
+        free(lg);
+        *t_prefill = tg_now() - t0;
+        if (rc) { whittle_session_reset(ss); return -1; }
+        return cut;
     }
     int common = 0;
     while (common < n && common < sv->pc_n && ids[common] == sv->pc_ids[common]) common++;
@@ -1642,7 +1829,7 @@ static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, 
         if (!lg) lg = malloc((size_t)sv->n_vocab * sizeof(float));
         if (mtp_follow) whittle_session_mtp_follow(ss, 1);
         whittle_session_set_prompt_rollback(ss, 0);
-        const int rc = whittle_session_eval(ss, ids + start, cut[k] - start, lg);
+        const int rc = eval_span(sv, ids, start, cut[k], im, lg);
         whittle_session_set_prompt_rollback(ss, -1);
         whittle_session_mtp_follow(ss, 0);
         if (rc) { free(lg); whittle_session_reset(ss); sv->pc_n = 0; sv->pc_snap[0].pos = sv->pc_snap[1].pos = 0; return -1; }
@@ -1658,7 +1845,42 @@ static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, 
     return start;
 }
 
+/* Each <|image_pad|> of ids (the rendered images', in order) becomes its image's gh·gw tokens, keyed
+ * -(1 + (hash & 0x3fffffff) + j) for its j-th: what the prefix cache compares and eval_span reads.
+ * Returns the new count (*out malloc'd), or -1 with err set. */
+static int expand_images(const int32_t *ids, int n, req_images *im, int32_t **out, char *err, size_t errn) {
+    const int32_t pad = whittle_vision_text_cfg(g_vision)->image_token_id;
+    int found = 0;
+    for (int i = 0; i < n; i++) found += ids[i] == pad;
+    if (found != im->n) {
+        snprintf(err, errn, "the prompt holds %d image tokens for %d images", found, im->n);
+        *out = NULL;
+        return -1;
+    }
+    int32_t *x = malloc(sizeof(int32_t) * ((size_t)n + (size_t)imgs_extra(im)));
+    int o = 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        if (ids[i] != pad) { x[o++] = ids[i]; continue; }
+        req_image *r = &im->v[k++];
+        r->key0 = -(int32_t)(1 + (r->hash & 0x3fffffffu));
+        for (int j = 0; j < r->gh * r->gw; j++) x[o++] = r->key0 - j;
+    }
+    *out = x;
+    return o;
+}
+
+/* handle_generate's work; imgs holds the prompt's images (handle_generate frees them) */
+static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int chat, req_images *imgs);
+
 static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
+    req_images *imgs = calloc(1, sizeof *imgs);
+    if (!imgs) { send_error(fd, 500, "out of memory", "server_error"); return; }
+    handle_generate_imgs(fd, sv, req, chat, imgs);
+    imgs_clear(imgs);
+    free(imgs);
+}
+
+static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int chat, req_images *imgs) {
     char err[512] = {0};
     sbuf prompt = {0};
     double d;
@@ -1845,14 +2067,14 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
         sbuf extra = {0};
         if (dsys && *dsys) sb_puts(&extra, dsys);
         if (tsys && *tsys) { if (extra.n) sb_puts(&extra, "\n\n"); sb_puts(&extra, tsys); }
-        int bad = render_chat(msgs, tools, 1, thinking, extra.p, &prompt, err, sizeof err);
+        int bad = render_chat(msgs, tools, 1, thinking, extra.p, &prompt, err, sizeof err, imgs);
         /* the client's own turns, without the pre-tools': what its next request starts with */
-        if (msgs_pre && !bad) render_chat(tg_json_get(req, "messages"), tools, 1, thinking, extra.p, &client_prompt, err, sizeof err);
+        if (msgs_pre && !bad) render_chat(tg_json_get(req, "messages"), tools, 1, thinking, extra.p, &client_prompt, err, sizeof err, NULL);
         /* a conversation longer than the context loses its oldest turns (never the system message or
          * the last one), so it keeps working rather than failing */
         const int want = (int)opt_num(sv, req, "max_tokens", 4096), room = want < 2048 ? want : 2048;
         const int first = r0 && !strcmp(r0, "system") ? 1 : 0;
-        while (!bad && msgs && msgs->type == TG_JS_ARR && count_tokens(sv, &prompt) + room + 8 >= sv->ctx) {
+        while (!bad && msgs && msgs->type == TG_JS_ARR && count_tokens(sv, &prompt) + imgs_extra(imgs) + room + 8 >= sv->ctx) {
             int keep_from = first + trimmed + 1;
             while (keep_from < msgs->n - 1 && strcmp(jstr(msgs->kids[keep_from], "role") ? jstr(msgs->kids[keep_from], "role") : "", "user")) keep_from++;
             if (keep_from >= msgs->n) break; /* only the last message is left: the prompt is too long anyway */
@@ -1865,7 +2087,7 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
             tg_json *tm = tg_json_parse(j.p);
             sb_free(&j);
             prompt.n = 0;
-            bad = !tm || render_chat(tm, tools, 1, thinking, extra.p, &prompt, err, sizeof err);
+            bad = !tm || render_chat(tm, tools, 1, thinking, extra.p, &prompt, err, sizeof err, imgs);
             tg_json_free(tm);
         }
         if (trimmed) fprintf(stderr, "[tg_server] context: dropped the oldest %d message(s) to fit\n", trimmed);
@@ -1947,8 +2169,14 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
     /* tokenize */
     char *prompt_text = !chat ? NULL : client_prompt.p ? client_prompt.p : prompt.p ? strdup(prompt.p) : NULL; /* for the history pre-read after the reply */
     int32_t *ids = malloc(sizeof(int32_t) * (size_t)(prompt.n + 16));
-    const int n = tokenize(sv, &prompt, ids, (int)prompt.n + 16, err, sizeof err);
+    int n = tokenize(sv, &prompt, ids, (int)prompt.n + 16, err, sizeof err);
     sb_free(&prompt);
+    if (n > 0 && imgs->n) { /* each image's <|image_pad|> becomes its tokens */
+        int32_t *x = NULL;
+        n = expand_images(ids, n, imgs, &x, err, sizeof err);
+        free(ids);
+        ids = x;
+    }
     if (n <= 0) { req_fail(fd, opened, n == 0 ? "empty prompt" : err); free(ids); free(prompt_text); sb_free(&trace); return; }
     if (n + 8 >= sv->ctx) { req_fail(fd, opened, "prompt is longer than the context"); free(ids); free(prompt_text); sb_free(&trace); return; }
     if (max_tokens > sv->ctx - n - 8) max_tokens = sv->ctx - n - 8;
@@ -1988,7 +2216,7 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
     double t_pre = 0, t_load = 0;
     int pc_hit = 0;
     const int reuse = chat && opt_num(sv, req, "prefix_cache", 1) != 0;
-    const int from = prefix_prepare(sv, ids, n, reuse, opt_num(sv, req, "prefix_mtp", 1) != 0, &t_pre, &t_load, &pc_hit);
+    const int from = prefix_prepare(sv, ids, n, reuse, opt_num(sv, req, "prefix_mtp", 1) != 0, &t_pre, &t_load, &pc_hit, imgs);
     stats.t_prefill_s = t_pre + t_load;
     const int max_rounds = (int)opt_num(sv, req, "tool_rounds", 4);
     const char *provider = opt_str(sv, req, "search_provider");
@@ -1998,8 +2226,10 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
     char last_call[512] = "";
     sbuf py_code = {0}, py_out = {0}; /* the last python call: its code and what it printed */
     int32_t *feed = ids + (from > 0 ? from : 0);
+    int img_late = 0; /* an image the prefix did not take (one after the last turn's start): fail below */
+    for (int i = from > 0 ? from : 0; i < n; i++) img_late |= ids[i] < 0;
     int nfeed = n - (from > 0 ? from : 0);
-    int rc = from < 0 ? -1 : 0, rounds = 0;
+    int rc = from < 0 || img_late ? -1 : 0, rounds = 0;
     int32_t im_end = -1;
     {
         int32_t t1[4];
@@ -2548,7 +2778,7 @@ static void *conn_main(void *arg) {
             const int hn = snprintf(hdr, sizeof hdr,
                                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %u\r\n"
                                     "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
-                                    "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n"
+                                    "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:\r\n"
                                     "Connection: close\r\n\r\n", tg_ui_src_len);
             if (!send_all(fd, hdr, (size_t)hn)) send_all(fd, (const char *)tg_ui_src, tg_ui_src_len);
         } else if (!strcmp(path, "/health") || !strcmp(path, "/v1/health")) {
@@ -2561,8 +2791,8 @@ static void *conn_main(void *arg) {
             sbuf b = {0};
             sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
             sb_json_cstr(&b, sv->name);
-            sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"literal-labs\",\"max_model_len\":%d}]}",
-                      (long)time(NULL), sv->ctx);
+            sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"literal-labs\",\"max_model_len\":%d,\"vision\":%s}]}",
+                      (long)time(NULL), sv->ctx, g_vision ? "true" : "false");
             send_json(fd, 200, b.p);
             sb_free(&b);
         } else if (!strcmp(path, "/v1/stats") && !strcmp(method, "GET")) {
@@ -2598,9 +2828,9 @@ static void *conn_main(void *arg) {
             b.n--; /* reopen the object */
             sb_puts(&b, ",\"model\":");
             sb_json_cstr(&b, sv->name);
-            sb_printf(&b, ",\"ctx\":%d,\"mtp\":{\"greedy\":%d,\"sampled\":%d},\"tools_available\":{\"wikipedia\":true,"
+            sb_printf(&b, ",\"ctx\":%d,\"vision\":%s,\"mtp\":{\"greedy\":%d,\"sampled\":%d},\"tools_available\":{\"wikipedia\":true,"
                           "\"fetch_url\":true,\"calculator\":true,\"python\":%s,\"web_search\":{\"tavily\":\"%s\",\"brave\":%s,\"exa\":%s,\"searxng\":%s}}}",
-                      sv->ctx, sv->mtp_greedy, sv->mtp_sampled, access("/usr/bin/sandbox-exec", X_OK) == 0 ? "true" : "\"macOS sandbox-exec not found\"",
+                      sv->ctx, g_vision ? "true" : "false", sv->mtp_greedy, sv->mtp_sampled, access("/usr/bin/sandbox-exec", X_OK) == 0 ? "true" : "\"macOS sandbox-exec not found\"",
                       g_keys.tavily[0] ? "key" : "keyless", g_keys.brave[0] ? "true" : "false",
                       g_keys.exa[0] ? "true" : "false", g_keys.searxng[0] ? "true" : "false");
             send_json(fd, 200, b.p);
@@ -2631,7 +2861,7 @@ static void *conn_main(void *arg) {
             tg_json *tools = tg_json_parse(tj.p);
             sb_free(&tj);
             const int bad = !body || render_chat(tg_json_get(body, "messages"), tools, agp, thinking, nb ? opt_str(sv, body, "tools_system") : NULL,
-                                                 &out, err, sizeof err);
+                                                 &out, err, sizeof err, NULL);
             tg_json_free(tools);
             if (bad) {
                 send_error(fd, 400, err[0] ? err : "bad body", "invalid_request_error");
@@ -2682,12 +2912,13 @@ int main(int argc, char **argv) {
                 "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
                 "          [--mtp-greedy 3] [--mtp-sampled 1] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
-                "          [--allow-host NAME]   (a non-loopback --host requires --api-key)\n",
+                "          [--allow-host NAME] [--vision model-vision.whittlebin]\n"
+                "          (a non-loopback --host requires --api-key)\n",
                 argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
-    const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL;
+    const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL, *vision_path = NULL;
     int port = 8080, ctx = 32768, cpu = 0;
     server *sv = &g_srv;
     /* -1: the device's best (whittle_engine_mtp_default: 1 on an M2 Pro, 2 on an M5) */
@@ -2711,6 +2942,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--default-thinking") && v) { sv->default_thinking = strcmp(v, "off") != 0; i++; }
         else if (!strcmp(a, "--keys") && v) { keys_path = v; i++; }
         else if (!strcmp(a, "--config") && v) { config_path = v; i++; }
+        else if (!strcmp(a, "--vision") && v) { vision_path = v; i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && !sv->api_key) {
@@ -2752,6 +2984,16 @@ int main(int argc, char **argv) {
     whittle_engine_options_init(&opts);
     opts.backend = !cpu;
     sv->m = whittle_engine_open_ex(path, &opts, err, sizeof err);
+    if (sv->m && vision_path) { /* images: the vision tower and the language model's multimodal RoPE */
+        if (cpu) { fprintf(stderr, "--vision needs the Metal backend (not --cpu)\n"); return 2; }
+        g_vision = whittle_vision_open(vision_path, err, sizeof err);
+        const whittle_vision_text *vt = g_vision ? whittle_vision_text_cfg(g_vision) : NULL;
+        if (!g_vision || whittle_engine_set_mrope(sv->m, vt->image_token_id, vt->mrope_section, vt->mrope_interleaved)) {
+            fprintf(stderr, "--vision %s: %s\n", vision_path, g_vision ? "its text block does not fit this model" : err);
+            return 2;
+        }
+        fprintf(stderr, "[tg_server] vision: %s (%s)\n", vision_path, whittle_vision_backend(g_vision));
+    }
     if (sv->m) {
         const int k = whittle_engine_mtp_default(sv->m) > 0 ? whittle_engine_mtp_default(sv->m) : 1;
         if (sv->mtp_greedy < 0) sv->mtp_greedy = k;

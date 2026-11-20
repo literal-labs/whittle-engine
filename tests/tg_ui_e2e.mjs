@@ -5,7 +5,7 @@
  * over Node's built-in WebSocket (Node 22 or newer). Needs Google Chrome; the cases with tools on
  * need the network.
  *
- *   node tests/tg_ui_e2e.mjs [--base http://127.0.0.1:8080] [--out DIR] [--only id,id] [--chrome PATH]
+ *   node tests/tg_ui_e2e.mjs [--base http://127.0.0.1:8080] [--out DIR] [--only id,id] [--chrome PATH] [--photos DIR]
  *
  * Per case it saves thread.html, desktop/phone × light/dark screenshots and result.json under --out
  * (default tests/ui_runs/<timestamp>), and prints one line per case. Exit status 1 if any check fails.
@@ -14,6 +14,8 @@
  * expected tool chips; every [n] citation a link to a listed source and no bare [n] when sources
  * exist; no paragraph repeated; maths/code/tables/lists rendered (no raw $$, ``` or | --- |); no
  * horizontal scroll at phone width; no console errors or exceptions; an answer and metrics shown.
+ * An image case (a server run with --vision) attaches a picture the page draws, through the composer's
+ * own file input, and checks it shows in the user's message, before and after a reload.
  */
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -38,6 +40,11 @@ const CASES = [
   { id: "table", turns: ["Compare Python and Rust in a markdown table with four rows."], state: { toolsOn: false, effort: "low" }, table: true },
   { id: "nested_list", turns: ["Give me a numbered list of three cities, each with two bullet-point facts nested under it."], state: { toolsOn: false, effort: "low" }, lists: true },
   { id: "multiturn", turns: ["My name is Priya and I live in Leeds.", "What's my name and where do I live?"], state: { toolsOn: false, effort: "low" }, text: /Priya[\s\S]*Leeds|Leeds[\s\S]*Priya/ },
+  { id: "image_attach", image: { text: "742", bg: "#ffd400", fg: "#1b3fa0" }, turns: ["What number is written in the image?", "What colour is the background?"],
+    state: { toolsOn: false, effort: "low" }, page: /742/, text: /yellow/i, images: 1 },
+  /* real files through the file input (--photos DIR: big.jpg, photo.heic, alpha.png, which tg_ui_e2e makes from any photo) */
+  { id: "photos", files: ["big.jpg", "photo.heic", "alpha.png"], turns: ["Describe each of the three images in one short line, numbered."],
+    state: { toolsOn: false, effort: "low" }, text: /^(?=[\s\S]*(beach|umbrella))(?=[\s\S]*(moon|Apollo|Times))(?=[\s\S]*(truck|trailer))/i, images: 3 },
   { id: "french", turns: ["Explique-moi la photosynthèse en deux phrases."], state: { toolsOn: false, effort: "low" } },
   { id: "spurious_tools", turns: ["write a function to reverse a linked list and then turn it into dict"], state: { toolsOn: true, preset: "code", effort: "medium" }, code: true },
 ];
@@ -92,6 +99,20 @@ const SEND = (text) => `(async () => {
   return (Date.now() - t0) / 1000;
 })()`;
 
+/* in-page: draw a picture (big text on a colour), and attach it through the composer's file input */
+const ATTACH = (im) => `(async () => {
+  const c = document.createElement("canvas"); c.width = 640; c.height = 400;
+  const g = c.getContext("2d"); g.fillStyle = ${JSON.stringify(im.bg)}; g.fillRect(0, 0, 640, 400);
+  g.fillStyle = ${JSON.stringify(im.fg)}; g.font = "bold 180px sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText(${JSON.stringify(im.text)}, 320, 200);
+  const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+  const dt = new DataTransfer(); dt.items.add(new File([blob], "drawn.png", { type: "image/png" }));
+  const inp = document.getElementById("imageFile"); inp.files = dt.files;
+  inp.dispatchEvent(new Event("change", { bubbles: true }));
+  for (let i = 0; i < 50 && !document.querySelector("#atts .att"); i++) await new Promise((r) => setTimeout(r, 100));
+  return { attached: document.querySelectorAll("#atts .att").length, button: !document.getElementById("attachBtn").hidden };
+})()`;
+
 /* in-page: everything the checks need, read from the rendered DOM */
 const INSPECT = `(() => {
   const msgs = [...document.querySelectorAll("#thread .msg.assistant")], last = msgs[msgs.length - 1];
@@ -114,7 +135,15 @@ const INSPECT = `(() => {
     metrics: last ? !!(last.querySelector(".speed, .stats") && last.querySelector(".speed, .stats").innerText.trim()) : false,
     error: last ? (last.querySelector(".err") || {}).innerText || "" : "",
     overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    userImgs: [...document.querySelectorAll("#thread .msg.user .uimgs img")].filter((i) => i.complete && i.naturalWidth > 0).length,
   };
+})()`;
+
+/* in-page: after a reload, open the newest saved chat and count the images its user messages show */
+const REOPEN = `(async () => {
+  const b = document.querySelector("#history .item button.open"); if (!b) return -1;
+  b.click(); await new Promise((r) => setTimeout(r, 800));
+  return [...document.querySelectorAll("#thread .msg.user .uimgs img")].filter((i) => i.complete && i.naturalWidth > 0).length;
 })()`;
 
 function check(cs, r, consoleErrors) {
@@ -130,6 +159,11 @@ function check(cs, r, consoleErrors) {
   if (r.srcs.length && r.bareCites) fails.push(r.bareCites + " citation(s) not linked to a source");
   for (const h of r.cites) if (!r.srcs.includes(h)) fails.push("citation to an unlisted source " + h);
   if (cs.text && !cs.text.test(r.text)) fails.push("expected text " + cs.text);
+  if (cs.page && !cs.page.test(r.page)) fails.push("expected in the conversation " + cs.page);
+  if (cs.image && !(r.att && r.att.button && r.att.attached === 1)) fails.push("image not attached through the composer " + JSON.stringify(r.att));
+  if (cs.files && !(r.att && r.att.attached === cs.files.length)) fails.push("files not all attached " + JSON.stringify(r.att));
+  if (cs.images != null && r.userImgs !== cs.images) fails.push(`${r.userImgs} image(s) shown in the user's messages, expected ${cs.images}`);
+  if (cs.images != null && r.reopened !== cs.images) fails.push(`${r.reopened} image(s) after a reload, expected ${cs.images}`);
   if (cs.maths && !r.maths) fails.push("no rendered maths");
   if (cs.code && !r.code) fails.push("no code block");
   if (cs.table && !r.tables) fails.push("no table");
@@ -165,14 +199,32 @@ async function main() {
       await c.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
       await c.send("Page.navigate", { url: BASE + "/" });
       await sleep(1500);
-      const state = Object.assign({ tools: Object.fromEntries(T.map((t) => [t, true])), preset: "balanced" }, cs.state);
+      /* v: the page's state version; without it the page resets toolsOn to its default (on) */
+      const state = Object.assign({ v: 2, tools: Object.fromEntries(T.map((t) => [t, true])), preset: "balanced" }, cs.state);
       await evaluate(c, `localStorage.clear(); localStorage.setItem("whittle:state", ${JSON.stringify(JSON.stringify(state))}); true`);
       await c.send("Page.reload");
       await sleep(2000);
       const secs = [];
+      let att = null;
+      if (cs.files) {
+        if (!args.photos) { console.log(`${cs.id.padEnd(16)} SKIP  (needs --photos DIR)`); continue; }
+        const doc = await c.send("DOM.getDocument", {});
+        const node = await c.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: "#imageFile" });
+        await c.send("DOM.setFileInputFiles", { nodeId: node.nodeId, files: cs.files.map((f) => join(args.photos, f)) });
+        await sleep(3000);
+        att = await evaluate(c, `({ attached: document.querySelectorAll("#atts .att").length, button: !document.getElementById("attachBtn").hidden })`);
+        const shot = await c.send("Page.captureScreenshot", { format: "png" });
+        writeFileSync(join(dir, "composer-attached.png"), Buffer.from(shot.data, "base64"));
+      }
+      if (cs.image) {
+        att = await evaluate(c, ATTACH(cs.image));
+        const shot = await c.send("Page.captureScreenshot", { format: "png" }); /* the composer holding the image */
+        writeFileSync(join(dir, "composer-attached.png"), Buffer.from(shot.data, "base64"));
+      }
       for (const turn of cs.turns) secs.push(await evaluate(c, SEND(turn)));
       await sleep(500);
       const r = await evaluate(c, INSPECT);
+      r.att = att;
       writeFileSync(join(dir, "thread.html"), await evaluate(c, `document.getElementById("thread").outerHTML`));
       const shots = [["desktop-light", 1440, 900, "light", false], ["desktop-dark", 1440, 900, "dark", false], ["phone-light", 390, 844, "light", true], ["phone-dark", 390, 844, "dark", true]];
       let phoneOverflow = false;
@@ -207,6 +259,12 @@ async function main() {
         writeFileSync(join(dir, "server_tab.png"), Buffer.from((await c.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
         for (const [k, re] of [["debug", /Prompt|prefix|Thinking|Tools|MTP/], ["server", /Requests[\s\S]*Prefix cache[\s\S]*Recent requests/]])
           if (!re.test(String(k === "debug" ? dbg.debug : srv.server))) consoleErrors.push(`${k} panel missing or incomplete`);
+      }
+      if (cs.images != null) {
+        await c.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+        await c.send("Page.reload");
+        await sleep(2000);
+        r.reopened = await evaluate(c, REOPEN);
       }
       const fails = check(cs, r, consoleErrors);
       failed += fails.length > 0;

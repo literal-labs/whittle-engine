@@ -23,7 +23,12 @@ else
     echo "only $(( total * free / 100 )) MB free and the model needs about $need MB: close something first"; exit 1
   fi
   LOG=${TMPDIR:-/tmp}/tg_server.$PORT.log
-  nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 >"$LOG" 2>&1 &
+  VISION=${MODEL%.whittlebin}-vision.whittlebin  # images, when the vision tower sits beside the model
+  if [ -f "$VISION" ]; then
+    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 --vision "$VISION" >"$LOG" 2>&1 &
+  else
+    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 >"$LOG" 2>&1 &
+  fi
   printf "starting tg_server (log: %s)" "$LOG"
   i=0
   until curl -s -m 2 "$URL/health" >/dev/null 2>&1; do

@@ -13,6 +13,9 @@ targets:
     platform: iOS
     sources:
       - path: WhittleBench/WhittleBenchApp.m
+      - path: WhittleBench/WhittleVisionCheck.m
+      - path: ../whittle_vision.m
+      - path: ../whittle_image.m
       - path: WhittleBench/Info.plist
       - path: ../whittle_bpe.c
       - path: ../whittle_gen.c
@@ -30,9 +33,14 @@ targets:
         ARCHS: arm64
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/.."
+          - "$(SRCROOT)/../build/deps/ios/include"
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/../build/ios"
+          - "$(SRCROOT)/../build/deps/ios/lib"
         OTHER_LDFLAGS:
           - "-lwhittle_engine"
+          - "-ljpeg"
+          - "-lpng16"
+          - "-lz"
           - "-lm"
         VALID_ARCHS: arm64
