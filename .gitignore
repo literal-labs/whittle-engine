@@ -17,7 +17,12 @@ ios/build/
 device_bench_*/
 ios_bench_*/
 iphone_bench_*/
+mlx_bench_*/
 bench_std*/
+device_bench_*.zip
+ios_bench_*.zip
+iphone_bench_*.zip
+mlx_bench_*.zip
 __pycache__/
 .DS_Store
 tests/ui_runs/
