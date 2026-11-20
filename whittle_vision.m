@@ -249,6 +249,12 @@ whittle_vision *whittle_vision_open(const char *path, char *err, size_t errn) {
     if (!(cpu && *cpu && *cpu != '0')) {
         char merr[256];
         if (wv_metal_init(v, merr, sizeof merr)) fprintf(stderr, "[whittle-vision] %s: encoding on the CPU\n", merr);
+        /* bf16 where the GPU has matrix units (A-OKVQA: 87.0%, float32 87.3%, the served model 87.0%), else
+         * float32; WHITTLE_VISION_PRECISION=f32 keeps float32, =bf16 asks for bf16 and says when it cannot */
+        const char *prec = getenv("WHITTLE_VISION_PRECISION");
+        const int want = !(prec && !strcmp(prec, "f32"));
+        if (want && whittle_vision_set_bf16(v, 1) && prec && !strcmp(prec, "bf16"))
+            fprintf(stderr, "[whittle-vision] bf16 needs an Apple10 GPU (M5, A19): float32\n");
     }
     return v;
 }
@@ -477,6 +483,13 @@ using namespace metal;
 
 static inline float ldv(ushort h) { return as_type<float>(uint(h) << 16); }
 static inline float ldv(float f) { return f; }
+/* float to bf16, round to nearest even (the bf16 mode's activations) */
+static inline ushort rbf(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ushort((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return ushort(u >> 16);
+}
 
 struct gemm_args {
     int M, N, K, lda, ldb, ldc;
@@ -585,13 +598,13 @@ template [[host_name("vgemm_f32_t")]] kernel void vgemm<float, true>(VGEMM_ARGS(
 template [[host_name("vgemm_f32_n")]] kernel void vgemm<float, false>(VGEMM_ARGS(float));
 
 /* LayerNorm, one row per 256-thread threadgroup: mean, then the biased variance about it */
-kernel void vln(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], device const ushort *w [[buffer(2)]],
+kernel void vln(device const float *x [[buffer(0)]], device void *yv [[buffer(1)]], device const ushort *w [[buffer(2)]],
                 device const ushort *b [[buffer(3)]], constant int &d [[buffer(4)]], constant float &eps [[buffer(5)]],
+                constant int &out_bf [[buffer(6)]],
                 uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                 ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[8];
     device const float *r = x + (long)row * d;
-    device float *o = y + (long)row * d;
     float s = 0.f;
     for (int j = tid; j < d; j += 256) s += r[j];
     s = simd_sum(s);
@@ -613,7 +626,13 @@ kernel void vln(device const float *x [[buffer(0)]], device float *y [[buffer(1)
     for (short i = 0; i < 8; i++) var += part[i];
     var /= d;
     const float inv = precise::rsqrt(var + eps);
-    for (int j = tid; j < d; j += 256) o[j] = (r[j] - mean) * inv * ldv(w[j]) + ldv(b[j]);
+    if (out_bf) {
+        device ushort *o = (device ushort *)yv + (long)row * d;
+        for (int j = tid; j < d; j += 256) o[j] = rbf((r[j] - mean) * inv * ldv(w[j]) + ldv(b[j]));
+    } else {
+        device float *o = (device float *)yv + (long)row * d;
+        for (int j = tid; j < d; j += 256) o[j] = (r[j] - mean) * inv * ldv(w[j]) + ldv(b[j]);
+    }
 }
 
 kernel void vgelu_tanh(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -658,8 +677,9 @@ kernel void vrope(device float *qkv [[buffer(0)]], device const float *cs [[buff
 #define FA_R 2
 #define FA_Q (32 * FA_R)
 #define FA_U _Pragma("clang loop unroll(full)")
-kernel void vattn72(device const float *qkv [[buffer(0)]], device float *out [[buffer(1)]],
+kernel void vattn72(device const float *qkv [[buffer(0)]], device void *out [[buffer(1)]],
                     constant int &n [[buffer(2)]], constant int &H [[buffer(3)]], constant float &scale [[buffer(4)]],
+                    constant int &out_bf [[buffer(5)]],
                     uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float KV[2 * 32 * FA_D];           /* the queries first, then each block's keys and values */
@@ -759,7 +779,11 @@ kernel void vattn72(device const float *qkv [[buffer(0)]], device float *out [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (short e = tid; e < FA_Q * (FA_D / 4); e += 128) {
         const short rr = e / (FA_D / 4), cc = (e % (FA_D / 4)) * 4;
-        if (q0 + rr < n) *(device float4 *)(out + (long)(q0 + rr) * H + head * FA_D + cc) = *(threadgroup float4 *)(KV + rr * FA_D + cc);
+        if (q0 + rr >= n) continue;
+        const float4 v = *(threadgroup float4 *)(KV + rr * FA_D + cc);
+        const long at = (long)(q0 + rr) * H + head * FA_D + cc;
+        if (out_bf) *(device ushort4 *)((device ushort *)out + at) = ushort4(rbf(v.x), rbf(v.y), rbf(v.z), rbf(v.w));
+        else *(device float4 *)((device float *)out + at) = v;
     }
 }
 
@@ -793,6 +817,194 @@ kernel void vsoftmax(device float *s [[buffer(0)]], constant int &n [[buffer(1)]
 }
 )MSL";
 
+/* The bf16 mode (whittle_vision_set_bf16; Apple10 GPUs, M5 and A19, with Metal 4): the linears on the matrix
+ * units (matmul2d), bf16 weights as stored times bf16 activations, summed in float32. The activations a linear
+ * reads are bf16 as their producer writes them (the LayerNorm, the attention, the GELU after fc1 and the
+ * merger's fc1); the residual stream, q, k, v, the rotary, the attention's softmax and the merger's output stay
+ * float32. The served model runs its tower in bf16 throughout (residual stream included). */
+static const char *kVisionMmMSL = R"MSL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+static inline ushort rbf(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ushort((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return ushort(u >> 16);
+}
+static inline float fbf(ushort h) { return as_type<float>(uint(h) << 16); }
+static inline float gelu_t(float a) { return 0.5f * a * (1.0f + precise::tanh(0.7978845608028654f * (a + 0.044715f * a * a * a))); }
+static inline float erf_as(float x) {
+    const float s = sign(x), a = fabs(x), t = 1.0f / (1.0f + 0.3275911f * a);
+    const float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t +
+                            0.254829592f) * t * precise::exp(-a * a);
+    return s * y;
+}
+static inline float gelu_e(float a) { return 0.5f * a * (1.0f + erf_as(a * 0.7071067811865476f)); }
+
+/* x (n floats) to bf16 */
+kernel void vcvt(device const float *x [[buffer(0)]], device ushort *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    o[i] = rbf(x[i]);
+}
+
+/* the epilogue: 0 store float, 1 gelu (tanh) to bf16, 2 gelu (erf) to bf16, 3 add into float C (the residual) */
+struct mm_args { int M, N, K, ldc, epi; };
+
+/* C (M x N) = X (M x K bf16) W^T (W: N x K bf16) + bias, then the epilogue. TN output columns x TM rows a
+ * threadgroup, NSG simdgroups, K in steps of KS, both operands read in place. */
+template <int TN, int TM, int KS, int NSG>
+kernel void vmm(device const ushort *X [[buffer(0)]], device const ushort *W [[buffer(1)]],
+                device const ushort *bias [[buffer(2)]], device void *C [[buffer(3)]],
+                constant mm_args &g [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]]) {
+    const int n0 = (int)tgp.y * TN, t0 = (int)tgp.x * TM;
+    using XT = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+    using WT = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+    XT x((device bfloat *)(X + (long)t0 * g.K), dextents<int32_t, 2>(g.K, min(TM, g.M - t0)), array<int, 2>({1, g.K}));
+    WT w((device bfloat *)(W + (long)n0 * g.K), dextents<int32_t, 2>(g.K, min(TN, g.N - n0)), array<int, 2>({1, g.K}));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto cT = op.template get_destination_cooperative_tensor<XT, WT, float>();
+    const uint16_t cap = cT.get_capacity();
+    for (uint16_t i = 0; i < cap; ++i)
+        if (cT.is_valid_element(i)) cT[i] = 0.f;
+    for (int k0 = 0; k0 < g.K; k0 += KS) {
+        auto xs = x.slice(k0, 0);
+        auto ws = w.slice(k0, 0);
+        op.run(xs, ws, cT);
+    }
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto idx = cT.get_multidimensional_index(i);
+        const int n = n0 + idx[0], m = t0 + idx[1];
+        if (m >= g.M || n >= g.N) continue;
+        const float v = cT[i] + fbf(bias[n]);
+        const long at = (long)m * g.ldc + n;
+        if (g.epi == 1) ((device ushort *)C)[at] = rbf(gelu_t(v));
+        else if (g.epi == 2) ((device ushort *)C)[at] = rbf(gelu_e(v));
+        else if (g.epi == 3) ((device float *)C)[at] += v;
+        else ((device float *)C)[at] = v;
+    }
+}
+#define VMM(TN, TM, KS, NSG) template [[host_name("vmm_" #TN "_" #TM "_" #KS "_" #NSG)]] kernel void vmm<TN, TM, KS, NSG>( \
+    device const ushort *, device const ushort *, device const ushort *, device void *, constant mm_args &, uint2);
+VMM(64, 64, 64, 4)
+/* Attention on the matrix units (the bf16 mode): q and k as half, v as bf16, per head, the 72 dims padded to 80
+ * with zeros (vpack, q pre-scaled); then per head and TQ queries: S = Q K^T over KB-key blocks (matmul2d), the
+ * online softmax in float in threadgroup memory, P as bf16, O += P V (matmul2d), O rescaled per row first;
+ * the output, its 72 dims, as bf16 into the next linear's input. Every query sees every key (no mask but past
+ * the last patch). */
+/* q and k as half (11 bits: the scores' precision), p and v as bf16 (float's range: a few images carry values
+ * half would flush or lose); this pair measured closest to exact */
+#define VA_T half
+#define VA_TV bfloat
+#define VA_D 72
+#define VA_DP 80
+struct va_args { int n, H, NH; float scale; };
+
+kernel void vpack(device const float *qkv [[buffer(0)]], device VA_T *qh [[buffer(1)]], constant va_args &a [[buffer(2)]],
+                  uint3 gid [[thread_position_in_grid]]) {
+    const int d = gid.x, t = gid.y, z = gid.z, part = z / a.NH, head = z % a.NH;
+    if (d >= VA_DP || t >= a.n) return;
+    const float v = d < VA_D ? qkv[(long)t * 3 * a.H + part * a.H + head * VA_D + d] : 0.f;
+    const long at = (((long)part * a.NH + head) * a.n + t) * VA_DP + d;
+    if (part == 2) ((device VA_TV *)qh)[at] = (VA_TV)v;
+    else qh[at] = (VA_T)(part == 0 ? v * a.scale : v);
+}
+
+template <int TQ, int KB, int NSG>
+kernel void vattn_mm(device const VA_T *qh [[buffer(0)]], device ushort *o [[buffer(1)]], constant va_args &a [[buffer(2)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int D = VA_DP, R = TQ, NT = 32 * NSG, TPR = NT / R, CPT = KB / TPR;
+    static_assert(NT % R == 0 && KB % TPR == 0 && TPR <= 32, "thread layout");
+    threadgroup float S[R * KB];
+    threadgroup VA_TV P[R * KB];
+    threadgroup float AL[R];
+    const int head = (int)tgp.y, t0 = (int)tgp.x * TQ, n = a.n;
+    const int nr = min(TQ, n - t0);
+    const long plane = (long)a.NH * n * D;
+    using DT = tensor<device VA_T, dextents<int32_t, 2>, tensor_inline>;
+    DT Q((device VA_T *)(qh + ((long)head * n + t0) * D), dextents<int32_t, 2>(D, nr), array<int, 2>({1, D}));
+    DT K((device VA_T *)(qh + plane + (long)head * n * D), dextents<int32_t, 2>(D, n), array<int, 2>({1, D}));
+    using VT = tensor<device VA_TV, dextents<int32_t, 2>, tensor_inline>;
+    VT V((device VA_TV *)qh + 2 * plane + (long)head * n * D, dextents<int32_t, 2>(D, n), array<int, 2>({1, D}));
+    using PT = tensor<threadgroup VA_TV, extents<int32_t, KB, R>, tensor_inline>;
+    PT Pt((threadgroup VA_TV *)P, extents<int32_t, KB, R>());
+    constexpr auto dS = matmul2d_descriptor(R, KB, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(R, D, KB, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroups<NSG>> opS;
+    matmul2d<dO, execution_simdgroups<NSG>> opO;
+    auto cS = opS.template get_destination_cooperative_tensor<DT, DT, float>();
+    auto cO = opO.template get_destination_cooperative_tensor<PT, VT, float>();
+    constexpr int CAPS = 2 * R * KB / NT, CAPO = 2 * R * D / NT;
+    const uint16_t capS = cS.get_capacity(), capO = cO.get_capacity();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < CAPO; ++i)
+        if (i < capO && cO.is_valid_element(i)) cO[i] = 0.0f;
+    const int row = tid / TPR, part = tid % TPR;
+    const bool live = row < nr;
+    float mrow = -INFINITY, lrow = 0.0f;
+    for (int kb = 0; kb < n; kb += KB) {
+        auto ks = K.slice(0, kb);
+        opS.run(Q, ks, cS);
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAPS; ++i) {
+            if (i >= capS || !cS.is_valid_element(i)) continue;
+            const auto idx = cS.get_multidimensional_index(i);
+            S[idx[1] * KB + idx[0]] = cS[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sv[CPT], mx = -INFINITY;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < CPT; c++) {
+            const int col = part * CPT + c;
+            const float v = (live && kb + col < n) ? S[row * KB + col] : -INFINITY;
+            sv[c] = v;
+            mx = max(mx, v);
+        }
+#pragma clang loop unroll(full)
+        for (int w = 1; w < TPR; w <<= 1) mx = max(mx, simd_shuffle_xor(mx, (ushort)w));
+        const float mnew = max(mrow, mx);
+        const float alpha = mnew == -INFINITY ? 1.0f : precise::exp(mrow - mnew);
+        float sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < CPT; c++) {
+            const float pv = mnew == -INFINITY ? 0.0f : precise::exp(sv[c] - mnew);
+            P[row * KB + part * CPT + c] = (VA_TV)pv;
+            sum += pv;
+        }
+#pragma clang loop unroll(full)
+        for (int w = 1; w < TPR; w <<= 1) sum += simd_shuffle_xor(sum, (ushort)w);
+        lrow = lrow * alpha + sum;
+        mrow = mnew;
+        if (part == 0) AL[row] = alpha;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAPO; ++i) {
+            if (i >= capO || !cO.is_valid_element(i)) continue;
+            cO[i] *= AL[cO.get_multidimensional_index(i)[1]];
+        }
+        auto vs = V.slice(0, kb);
+        opO.run(Pt, vs, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (part == 0) AL[row] = lrow;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < CAPO; ++i) {
+        if (i >= capO || !cO.is_valid_element(i)) continue;
+        const auto idx = cO.get_multidimensional_index(i);
+        const int r = idx[1], d = idx[0];
+        if (r >= nr || d >= VA_D) continue;
+        o[(long)(t0 + r) * a.H + head * VA_D + d] = rbf(cO[i] / AL[r]);
+    }
+}
+template [[host_name("vattn_mm_32_64_4")]] kernel void vattn_mm<32, 64, 4>(device const VA_T *, device ushort *,
+    constant va_args &, uint2, ushort);
+)MSL";
+
 typedef struct {
     int M, N, K, lda, ldb, ldc;
     int za, zb, zc;
@@ -807,6 +1019,8 @@ typedef struct {
     id<MTLCommandQueue> q;
     id<MTLBuffer> weights;
     id<MTLComputePipelineState> gemm_bf16_t, gemm_f32_t, gemm_f32_n, ln, gelu_tanh, gelu_erf, add, rope, softmax, attn72;
+    id<MTLComputePipelineState> mm, cvt, pack, attn_mm; /* the bf16 mode's kernels (Apple10 and Metal 4), nil elsewhere */
+    int mm_tn, mm_tm, bf16, mm_threads, attn_q, attn_threads;
 }
 @end
 @implementation WVMetal
@@ -844,6 +1058,39 @@ static WVMetal *wv_metal_make(whittle_vision *v, char *err, size_t errn) {
             return nil;
         }
     }
+    /* the bf16 mode's kernels, where the GPU has matrix units (Apple10: M5, A19) */
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        if ([m->dev supportsFamily:MTLGPUFamilyApple10]) {
+            MTLCompileOptions *o4 = [MTLCompileOptions new];
+            o4.languageVersion = MTLLanguageVersion4_0;
+            o4.mathMode = MTLMathModeSafe;
+            NSError *me = nil;
+            id<MTLLibrary> ml = [m->dev newLibraryWithSource:@(kVisionMmMSL) options:o4 error:&me];
+            /* 64 x 128 tiles, 8 simdgroups: 64 x 64 on 4 and 128-wide K steps measured the same on an M5 */
+            /* 64 x 64 tiles on 4 simdgroups, and attention in 32-query tiles on 4: on an iPhone 17 Pro, 0.315 s
+             * for a 640 x 480 image against 0.333 s with 64 x 128 tiles on 8 and 64-query tiles (the M5 the same
+             * within 1%); 32-wide or 32-high GEMM tiles were slower on both */
+            const int tn = 64, tm = 64, nsg = 4;
+            id<MTLFunction> fm = [ml newFunctionWithName:@"vmm_64_64_64_4"];
+            id<MTLFunction> fc = [ml newFunctionWithName:@"vcvt"], fp = [ml newFunctionWithName:@"vpack"],
+                            fa = [ml newFunctionWithName:@"vattn_mm_32_64_4"];
+            m->mm = fm ? [m->dev newComputePipelineStateWithFunction:fm error:&me] : nil;
+            m->cvt = fc ? [m->dev newComputePipelineStateWithFunction:fc error:&me] : nil;
+            m->pack = fp ? [m->dev newComputePipelineStateWithFunction:fp error:&me] : nil;
+            m->attn_mm = fa ? [m->dev newComputePipelineStateWithFunction:fa error:&me] : nil;
+            if (!m->mm || !m->cvt || !m->pack || !m->attn_mm || m->mm.maxTotalThreadsPerThreadgroup < (NSUInteger)(32 * nsg) ||
+                m->attn_mm.maxTotalThreadsPerThreadgroup < 128) {
+                if (me) fprintf(stderr, "[whittle-vision] bf16 kernels unavailable: %s\n", me.localizedDescription.UTF8String);
+                m->mm = m->cvt = m->pack = m->attn_mm = nil;
+            } else {
+                m->mm_tn = tn;
+                m->mm_tm = tm;
+                m->mm_threads = 32 * nsg;
+                m->attn_q = 32;
+                m->attn_threads = 128;
+            }
+        }
+    }
     const size_t page = (size_t)vm_page_size, len = (v->map_size + page - 1) / page * page;
     m->weights = [m->dev newBufferWithBytesNoCopy:v->map length:len options:MTLResourceStorageModeShared deallocator:nil];
     if (!m->weights) {
@@ -867,7 +1114,16 @@ static void wv_metal_free(whittle_vision *v) {
     v->mtl = NULL;
 }
 
-const char *whittle_vision_backend(const whittle_vision *v) { return v->mtl ? "metal" : "cpu"; }
+const char *whittle_vision_backend(const whittle_vision *v) {
+    return v->mtl ? (((__bridge WVMetal *)v->mtl)->bf16 ? "metal bf16" : "metal") : "cpu";
+}
+
+int whittle_vision_set_bf16(whittle_vision *v, int on) {
+    WVMetal *m = v->mtl ? (__bridge WVMetal *)v->mtl : nil;
+    if (on && (!m || !m->mm)) return -1;
+    if (m) m->bf16 = on ? 1 : 0;
+    return 0;
+}
 
 static inline NSUInteger woff(const whittle_vision *v, const void *p) {
     return (NSUInteger)((const char *)p - (const char *)v->map);
@@ -887,6 +1143,22 @@ static void wv_gemm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+/* the bf16 mode: y = x W^T + b on the matrix units, x bf16, then epi (vmm's: 0 store float, 1 / 2 gelu tanh /
+ * erf to bf16, 3 add into float y) */
+static void wv_mm(const whittle_vision *v, WVMetal *m, id<MTLComputeCommandEncoder> enc, const vlin *l, id<MTLBuffer> x,
+                  int n, id<MTLBuffer> y, int epi) {
+    const int g[5] = {n, l->out, l->in, l->out, epi};
+    [enc setComputePipelineState:m->mm];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:m->weights offset:woff(v, l->w) atIndex:1];
+    [enc setBuffer:m->weights offset:woff(v, l->b) atIndex:2];
+    [enc setBuffer:y offset:0 atIndex:3];
+    [enc setBytes:g length:sizeof g atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n + m->mm_tm - 1) / (NSUInteger)m->mm_tm,
+                                          (NSUInteger)(l->out + m->mm_tn - 1) / (NSUInteger)m->mm_tn, 1)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)m->mm_threads, 1, 1)];
+}
+
 /* y = x W^T + b, then epi (see wv_gemm_args) */
 static void wv_linear(const whittle_vision *v, WVMetal *m, id<MTLComputeCommandEncoder> enc, const vlin *l,
                       id<MTLBuffer> x, int n, id<MTLBuffer> y, int epi) {
@@ -895,8 +1167,9 @@ static void wv_linear(const whittle_vision *v, WVMetal *m, id<MTLComputeCommandE
 }
 
 static void wv_ln(const whittle_vision *v, WVMetal *m, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, int n,
-                  const uint16_t *w, const uint16_t *b, id<MTLBuffer> y) {
+                  const uint16_t *w, const uint16_t *b, id<MTLBuffer> y, int out_bf) {
     const int d = v->hidden;
+    [enc setBytes:&out_bf length:sizeof out_bf atIndex:6];
     [enc setComputePipelineState:m->ln];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:y offset:0 atIndex:1];
@@ -940,16 +1213,26 @@ static int wv_encode_metal(whittle_vision *v, const whittle_image_patches *p, fl
         }
         pos_table(v, p, pos.contents);
         rope_table(v, p, cs.contents);
+        /* the bf16 mode: h, ff and m1 hold bf16 (in buffers sized for float), the patch rows a bf16 copy */
+        const int bf = m->bf16 && m->mm && D == 72;
+        id<MTLBuffer> rows_bf = bf ? [m->dev newBufferWithLength:2 * (size_t)n * p->dim options:sh] : nil;
+        id<MTLBuffer> qkvh = bf ? [m->dev newBufferWithLength:2 * 3 * (size_t)NH * n * 80 options:sh] : nil; /* vpack's */
 
         id<MTLCommandBuffer> cb = [m->q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        wv_linear(v, m, enc, &v->patch, rows, n, x, 0);
+        if (bf) {
+            wv_1d(enc, m->cvt, rows, rows_bf, (size_t)n * p->dim);
+            wv_mm(v, m, enc, &v->patch, rows_bf, n, x, 0);
+        } else {
+            wv_linear(v, m, enc, &v->patch, rows, n, x, 0);
+        }
         wv_1d(enc, m->add, x, pos, (size_t)n * H);
         const float scale = 1.0f / sqrtf((float)D);
         for (int l = 0; l < v->depth; l++) {
             const vblock *b = &v->blocks[l];
-            wv_ln(v, m, enc, x, n, b->n1w, b->n1b, h);
-            wv_linear(v, m, enc, &b->qkv, h, n, qkv, 0);
+            wv_ln(v, m, enc, x, n, b->n1w, b->n1b, h, bf);
+            if (bf) wv_mm(v, m, enc, &b->qkv, h, n, qkv, 0);
+            else wv_linear(v, m, enc, &b->qkv, h, n, qkv, 0);
             [enc setComputePipelineState:m->rope];
             [enc setBuffer:qkv offset:0 atIndex:0];
             [enc setBuffer:cs offset:0 atIndex:1];
@@ -957,13 +1240,27 @@ static int wv_encode_metal(whittle_vision *v, const whittle_image_patches *p, fl
             [enc setBytes:&D length:sizeof D atIndex:3];
             [enc dispatchThreads:MTLSizeMake((NSUInteger)(2 * NH * (D / 2)), (NSUInteger)n, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
-            if (D == 72) { /* fused */
+            if (bf) { /* the matrix units */
+                const struct { int n, H, NH; float scale; } va = {n, H, NH, scale};
+                [enc setComputePipelineState:m->pack];
+                [enc setBuffer:qkv offset:0 atIndex:0];
+                [enc setBuffer:qkvh offset:0 atIndex:1];
+                [enc setBytes:&va length:sizeof va atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(80, (NSUInteger)n, 3 * (NSUInteger)NH) threadsPerThreadgroup:MTLSizeMake(80, 4, 1)];
+                [enc setComputePipelineState:m->attn_mm];
+                [enc setBuffer:qkvh offset:0 atIndex:0];
+                [enc setBuffer:h offset:0 atIndex:1];
+                [enc setBytes:&va length:sizeof va atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n + m->attn_q - 1) / (NSUInteger)m->attn_q, (NSUInteger)NH, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)m->attn_threads, 1, 1)];
+            } else if (D == 72) { /* fused */
                 [enc setComputePipelineState:m->attn72];
                 [enc setBuffer:qkv offset:0 atIndex:0];
                 [enc setBuffer:h offset:0 atIndex:1];
                 [enc setBytes:&n length:sizeof n atIndex:2];
                 [enc setBytes:&H length:sizeof H atIndex:3];
                 [enc setBytes:&scale length:sizeof scale atIndex:4];
+                [enc setBytes:&bf length:sizeof bf atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n + 63) / 64, (NSUInteger)NH, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else for (int h0 = 0; h0 < NH; h0 += hc) {
@@ -980,14 +1277,26 @@ static int wv_encode_metal(whittle_vision *v, const whittle_image_patches *p, fl
                 wv_gemm(enc, m->gemm_f32_n, s, 0, qkv, sizeof(float) * (2 * (NSUInteger)H + (NSUInteger)h0 * D), nil, 0, h,
                         (NSUInteger)h0 * D, sv, z);
             }
-            wv_linear(v, m, enc, &b->proj, h, n, x, 3);  /* x += attn */
-            wv_ln(v, m, enc, x, n, b->n2w, b->n2b, h);
-            wv_linear(v, m, enc, &b->fc1, h, n, ff, 1);  /* gelu (tanh) */
-            wv_linear(v, m, enc, &b->fc2, ff, n, x, 3);  /* x += mlp */
+            if (bf) {
+                wv_mm(v, m, enc, &b->proj, h, n, x, 3);  /* x += attn */
+                wv_ln(v, m, enc, x, n, b->n2w, b->n2b, h, 1);
+                wv_mm(v, m, enc, &b->fc1, h, n, ff, 1);  /* gelu (tanh), bf16 */
+                wv_mm(v, m, enc, &b->fc2, ff, n, x, 3);  /* x += mlp */
+            } else {
+                wv_linear(v, m, enc, &b->proj, h, n, x, 3);  /* x += attn */
+                wv_ln(v, m, enc, x, n, b->n2w, b->n2b, h, 0);
+                wv_linear(v, m, enc, &b->fc1, h, n, ff, 1);  /* gelu (tanh) */
+                wv_linear(v, m, enc, &b->fc2, ff, n, x, 3);  /* x += mlp */
+            }
         }
-        wv_ln(v, m, enc, x, n, v->mnw, v->mnb, h);
-        wv_linear(v, m, enc, &v->mfc1, h, nm, m1, 2);  /* gelu (erf) */
-        wv_linear(v, m, enc, &v->mfc2, m1, nm, o, 0);
+        wv_ln(v, m, enc, x, n, v->mnw, v->mnb, h, bf);
+        if (bf) {
+            wv_mm(v, m, enc, &v->mfc1, h, nm, m1, 2);  /* gelu (erf), bf16 */
+            wv_mm(v, m, enc, &v->mfc2, m1, nm, o, 0);
+        } else {
+            wv_linear(v, m, enc, &v->mfc1, h, nm, m1, 2);  /* gelu (erf) */
+            wv_linear(v, m, enc, &v->mfc2, m1, nm, o, 0);
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];

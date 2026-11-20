@@ -45,8 +45,14 @@ int whittle_vision_n_embd(const whittle_vision *v, const whittle_image_patches *
 int whittle_vision_encode(whittle_vision *v, const whittle_image_patches *p, float *out, char *err, size_t errn);
 /* The same on the CPU (Accelerate): the reference the GPU's is checked against. */
 int whittle_vision_encode_cpu(whittle_vision *v, const whittle_image_patches *p, float *out, char *err, size_t errn);
-/* "metal" or "cpu": where whittle_vision_encode runs. WHITTLE_VISION_CPU=1 at open keeps it on the CPU. */
+/* "metal", "metal bf16" or "cpu": where whittle_vision_encode runs. WHITTLE_VISION_CPU=1 at open keeps it on
+ * the CPU. */
 const char *whittle_vision_backend(const whittle_vision *v);
+/* The bf16 mode, the default where the GPU has it: the linears and the attention on the GPU's matrix units
+ * with bf16 activations, the residual stream float32. 2.4x faster than float32, within 1-3% of exact (float32:
+ * ~1e-5; the served model's bf16 tower: 4-14%); A-OKVQA 87.0% against float32's 87.3%. Apple10 GPUs (M5,
+ * A19) only: returns -1 elsewhere, leaving float32. WHITTLE_VISION_PRECISION=f32 at open keeps float32. */
+int whittle_vision_set_bf16(whittle_vision *v, int on);
 
 #ifdef __cplusplus
 }
