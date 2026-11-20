@@ -46,7 +46,7 @@ then check them:
 | `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional, [Images](#images)): Qwen3.5-9B's vision tower, bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
 | `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `fdbd6e3acad61f131ede1b16d61c199eeba620659d0031009218eb9c9be42e03` |
 | `mmproj-whittle-9b-bf16.gguf` | 0.92 GB | images on whittle-llama.cpp (optional): the same tower, `--mmproj`, with the served image-size limits | `40b39dabccd1879c0fa7436cff9712010657d7b4f9d063e47da3225fa2dc1d2c` |
-| `mmproj-whittle-9b-q8_0.gguf` | 0.62 GB | the same at 8 bits (optional; the same A-OKVQA score) | `557481efac3cad6885bf2ff7a4739e005c88b73d056d28310772d39c23ae3455` |
+| `mmproj-whittle-9b-q8_0.gguf` | 0.62 GB | the same at 8 bits (optional) | `557481efac3cad6885bf2ff7a4739e005c88b73d056d28310772d39c23ae3455` |
 | `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `9ab979bd28f42e04f1792392b05df83a5b9f65b14906077bb5ab8e238f5d2dfd` |
 
 ```sh
@@ -179,8 +179,12 @@ A text-only deployment needs neither the file nor its memory.
   | M5 MacBook Pro | 0.16 / 0.39 | 0.53 / 1.28 | 0.17 / 0.47 |
   | iPhone 17 Pro | 0.32 / 0.70 | 1.00 / 2.39 | 0.31 / 0.83 |
 
-- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.0%
-  with the bf16 encoder and 87.3% with float32, against 87.0% on the served path (vLLM).
+  From the request to the first token (the image's decoding, the encoder and the prompt's prefill, about 375
+  tokens), on the M5 MacBook Pro: 0.71 s and 14 J an image with bf16, 0.93 s and 18 J with float32 (median
+  of 40 A-OKVQA images, energy from macmon's CPU, GPU and memory power).
+- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server` with the
+  bf16 encoder: 87.7%, against 87.0% on the served path (vLLM); 300 items put about 3.7 points either way
+  on each.
 
 `tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files
 (`--photos DIR` holding `big.jpg`, `photo.heic` and `alpha.png`). On an iPhone, WhittleBench's

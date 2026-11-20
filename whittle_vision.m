@@ -249,7 +249,7 @@ whittle_vision *whittle_vision_open(const char *path, char *err, size_t errn) {
     if (!(cpu && *cpu && *cpu != '0')) {
         char merr[256];
         if (wv_metal_init(v, merr, sizeof merr)) fprintf(stderr, "[whittle-vision] %s: encoding on the CPU\n", merr);
-        /* bf16 where the GPU has matrix units (A-OKVQA: 87.0%, float32 87.3%, the served model 87.0%), else
+        /* bf16 where the GPU has matrix units (A-OKVQA: 87.7%, the served model 87.0%), else
          * float32; WHITTLE_VISION_PRECISION=f32 keeps float32, =bf16 asks for bf16 and says when it cannot */
         const char *prec = getenv("WHITTLE_VISION_PRECISION");
         const int want = !(prec && !strcmp(prec, "f32"));
