@@ -44,10 +44,13 @@ DEPTHS = (0, 4096, 16384, 32768, 65536)
 TTFT_P = (128, 512, 1024, 4096, 16384, 32768)
 COOL_C = 50.0      # every measurement starts with the GPU below this (deg C), or after COOL_MAX_S
 COOL_MAX_S = 600
+COOL_WINDOW_S = 5  # the GPU's temperature is the highest over this many seconds: macmon leaves it out of some reads
+NO_TEMP_S = 30     # no GPU temperature from macmon for this long: measure without waiting for one
 IDLE_S = 15        # idle baseline window before each energy run (s)
 IDLE_MAX_W = 2.0  # an idle baseline above this: something else is running
 IDLE_TRIES, IDLE_WAIT_S = 3, 30  # a busy baseline is measured again, after a wait, this many times in all
 POWER = None       # the macmon sampler, always on: thermal state and clocks of every measurement
+NO_TEMP = False    # set once macmon has given no GPU temperature for NO_TEMP_S
 META = []          # (label, seconds, mean GPU MHz, max GPU temp) per measurement
 PEAK = {}          # tg_cli --time spec: the process's peak memory footprint (bytes, /usr/bin/time -l), latest run
 
@@ -67,13 +70,30 @@ def parse_arm(s):
 # ------------------------------------------------------------------ one measurement
 
 
+def gpu_temp(samples):
+    """The highest GPU temperature among the samples that have one, or None: macmon leaves
+    gpu_temp_avg null on some reads (most of them on an M4 under macOS 15)."""
+    return max((x[3] for x in samples if x[3] is not None), default=None)
+
+
+def recent_gpu_temp(power):
+    now = time.time()
+    return gpu_temp(power.window(now - COOL_WINDOW_S, now))
+
+
 def cool():
     """Wait for the GPU to cool below COOL_C: a fan-cooled laptop throttles under sustained load,
-    and a fixed pause leaves whichever arm runs later (or hotter) at a lower clock."""
+    and a fixed pause leaves whichever arm runs later (or hotter) at a lower clock. If macmon gives
+    no GPU temperature for NO_TEMP_S, say so once and stop waiting for the rest of the run."""
+    global NO_TEMP
     t0 = time.time()
-    while POWER and time.time() - t0 < COOL_MAX_S:
-        s = POWER.samples[-5:]
-        if s and max(x[3] for x in s) < COOL_C:
+    while POWER and not NO_TEMP and time.time() - t0 < COOL_MAX_S:
+        t = recent_gpu_temp(POWER)
+        if t is not None and t < COOL_C:
+            break
+        if time.time() - t0 >= NO_TEMP_S and gpu_temp(POWER.window(t0, time.time())) is None:
+            NO_TEMP = True
+            log(f"macmon gave no GPU temperature for {NO_TEMP_S} s: measuring without the cool-down")
             break
         time.sleep(2)
 
@@ -86,7 +106,7 @@ def measured(label, fn):
     if POWER:
         w = POWER.window(t0, t1)
         META.append({"label": label, "s": t1 - t0, "gpu_mhz": statistics.mean(x[4] for x in w) if w else None,
-                     "gpu_temp_max": max((x[3] for x in w), default=None)})
+                     "gpu_temp_max": gpu_temp(w)})
     return v
 
 
@@ -198,7 +218,7 @@ def energy(arm, power, N=1024):
             "gpu_w": statistics.mean(x[2] for x in dec) if dec else None,
             "cpu_w": statistics.mean(x[5] for x in dec) if dec else None,
             "gpu_mhz": statistics.mean(x[4] for x in dec) if dec else None,
-            "gpu_temp_c": max((x[3] for x in dec), default=None), "samples": len(dec)}
+            "gpu_temp_c": gpu_temp(dec), "samples": len(dec)}
 
 
 # ------------------------------------------------------------------ main
@@ -265,9 +285,10 @@ def main():
                     save()
             if "energy" not in skip and r == 0:
                 e = x["energy"] = energy(arm, power)
+                temp = "no temperature" if e["gpu_temp_c"] is None else f"{e['gpu_temp_c']:.0f} C"
                 log(f"[r{r}] {n}: energy {e['tps']:.1f} tok/s, {e['all_w']:.2f} W total, idle {e['idle_w']:.2f} W "
                     f"({e['idle']['min']:.2f}-{e['idle']['max']:.2f}), {e['mwh_per_tok_total'] * 3.6:.3f} J/tok total, "
-                    f"{e['mwh_per_tok_net'] * 3.6:.3f} net; GPU {e['gpu_mhz']:.0f} MHz {e['gpu_temp_c']:.0f} C; "
+                    f"{e['mwh_per_tok_net'] * 3.6:.3f} net; GPU {e['gpu_mhz']:.0f} MHz {temp}; "
                     f"{e['power_source']}")
             save()
     power.close()

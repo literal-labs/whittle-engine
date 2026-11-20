@@ -206,7 +206,9 @@ static int tt_run_proc(const char *prog, const char *const *args, char *const *e
     if (merge) posix_spawn_file_actions_adddup2(&fa, out_p[1], 2);
     else posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
     if (cwd) {
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        /* The deployment target, not the SDK: built with the macOS 26 SDK for an earlier macOS, the
+         * non-_np call is unavailable at run time (and -Wunguarded-availability-new fails the build). */
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
         posix_spawn_file_actions_addchdir(&fa, cwd);
 #else
         posix_spawn_file_actions_addchdir_np(&fa, cwd);

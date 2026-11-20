@@ -181,8 +181,8 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
                            "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "), "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"),
-                           "os": m.get("os"), "os_build": "", "power": power if used else m.get("power"),
-                           "low_power": "", "engine": f"whittle-engine {eng}", "model_file": res["model"]["file"],
+                           "os": m.get("os"), "os_build": m.get("os_build", ""), "power": power if used else m.get("power"),
+                           "low_power": m.get("low_power", ""), "engine": f"whittle-engine {eng}", "model_file": res["model"]["file"],
                            "model_sha256": res["model"]["sha256"], "model_gb": model_gb(res, folder),
                            "parity": pv.get("result", ""), "date": at, "by": by})
     return rows, bool(used)
@@ -406,7 +406,7 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
                            "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "),
                            "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"), "os": m.get("os"),
-                           "os_build": "", "power": m.get("power"), "low_power": "",
+                           "os_build": m.get("os_build", ""), "power": m.get("power"), "low_power": m.get("low_power", ""),
                            "engine": f"whittle-engine {eng} tools/mlx_bench, {res['mlx']}", "model_file": mod["file"],
                            "model_sha256": mod["sha256"], "model_gb": mod["bytes"] / 1e9, "parity": pv.get("result", ""),
                            "date": at, "by": by})
