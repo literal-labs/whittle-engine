@@ -2633,8 +2633,13 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
                 NSString *fsrc = [[NSString alloc] initWithBytes:whittle_tg_fa_src
                                                           length:whittle_tg_fa_src_len
                                                         encoding:NSUTF8StringEncoding];
+                /* Fast math off here too: under it the compiler may reorder this kernel's arithmetic,
+                 * and an M4's batched prefill parted from its own one-token decode at a near-tie.
+                 * The ternary library's options, without its macros. */
+                MTLCompileOptions *fo = [o copy];
+                fo.preprocessorMacros = nil;
                 id<MTLLibrary> fl = [ctx->device newLibraryWithSource:fsrc
-                                                              options:[MTLCompileOptions new]
+                                                              options:fo
                                                                 error:&fe];
                 MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
                 const bool yes = true, no = false;
