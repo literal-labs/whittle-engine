@@ -36,7 +36,7 @@ make ios        # build/ios/libwhittle_engine.a, for the iOS app
 ## Model files
 
 Whittle 9B (the v15214 release), internal for now: the
-[whittle-qwen3.5-9b_barbican-3-anneal-v15214_2026-11-19 folder](https://drive.google.com/drive/folders/1qJY_1v8_nm-NEhXH7_ziigsnOVWJxosy)
+[v15214 release folder](https://drive.google.com/drive/folders/1qJY_1v8_nm-NEhXH7_ziigsnOVWJxosy)
 on the Literal Labs Share drive (1. Engineering / Research / Whittle). Download into `~/whittle-bench/models/`,
 then check them:
 
@@ -161,7 +161,7 @@ A text-only deployment needs neither the file nor its memory.
   Qwen3.5's multimodal (t, h, w) positions.
 - **Speed** (a 640 x 480 image, 300 image tokens): 0.39 s to encode on an M5 MacBook Pro, 0.70 s on an
   iPhone 17 Pro; the largest image (0.8 MP, 3,136 patches) 1.3 s and 2.35 s.
-- **Accuracy.** A-OKVQA, the sweep's 300 items and protocol through `tg_server`: 87.3%, against 87.0%
+- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.3%, against 87.0%
   on the served path (vLLM).
 
 `tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files

@@ -1,4 +1,4 @@
-/* whittle_vision.h — the vision tower: a companion .whittlebin (alloy's temper.whittle.vision) that turns an
+/* whittle_vision.h — the vision tower: a companion .whittlebin (whittle-9b-vision.whittlebin) that turns an
  * image's patch rows (whittle_image.h) into the language model's image embeddings, one per merged 2x2
  * patch window, as the model's own vision encoder does (transformers' Qwen3_5VisionModel):
  *
