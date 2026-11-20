@@ -115,7 +115,7 @@ def measure(model, arm, kind, P=1, N=1, reps=1, power=None):
     res = json.loads(p.stdout.strip().splitlines()[-1])
     peak = next((int(line.split()[0]) for line in p.stderr.splitlines() if "peak memory footprint" in line), None)
     w = power.window(t0, t1) if power else []
-    return {"runs": res, "peak_bytes": peak, "t0": t0, "t1": t1, "gpu_temp_max": max((s[3] for s in w), default=None)}
+    return {"runs": res, "peak_bytes": peak, "t0": t0, "t1": t1, "gpu_temp_max": bs.gpu_temp(w)}
 
 
 def med(x, k):

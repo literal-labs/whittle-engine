@@ -324,7 +324,8 @@ def served(arms, out, power, budget):
             log(f"served {name}: {res[name]['skipped']}")
             continue
         bs.cool()
-        hot = max((x[3] for x in power.samples[-5:]), default=0) >= bs.COOL_C
+        t = bs.recent_gpu_temp(power)
+        hot = t is not None and t >= bs.COOL_C
         base = bs.idle(power)
         busy = base["w"] > IDLE_MAX_W
         if busy or hot:
