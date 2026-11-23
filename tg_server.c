@@ -1,7 +1,7 @@
 /* tg_server — an OpenAI-compatible HTTP server over whittle_engine.h + whittle_gen.h.
  *
  *   tg_server <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]
- *             [--mtp-greedy 1] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
+ *             [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
  *             [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]
  *
  * Security: no CORS headers unless --cors-origin names an origin; POST bodies must be
@@ -2968,9 +2968,10 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
-                "          [--mtp-greedy 3] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
+                "          [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
                 "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
+                "          (--mtp-greedy and --mtp-sampled default to the GPU's best draft count: 2 on M4, M5 and A19 class GPUs, else 1)\n"
                 "          (a non-loopback --host requires --api-key)\n",
                 argv[0]);
         return 2;
