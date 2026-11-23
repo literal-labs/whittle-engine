@@ -392,6 +392,9 @@ int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_pro
         rows[0] = x;
         /* Prompt lookup first: a match's continuation is drafted as certain (q = 1 on it). */
         int k = lk_min ? lookup_draft(g.hist, g.hist_n, lk_min, lk_max, rows + 1) : 0;
+        /* A match that knows fewer tokens than MTP would draft (the occurrence ends near the end of
+         * the history) gives way to MTP's drafts. */
+        if (k > 0 && k < mtp_drafts) k = 0;
         const int from_lookup = k > 0;
         for (int j = 1; j <= k; j++) {
             qd[j].n = 1;
