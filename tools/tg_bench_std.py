@@ -172,10 +172,24 @@ class Power:
         self.p.terminate()
 
 
+def top_processes(n=5):
+    """The processes using the most CPU now, as "name 12.3%": what to close when the Mac is busy."""
+    p = subprocess.run(["ps", "-Aco", "pcpu=,comm=", "-r"], capture_output=True, text=True)
+    top = []
+    for line in p.stdout.splitlines():
+        f = line.split(None, 1)
+        if len(f) == 2 and f[1].strip() not in ("ps", "macmon"):
+            top.append(f"{f[1].strip()} {f[0]}%")
+        if len(top) == n:
+            break
+    return top
+
+
 def idle(power):
     """Idle baseline (W): median all_power over IDLE_S seconds with nothing running, and its spread. A
     baseline above IDLE_MAX_W (a passing background task) is measured again after IDLE_WAIT_S, up to
-    IDLE_TRIES windows in all; the last is returned, and the caller flags it if it is still busy."""
+    IDLE_TRIES windows in all; the last is returned, and the caller flags it if it is still busy. A busy
+    baseline carries the processes using the most CPU, so the tester can see what to close."""
     for i in range(IDLE_TRIES):
         t = time.time()
         time.sleep(IDLE_S)
@@ -183,6 +197,9 @@ def idle(power):
         if not w:
             return {"w": float("nan"), "min": None, "max": None, "samples": 0}
         base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1}
+        if base["w"] > IDLE_MAX_W:
+            base["top"] = top_processes()
+            log(f"busy: the most CPU now: {', '.join(base['top'])}")
         if base["w"] <= IDLE_MAX_W or i == IDLE_TRIES - 1:
             return base
         log(f"idle {base['w']:.2f} W, above {IDLE_MAX_W:.0f} W: something else is running; measuring again in "
@@ -230,7 +247,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--out", default="bench_std")
     ap.add_argument("--quick", action="store_true", help="one round, no 64k, no 16k/32k TTFT")
-    ap.add_argument("--skip", default="", help="comma list of sections to skip: basic,mlperf,qcom,depth,energy")
+    ap.add_argument("--skip", default="", help="comma list of sections to skip: idle,basic,mlperf,qcom,depth,energy")
     a = ap.parse_args()
     arms = [parse_arm(s) for s in a.arm]
     skip = set(filter(None, a.skip.split(",")))
@@ -258,6 +275,28 @@ def main():
         for arm in (arms if r % 2 == 0 else arms[::-1]):  # alternate order each round
             n = arm["name"]
             x = rr.setdefault(n, {})
+
+            def kept(label, fn):
+                """fn(), or None with the failure recorded (a GPU out of memory at a long context, say), so
+                one failed measurement doesn't stop the rest."""
+                try:
+                    return fn()
+                except RuntimeError as e:
+                    msg = str(e)
+                    why = "GPU out of memory" if "OutOfMemory" in msg or "out of memory" in msg.lower() else \
+                        (msg.strip().splitlines() or ["failed"])[-1][-300:]
+                    x.setdefault("failed", {})[label] = why
+                    log(f"[r{r}] {n}: {label}: {why}; going on")
+                    return None
+
+            if "idle" not in skip and r == 0:
+                # the speed numbers need an idle Mac too: something else on the GPU or CPU slows them down
+                cool()
+                x["idle"] = idle(power)
+                x["busy"] = x["idle"]["w"] > IDLE_MAX_W
+                if x["busy"]:
+                    log(f"[r{r}] {n}: idle {x['idle']['w']:.2f} W, above {IDLE_MAX_W:.0f} W: something else is "
+                        f"running; measuring anyway, flagged BUSY")
             if "basic" not in skip:
                 x["tg128"] = tps(arm, 0, 128)
                 x["peak_bytes"] = {"0": PEAK.get("decode:0:128")}
@@ -272,14 +311,23 @@ def main():
                     log(f"[r{r}] {n}: {cat} {isl}/{osl}: ttft {t:.3f}s tps {v:.1f}")
                 save()
             if "qcom" not in skip:
-                x["ttft_s"] = {p: ttft(arm, p) for p in ttft_p}
-                x["prefill_4096"] = 4096 / x["ttft_s"][4096]
+                x["ttft_s"] = {}
+                for p in ttft_p:
+                    s = kept(f"ttft {p}", lambda p=p: ttft(arm, p))
+                    if s is not None:
+                        x["ttft_s"][p] = s
+                if 4096 in x["ttft_s"]:
+                    x["prefill_4096"] = 4096 / x["ttft_s"][4096]
                 log(f"[r{r}] {n}: ttft " + ", ".join(f"{p}:{s:.3f}s" for p, s in x["ttft_s"].items()))
                 save()
             if "depth" not in skip:
                 x["decode_at_depth"] = {}
                 for d in depths:
-                    x["decode_at_depth"][d] = tps(arm, d, 128)
+                    v = kept(f"decode d{d}", lambda d=d: tps(arm, d, 128))
+                    if v is None:
+                        save()
+                        continue
+                    x["decode_at_depth"][d] = v
                     x.setdefault("peak_bytes", {})[str(d)] = PEAK.get(f"decode:{d}:128")
                     log(f"[r{r}] {n}: decode d{d} {x['decode_at_depth'][d]:.1f}")
                     save()

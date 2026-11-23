@@ -125,6 +125,14 @@ def med(x, k):
 def bench(model, arm, power, full, smoke, b):
     """Fill b with the arm's measurements as each lands, so a run stopped part way keeps them."""
     reps = 1 if smoke else 3
+    if power and not smoke:  # the speed numbers need an idle Mac too
+        bs.POWER = power
+        bs.cool()
+        b["idle"] = bs.idle(power)
+        b["busy"] = b["idle"]["w"] > dbm.IDLE_MAX_W
+        if b["busy"]:
+            log(f"  {arm}: idle {b['idle']['w']:.2f} W, above {dbm.IDLE_MAX_W:.0f} W: something else is running; "
+                f"measuring anyway, flagged BUSY")
     x = measure(model, arm, "gen", 1, 128, reps, power)
     b["tg128"] = {"tps": med(x, "tg_tps"), "reps": reps, "peak_bytes": x["peak_bytes"]}
     log(f"  {arm} tg128: {b['tg128']['tps']:.1f} tok/s, peak memory {x['peak_bytes'] / 1e9:.2f} GB")
@@ -201,7 +209,8 @@ def summary(res):
         L += [f"**Parity: {v['result']}**" + (f"; greedy chat reply {v['greedy_short']}" if v.get("greedy_short") else "") + ".", ""]
     arms = [a for a in ARMS if (res.get("bench") or {}).get(a)]
     if arms:
-        L += ["| Measure | " + " | ".join(f"MLX{ARMS[a][1][5:]}" for a in arms) + " |", "|---|" + "---|" * len(arms)]
+        L += ["| Measure | " + " | ".join(f"MLX{ARMS[a][1][5:]}" + (" (BUSY: re-run)" if res["bench"][a].get("busy") else "")
+                                         for a in arms) + " |", "|---|" + "---|" * len(arms)]
 
         def row(name, f):
             vals = []
@@ -245,6 +254,7 @@ def main():
     ap.add_argument("--only", default="parity,bench", help="comma list of parity,bench")
     ap.add_argument("--arms", default="whittle,stock", help="comma list of whittle (Whittle's MLX kernels), stock (stock MLX)")
     ap.add_argument("--allow-battery", action="store_true", help="bench on battery (no CSV rows)")
+    ap.add_argument("--allow-low-power", action="store_true", help="bench in Low Power Mode (no CSV rows)")
     ap.add_argument("--make-ref", metavar="ENGINE_SHA12", help="write refs/<sha>.json for --model, pointing at the engine's "
                                                                "tools/device_bench/refs/<ENGINE_SHA12>.json for the same weights")
     ap.add_argument("--by", default=bench_csv.default_by(), help="who ran it, for the CSVs' by column")
@@ -270,6 +280,10 @@ def main():
     only = set(a.only.split(","))
     if "bench" in only and not a.smoke and not bs.power_source().startswith("AC Power") and not a.allow_battery:
         sys.exit(f"on battery ({bs.power_source()}): plug in (or --smoke, or --allow-battery)")
+    if "bench" in only and not a.smoke and dbm.low_power() is True and not a.allow_low_power:
+        sys.exit("Low Power Mode is on (pmset -g: lowpowermode 1), which caps the GPU's clock: turn it off in "
+                 "System Settings > Battery > Low Power Mode (Never), or sudo pmset -a lowpowermode 0, "
+                 "then run this again (or --allow-low-power)")
     if "bench" in only and not shutil.which("macmon"):
         log("macmon not found (brew install macmon): no energy, and no cool-down between measurements")
 
@@ -281,7 +295,7 @@ def main():
         f"{mlx_ver}. Results go to {out}")
     log(f"hashing {weights.name} ...")
     res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "date": str(datetime.date.today()),
-           "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke}],
+           "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}],
            "model": {"file": model.name, "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
                      "sha256": dbm.sha256(weights)}}
     path = out / "mlx_bench.json"

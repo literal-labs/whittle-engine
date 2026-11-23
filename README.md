@@ -33,6 +33,12 @@ make            # tg_cli and tg_server
 make ios        # build/ios/libwhittle_engine.a, for the iOS app
 ```
 
+Tested on macOS 15 and 26. macOS 13 does not build as is: the Metal source needs a newer compiler and SDK.
+If `make` fails at the link step with `unknown architecture arm64e.x1`, the SDK is newer than the
+command-line tools' linker (an Xcode 27 SDK beside Command Line Tools 26.6, say): update the command-line
+tools, or build against their own SDK, e.g. `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk make`
+(`ls /Library/Developer/CommandLineTools/SDKs` lists them).
+
 ## Model files
 
 Whittle 9B (the v15214 release), internal for now: the
@@ -244,21 +250,28 @@ Mac account's full name).
 ```sh
 tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
 python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # 1. check: under a minute, battery is fine
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 15–30 min on an M5, on mains
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 15–30 min on an M5 with a fan, on mains
 ```
 
 Step 1 only checks the engine against the reference Mac and gives no numbers; step 2 gives the numbers and
-refuses to start on battery.
+refuses to start on battery or in Low Power Mode, which caps the GPU's clock (turn it off in **System
+Settings > Battery**, or `sudo pmset -a lowpowermode 0`).
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
 1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the
-GPU takes to cool below 50 C before each measurement (13 minutes on an idle M5 MacBook Pro); `--full` adds
+GPU takes to cool below 50 C before each measurement (13 minutes on an idle M5 MacBook Pro, about 3 hours
+on a MacBook Air, which has no fan); `--full` adds
 the 8-bit KV cache and longer contexts. `--smoke --allow-battery` runs every step briefly, to check the tool
 itself rather than to measure. Running it again into the same folder (after plugging in, say) adds to it,
 and the CSVs keep each measurement whose own run was on mains.
+
+Before each set of measurements the bench checks that the Mac is idle (the chip under 2 W with nothing of
+ours running). If it isn't, the numbers are still measured but flagged BUSY in `summary.md` and kept out of
+the CSVs, and the log names the processes using the most CPU: close them and run again. A context too long
+for the Mac's memory (32k on 8 GB) is reported as not measured, and the rest of the bench carries on.
 
 ## MLX bench
 

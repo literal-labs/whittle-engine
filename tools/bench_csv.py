@@ -104,7 +104,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
 
     def ok(r):
         return (r["power"].startswith("AC Power") and r.get("power_after", "AC Power").startswith("AC Power")
-                and not r.get("smoke"))
+                and not r.get("smoke") and not r.get("low_power"))
 
     def clean_for(when):
         """A measurement counts if the run that made it was on mains and not a smoke check; one with no run
@@ -123,8 +123,10 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             if not x or not clean_for(when):
                 continue
             used.add(when)
+            # a busy Mac at the arm's start: its speed numbers are out, its energy run (own idle check) may stay
+            busy = x.get("busy")
             src = f"{src0}: {name}" + (f" (run {b['when'][name]})" if (b.get("when") or {}).get(name) else "")
-            t = rows["throughput"]
+            t = rows["throughput"] if not busy else []
             if "tg128" in x:
                 t.append({**base(), "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "",
                           "engine": engine, "basis": "", "value": x["tg128"], "source": src + ", tg128"})
@@ -135,7 +137,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                 t.append({**base(), "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
                           "sampler": "", "engine": engine, "basis": "", "value": v,
                           "source": src + f", decode tok/s over 128 steps at depth {d}"})
-            for p, s in (x.get("ttft_s") or {}).items():
+            for p, s in (x.get("ttft_s") or {}).items() if not busy else ():
                 rows["ttft"].append({**base(), "prompt": p, "setting": ttft_set, "engine": engine, "value": s * 1000,
                                      "source": src + f", time to first token, {int(p):,}-token prompt"})
             en = x.get("energy")
@@ -145,7 +147,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                        "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, "
                                                        f"not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                        f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
-            if name == "whittle":
+            if name == "whittle" and not busy:
                 gb = model_gb(res, folder)
                 peak = x.get("peak_bytes") or {}
                 for ctx, d in (("New chat", "0"), ("4k", "4096")):
@@ -349,10 +351,12 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
     par = f"; parity {pv['result']}" if pv.get("result") else ""
     runs = res.get("runs") or []
     clean = bool(runs) and all(r["power"].startswith("AC Power") and r.get("power_after", "").startswith("AC Power")
-                               and not r.get("smoke") for r in runs)
+                               and not r.get("smoke") and not r.get("low_power") for r in runs)
     rows = {k: [] for k in COLS}
     mod = res["model"]
     for arm, b in (res.get("bench") or {}).items() if clean else ():
+        if b.get("busy"):
+            continue
         suf, what = MLX_ARMS[arm]
         engine = f"{res['mlx']}, {mod['file']} {what}, bf16 KV cache"
         src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: mlx-lm stream_generate in a fresh process "
@@ -444,7 +448,7 @@ def write(folder, by=None, model_id=MODEL_ID):
             w.writerows(rs)
     n = sum(len(r) for k, r in rows.items() if k != "device")
     print(f"{d}: {n} rows, by {by!r} (--by to change)"
-          + ("" if clean else " (a parity or smoke check, or on battery: the device only, no measurements)"),
+          + ("" if clean else " (a parity or smoke check, on battery, in Low Power Mode or with the Mac busy: the device only, no measurements)"),
           file=sys.stderr)
     return d
 
