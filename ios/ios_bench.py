@@ -27,6 +27,10 @@ Steps (--only picks a subset):
   llama-bench, linked into the same app.
 - energy (with --battery-wh, phone unplugged): J/token of a decode, from an Instruments Power
   Profiler recording of the whole phone (display included) around the job; with --gguf, llama-bench's too.
+- memory (with --vision): the app's memory against iOS's limit with the language model alone and with the
+  vision tower beside it, set up as tg_server sets them up, through a chat turn with a 640 x 480 image and a
+  1600 x 1220 one (WhittleBench's vismem protocol): in use (the physical footprint, what iOS counts) and left
+  (os_proc_available_memory), at the peak and after the turn, at 8k and 32k context. Not timed.
 
 A phone throttles on a scale of seconds (ios/README.md), so before each timed job this waits for
 iOS's thermal state to read nominal and then --pause seconds more (--settle nominal), or, for a
@@ -61,7 +65,7 @@ import bench_csv  # noqa: E402  (tools/, on the path once tg_device_bench is imp
 # WhittleBench's app id. Each Apple team needs its own (com.whittle.bench belongs to another team), e.g.
 # WHITTLE_BUNDLE_ID=com.whittle.bench.<your team id, lower case>; --build signs the app with it.
 BUNDLE = os.environ.get("WHITTLE_BUNDLE_ID", "com.whittle.bench")
-STEPS = "parity,bench,gen,profile"  # plus llama (with --gguf) and energy (with --battery-wh)
+STEPS = "parity,bench,gen,profile"  # plus llama (with --gguf), energy (with --battery-wh) and memory (with --vision)
 LLAMA_GGUF = "model.gguf"  # the GGUF's name in the app's Documents
 LLAMA_FLAGS = ["-r", "1", "-ngl", "99", "-fa", "1", "-o", "jsonl"]
 TTFT_P = (128, 512, 1024, 4096)
@@ -586,6 +590,62 @@ def sweep_table(sw):
     return "\n".join(L)
 
 
+MEMORY_JOBS = [  # (label, tower, context): the tower as WHITTLE_VISION_PRECISION, None for text only
+    ("text, 8k", None, 8192), ("bf16, 8k", "bf16", 8192), ("float32, 8k", "f32", 8192),
+    ("text, 32k", None, 32768), ("bf16, 32k", "bf16", 32768)]
+
+
+def memory(dev, out, apple10):
+    """WhittleBench's vismem protocol, a launch per job (each a fresh process): the footprint and
+    os_proc_available_memory at launch, at the peak and after the turn. A GPU without matrix units
+    (no Apple10) has float32 only, so its bf16 jobs are skipped."""
+    res = {}
+    os.makedirs(out / "memory", exist_ok=True)
+    for label, tower, ctx in MEMORY_JOBS:
+        if tower == "bf16" and not apple10:
+            continue
+        n = nonce()
+        env = {"WHITTLE_PROTOCOL": "vismem", "WHITTLE_NONCE": n, "WHITTLE_VISMEM_CTX": str(ctx),
+               "WHITTLE_VISMEM_VISION": "0" if tower is None else "1", **({"WHITTLE_VISION_PRECISION": tower} if tower else {})}
+        log(f"memory {label}")
+        launch(dev, env)
+        t = wait_file(dev, "out/vismem.json", n, 900)
+        if t is None:
+            res[label] = {"missing": "no result (killed by iOS for memory?)"}
+            log(f"  {label}: no result")
+            continue
+        d = json.loads(t)
+        (out / "memory" / f"{label.replace(', ', '_')}.json").write_text(t)
+        st = d["stages"]
+        r = {"context": ctx, "tower": tower or "none", "backend": d.get("vision_backend"),
+             "launch_left": st[0]["avail"],
+             "peak_in_use": max(x["stage_max_footprint"] for x in st), "peak_left": min(x["stage_min_avail"] for x in st),
+             "after_in_use": st[-1]["footprint"], "after_left": st[-1]["avail"],
+             "images": [{k: x[k] for k in ("width", "height", "patches", "encode_s")} for x in st if "patches" in x]}
+        if d.get("error"):
+            r["error"] = d["error"]
+        res[label] = r
+        log(f"  {label}: peak {r['peak_in_use'] / 1e9:.2f} GB in use, {r['peak_left'] / 1e9:.2f} GB left"
+            + (f"; error {r['error']}" if r.get("error") else ""))
+        time.sleep(5)
+    return res
+
+
+def memory_table(mem):
+    first = next((r for r in mem.values() if "launch_left" in r), None)
+    L = [f"App memory against iOS's limit, GB (at launch the app may take {first['launch_left'] / 1e9:.2f}). In use is the "
+         "physical footprint, what iOS counts; the mapped model files are not in it. Left is os_proc_available_memory.", "",
+         "| Vision tower, context | Peak in use | Left at peak | In use after the turn | Left after the turn |",
+         "|---|---|---|---|---|"] if first else []
+    for label, r in mem.items():
+        if "missing" in r:
+            L.append(f"| {label} | {r['missing']} | | | |")
+            continue
+        L.append(f"| {label} | " + " | ".join(f"{r[k] / 1e9:.2f}" for k in ("peak_in_use", "peak_left", "after_in_use", "after_left"))
+                 + (f" (error: {r['error']}) |" if r.get("error") else " |"))
+    return "\n".join(L + [""])
+
+
 def summary(res):
     m, L = res["phone"], []
     L += [f"# Whittle on the {m.get('device')} (iOS {m.get('os')})", "",
@@ -663,6 +723,8 @@ def summary(res):
         L += [footnote(), ""]
     if res.get("energy"):
         L += [energy_table(res["energy"])]
+    if res.get("memory"):
+        L += [memory_table(res["memory"]["jobs"])]
     L += ["Qwen3.5-9B BF16 (17.9 GB) does not fit on an iPhone.", ""]
     return "\n".join(L)
 
@@ -677,6 +739,8 @@ def main():
     ap.add_argument("--gguf", help="llama: the Mac's copy of the model as a GGUF, on the phone (or pushed with "
                                    "--push-model) as Documents/model.gguf")
     ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB)")
+    ap.add_argument("--vision", help="memory: the Mac's copy of the vision whittlebin, copied to the phone as "
+                                     "Documents/vision/vision.whittlebin with --push-model")
     ap.add_argument("--short", action="store_true", help="skip the 4,096-token jobs")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
     ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
@@ -702,6 +766,8 @@ def main():
     SETTLE = a.settle
     if SETTLE != "nominal" and not re.fullmatch(r"idle:\d+(\.\d+)?", SETTLE):
         sys.exit("--settle is nominal or idle:SECONDS")
+    if "memory" in a.only.split(",") and not a.vision:
+        sys.exit("memory needs --vision: the Mac's copy of the vision whittlebin on the phone (or pushed with --push-model)")
     if "energy" in a.only.split(",") and not a.battery_wh:
         sys.exit("energy needs --battery-wh: the phone's battery capacity in Wh (no default: it differs by model and age)")
     dev = a.device or find_iphone()
@@ -711,6 +777,9 @@ def main():
     if a.push_model:
         log(f"copying {model.name} to the phone ...")
         push(dev, model, "Documents/model.whittlebin")
+        if a.vision:
+            log(f"copying {Path(a.vision).name} to the phone ...")
+            push(dev, Path(a.vision).expanduser(), "Documents/vision/vision.whittlebin")
         if a.gguf:
             log(f"copying {Path(a.gguf).name} to the phone ...")
             push(dev, Path(a.gguf).expanduser(), f"Documents/{LLAMA_GGUF}")
@@ -763,6 +832,12 @@ def main():
                      "battery drain then, so unplug it first")
         res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf))
         missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama") if k in res["energy"])
+        save()
+    if "memory" in only:
+        v = Path(a.vision).expanduser()
+        res["memory"] = {"vision": {"file": v.name, "sha256": db.sha256(v), "bytes": v.stat().st_size},
+                         "jobs": memory(dev, out, info["apple10"])}
+        missing += sum("missing" in r for r in res["memory"]["jobs"].values())
         save()
     if a.sweep:
         variants = [(v, dict(kv.split("=", 1) for kv in v.split(";") if kv)) for v in a.sweep]

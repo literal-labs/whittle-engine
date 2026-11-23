@@ -25,6 +25,7 @@ static int argmax(const float *l, int n) {
 }
 
 void whittle_bench_vision(void); /* WhittleVisionCheck.m */
+void whittle_bench_vismem(void); /* WhittleVisionMemory.m */
 
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -216,6 +217,11 @@ static void quit(int rc) {
     if (proto0 && !strcmp(proto0, "cli")) {
         [self runCli];
         return;
+    }
+    if (proto0 && !strcmp(proto0, "vismem")) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self.label.text = @"vismem"; });
+        whittle_bench_vismem();
+        quit(0);
     }
     if (proto0 && !strcmp(proto0, "vision")) {
         dispatch_async(dispatch_get_main_queue(), ^{ self.label.text = @"vision"; });

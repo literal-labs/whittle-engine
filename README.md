@@ -191,6 +191,13 @@ A text-only deployment needs neither the file nor its memory.
 `WHITTLE_PROTOCOL=vision` checks the encoder and the image decoding against references made on the Mac
 (`ios/WhittleBench/WhittleVisionCheck.m`).
 
+`ios/ios_bench.py --only memory --model whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin` measures
+the app's memory against iOS's limit with the vision tower beside the language model, set up as `tg_server`
+sets them up, through a turn on a 640×480 and a 1600×1220 image (`ios/WhittleBench/WhittleVisionMemory.m`).
+The model files are mapped and do not count toward the limit; the context's cache and the encoder's buffers
+do. On the iPhone 17 Pro the app may take 3.53 GB: with the bf16 tower it used at most 1.06 GB at an 8k
+context and 1.97 GB at 32k, and the float32 tower 1.03 GB at 8k.
+
 ## iPhone
 
 `ios/` is WhittleBench, an app that runs the engine's benches on an iPhone plugged into the Mac, driven
