@@ -2120,6 +2120,19 @@ static inline int tg_chunk(uint P0, uint N0, uint4 a, uint4 b) {
     return d;
 }
 
+/* tg_chunk with one popcount per plane, for several activation rows, where the GEMV is bound by
+ * its arithmetic. P and N are disjoint, so pc(P & M) - pc(N & M) = pc((P & M) | (N & ~M)) - pc(N),
+ * and (P & M) | (N & ~M) = N ^ (D & M) with D = P ^ N. The sign swap leaves D as it is, so D is
+ * the weights' alone; N's term is the same for every plane and comes out once, times 127 (the
+ * planes' weights summed). With A[i] = S ^ M_i, shared by the rows of a simdgroup:
+ *   N ^ (D & M_i) = N0 ^ (D & A[i]),  N = N0 ^ (D & S)
+ * The same integer as tg_chunk. */
+static inline int tg_chunk_sel(uint N0, uint D, uint S, thread const uint *A) {
+    int d = -127 * (int)popcount(N0 ^ (D & S));
+    for (int i = 0; i < 7; i++) d += (int)popcount(N0 ^ (D & A[i])) << i;
+    return d;
+}
+
 /* MR activation rows share every weight load; R output rows per simdgroup keep R loads
  * in flight per lane (2 measured best for every MR on an M2 Pro: 10.3 ms for all the
  * trunk's GEMVs at one row, 13.2 at two, against 11.5 and 17.1 with 8). A row's result does not depend on MR, so a verify or prefill
@@ -2178,7 +2191,13 @@ static void tg_gemv(device const uchar *xq, device const uint2 *pn, device const
                 if (m >= a.m) break;
                 device const uint4 *pl = (device const uint4 *)(xq + (ulong)m * a.q_stride + 16);
                 const uint4 p0 = pl[ch * 2], p1 = pl[ch * 2 + 1];
-                for (int r = 0; r < R; r++) acc[r][m] += L[r][j] * tg_chunk(w[r][j].x, w[r][j].y, p0, p1);
+                if (MR == 1) { /* a decode step streams the weights: the arithmetic is hidden */
+                    for (int r = 0; r < R; r++) acc[r][m] += L[r][j] * tg_chunk(w[r][j].x, w[r][j].y, p0, p1);
+                    continue;
+                }
+                const uint S = p0.x, A[7] = {S ^ p0.y, S ^ p0.z, S ^ p0.w, S ^ p1.x, S ^ p1.y, S ^ p1.z, S ^ p1.w};
+                for (int r = 0; r < R; r++)
+                    acc[r][m] += L[r][j] * tg_chunk_sel(w[r][j].y, w[r][j].x ^ w[r][j].y, S, A);
             }
         }
     }
