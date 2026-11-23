@@ -6,7 +6,8 @@ CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11 -fPIC
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 METAL_OBJ := whittle_engine_metal.o
-METAL_LD := -framework Metal -framework Foundation
+# CoreGraphics: before macOS 14 a command-line tool gets no Metal device without it
+METAL_LD := -framework Metal -framework Foundation -framework CoreGraphics
 else
 METAL_OBJ :=
 METAL_LD :=

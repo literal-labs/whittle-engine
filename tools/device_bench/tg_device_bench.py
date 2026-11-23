@@ -22,8 +22,9 @@ What it runs, in order (--only picks a subset):
   energy over a 1,024-token decode (--full adds the MLPerf pairs, 64k, 16k/32k TTFT and an
   8-bit KV cache).
 
-Served and bench refuse to start on battery; an idle-power check before each served arm and
-each energy run flags the result BUSY when something else is loading the Mac.
+Served and bench refuse to start on battery or in Low Power Mode (it caps the GPU's clock); an
+idle-power check before each served arm, each bench arm and each energy run flags the result BUSY
+when something else is loading the Mac, and names the processes using the most CPU.
 """
 
 
@@ -405,6 +406,7 @@ def main(families=("whittle",), prog=None):
                                                         "(and Whittle with an 8-bit KV cache); several hours")
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--allow-battery", action="store_true", help="run on battery (numbers flagged)")
+    ap.add_argument("--allow-low-power", action="store_true", help="run in Low Power Mode (no CSV rows)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
@@ -426,6 +428,10 @@ def main(families=("whittle",), prog=None):
             sys.exit("macmon not found: brew install macmon")
         if not on_mains() and not a.allow_battery:
             sys.exit(f"on battery ({bs.power_source()}): plug in (or --allow-battery)")
+        if low_power() is True and not a.allow_low_power:
+            sys.exit("Low Power Mode is on (pmset -g: lowpowermode 1), which caps the GPU's clock: turn it off in "
+                     "System Settings > Battery > Low Power Mode (Never), or sudo pmset -a lowpowermode 0, "
+                     "then run this again (or --allow-low-power)")
     files = {}
     m = machine()
     budget = gpu_budget()
@@ -449,7 +455,7 @@ def main(families=("whittle",), prog=None):
     res.setdefault("files", {})
     res["files"].update({k: {"file": v.name, "gb": v.stat().st_size / 1e9} for k, v in files.items()})
     run = {"script": prog or "tg_device_bench.py", "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-           "power": m["power"], "smoke": a.smoke}
+           "power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}
     res.setdefault("runs", []).append(run)
     if model:
         log("hashing the model ...")
@@ -512,7 +518,7 @@ def main(families=("whittle",), prog=None):
                 extra = ":WHITTLE_KV=q8" if name == "whittle_q8" else ""
                 cmd += ["--arm", f"{name}={kind}:{binp}:{p}{extra}"]
             if a.smoke:
-                cmd += ["--quick", "--skip", "mlperf,qcom,depth,energy"]
+                cmd += ["--quick", "--skip", "idle,mlperf,qcom,depth,energy"]
             elif not a.full:
                 cmd += ["--quick", "--skip", "mlperf"]
             subprocess.run(cmd, check=True)
@@ -526,13 +532,14 @@ def main(families=("whittle",), prog=None):
     run["power_after"] = bs.power_source()
     save()
     clean = all(r["power"].startswith("AC Power") and r.get("power_after", "AC Power").startswith("AC Power")
-                and not r.get("smoke") for r in res["runs"])
+                and not r.get("smoke") and not r.get("low_power") for r in res["runs"])
     if only & {"bench", "served"} and not clean:
-        log("a run was on battery or a smoke run: treat these numbers as a check only")
+        log("a run was on battery, in Low Power Mode or a smoke run: treat these numbers as a check only")
     text = summary(res)
     if not res.get("bench", {}).get("arms") and not res.get("served"):
         text += ("\n**No measurements yet: this was the parity check only.** For the speed, memory and energy "
-                 "numbers, plug the Mac in and run the same command without `--only` (15-30 min on an M5).\n")
+                 "numbers, plug the Mac in and run the same command without `--only` (15-30 min on an M5 with a "
+                 "fan; about 3 hours on a MacBook Air, which cools slowly before each measurement).\n")
     (out / "summary.md").write_text(text)
     print(text)
     bench_csv.write(out, a.by)
@@ -612,12 +619,20 @@ def summary(res):
             depth = " / ".join(f"{dd[k]:.1f}" if k in dd else "-" for k in ("4096", "16384", "32768"))
             t4 = (x.get("ttft_s") or {}).get("4096")
             en = x.get("energy")
-            L.append(f"| {name} | {Path(p).stat().st_size / 1e9:.2f} GB | {x.get('tg128', float('nan')):.1f} | "
+            busy = " (BUSY: re-run)" if x.get("busy") else ""
+            L.append(f"| {name}{busy} | {Path(p).stat().st_size / 1e9:.2f} GB | {x.get('tg128', float('nan')):.1f} | "
                      f"{x.get('pp512', float('nan')):.0f} | {f'{t4:.2f} s' if t4 else '-'} | {depth} | "
                      + (f"{en['mwh_per_tok_total'] * 3.6:.3f} J/tok" + (" (busy)" if en['idle_w'] > IDLE_MAX_W else "") if en else "-") + " |")
         for name, why in (b.get("skipped") or {}).items():
             L.append(f"| {name} | {why} | | | | | |")
         L.append("")
+        for name, x in b["arms"].items():
+            if x.get("failed"):
+                L += [f"{name}: not measured: " + "; ".join(f"{k} ({v})" for k, v in x["failed"].items()) + ".", ""]
+            if x.get("busy"):
+                top = ", ".join((x.get("idle") or {}).get("top") or [])
+                L += [f"{name}: the Mac drew {x['idle']['w']:.1f} W at idle (above {IDLE_MAX_W:.0f} W), so these numbers "
+                      f"are kept out of the CSVs" + (f"; using the most CPU then: {top}" if top else "") + ".", ""]
     return "\n".join(L) + "\n"
 
 
