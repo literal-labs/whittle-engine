@@ -999,7 +999,8 @@ function toggleDebug(el, m) {
     ["Answer started", st.answerAt != null ? `${st.answerAt.toFixed(2)} s after sending` : "?"],
     ["Time", `decode ${tm.predicted_ms != null ? sec(tm.predicted_ms) : "?"} · total ${cl.total_s ?? "?"} s`],
     ["Tools", `${plural(tm.tool_rounds ?? 0, "round")} · ${tm.tool_ms ?? 0} ms` + ((m.trace || []).length ? " · " + m.trace.map((t) => `${t.name} ${Math.round(t.ms)} ms`).join(", ") : "")],
-    ["MTP", tm.draft_n ? `${tm.draft_n_accepted}/${tm.draft_n} drafts accepted (${Math.round((100 * tm.draft_n_accepted) / tm.draft_n)}%)` : "no drafts"],
+    ["Drafts", tm.draft_n ? `${tm.draft_n_accepted}/${tm.draft_n} accepted (${Math.round((100 * tm.draft_n_accepted) / tm.draft_n)}%)` +
+      (tm.draft_n_lookup ? ` · prompt lookup ${tm.draft_n_lookup_accepted}/${tm.draft_n_lookup} in ${plural(tm.lookup_steps, "step")}` : "") : "no drafts"],
     ["Guards", tm.answer_looped ? "answer repeat guard stopped a copy" : "none fired"],
   ];
   const d = document.createElement("div");

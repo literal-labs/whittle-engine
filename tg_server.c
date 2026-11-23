@@ -1671,6 +1671,9 @@ static int gen_call(gen_req *g, const int32_t *feed, int n, const whittle_sample
     acc->n_generated += st.n_generated;
     acc->n_drafted += st.n_drafted;
     acc->n_accepted += st.n_accepted;
+    acc->n_lookup_steps += st.n_lookup_steps;
+    acc->n_lookup_drafted += st.n_lookup_drafted;
+    acc->n_lookup_accepted += st.n_lookup_accepted;
     acc->n_steps += st.n_steps;
     acc->t_prefill_s += st.t_prefill_s;
     acc->t_decode_s += st.t_decode_s;
@@ -2432,10 +2435,11 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
 
     fprintf(stderr, "[tg_server] prefix cache: %d of %d prompt tokens reused (state load %.1f ms, prefix prefill %.0f ms)\n", pc_hit, n,
             t_load * 1e3, t_pre * 1e3);
-    fprintf(stderr, "[tg_server] %s %d prompt + %d generated tokens (%d thinking%s) in %.2fs (%.1f tok/s decode, ttft %.3fs, %d drafted / %d accepted)%s\n",
+    fprintf(stderr, "[tg_server] %s %d prompt + %d generated tokens (%d thinking%s) in %.2fs (%.1f tok/s decode, ttft %.3fs, %d drafted / %d accepted, of them lookup %d / %d in %d steps)%s\n",
             chat ? "chat" : "completion", n, stats.n_generated, g.n_think_total, rounds ? ", tools" : "", dt,
             stats.t_decode_s > 0 ? stats.n_generated / stats.t_decode_s : 0.0, stats.t_first_token_s,
-            stats.n_drafted, stats.n_accepted, g.client_gone ? " [client gone]" : "");
+            stats.n_drafted + stats.n_lookup_drafted, stats.n_accepted + stats.n_lookup_accepted, stats.n_lookup_drafted,
+            stats.n_lookup_accepted, stats.n_lookup_steps, g.client_gone ? " [client gone]" : "");
     pthread_mutex_lock(&sv->mu);
     {
         __typeof__(sv->st) *t = &sv->st;
@@ -2633,9 +2637,11 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
             sb_printf(&b, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
                           "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
                           "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"predicted_n\":%d,\"predicted_ms\":%.3f,"
-                          "\"draft_n\":%d,\"draft_n_accepted\":%d,\"ttft_ms\":%.3f%s}}",
+                          "\"draft_n\":%d,\"draft_n_accepted\":%d,"
+                          "\"draft_n_lookup\":%d,\"draft_n_lookup_accepted\":%d,\"lookup_steps\":%d,\"ttft_ms\":%.3f%s}}",
                       n, completion_tokens, n + completion_tokens, reasoning_tokens, n, stats.t_prefill_s * 1e3, completion_tokens,
-                      stats.t_decode_s * 1e3, stats.n_drafted, stats.n_accepted, stats.t_first_token_s * 1e3, dbg);
+                      stats.t_decode_s * 1e3, stats.n_drafted + stats.n_lookup_drafted, stats.n_accepted + stats.n_lookup_accepted,
+                      stats.n_lookup_drafted, stats.n_lookup_accepted, stats.n_lookup_steps, stats.t_first_token_s * 1e3, dbg);
             sse_send(&g, b.p);
         }
         sse_send(&g, "[DONE]");
@@ -2669,11 +2675,15 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         sb_printf(&b, ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
                       "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}", n, completion_tokens, n + completion_tokens,
                   reasoning_tokens);
-        /* llama.cpp's server timings, under its names, so one harness reads both servers */
+        /* llama.cpp's server timings, under its names, so one harness reads both servers: draft_n and
+         * draft_n_accepted count every draft (MTP's and prompt lookup's, as llama.cpp's count its n-gram
+         * drafts); draft_n_lookup, draft_n_lookup_accepted and lookup_steps are lookup's share. */
         sb_printf(&b, ",\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"predicted_n\":%d,\"predicted_ms\":%.3f,"
-                      "\"predicted_per_second\":%.3f,\"draft_n\":%d,\"draft_n_accepted\":%d,\"ttft_ms\":%.3f%s}}",
+                      "\"predicted_per_second\":%.3f,\"draft_n\":%d,\"draft_n_accepted\":%d,"
+                          "\"draft_n_lookup\":%d,\"draft_n_lookup_accepted\":%d,\"lookup_steps\":%d,\"ttft_ms\":%.3f%s}}",
                   n, stats.t_prefill_s * 1e3, completion_tokens, stats.t_decode_s * 1e3,
-                  stats.t_decode_s > 0 ? (completion_tokens - 1) / stats.t_decode_s : 0.0, stats.n_drafted, stats.n_accepted,
+                  stats.t_decode_s > 0 ? (completion_tokens - 1) / stats.t_decode_s : 0.0, stats.n_drafted + stats.n_lookup_drafted,
+                  stats.n_accepted + stats.n_lookup_accepted, stats.n_lookup_drafted, stats.n_lookup_accepted, stats.n_lookup_steps,
                   stats.t_first_token_s * 1e3, dbg);
         send_json(fd, 200, b.p);
         sb_free(&b);
