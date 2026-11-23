@@ -398,8 +398,24 @@ int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_pro
             qd[j].id[0] = rows[j];
             qd[j].p[0] = 1.0f;
         }
+        if (!from_lookup && mtp_drafts <= 0) {
+            /* Prompt lookup without MTP and no match: a plain step, as the loop above takes. A
+             * single-token eval is bit-identical to a one-row verify and draws the same token, but
+             * reads the weights through the decode GEMV and stores no DeltaNet snapshot: nothing
+             * rolls back to it, since a later verify rolls back only within its own rows. */
+            whittle_session_set_decode_rollback(s, 0);
+            rc = whittle_session_eval(s, &x, 1, lg);
+            whittle_session_set_decode_rollback(s, 1);
+            if (rc) goto out;
+            st->n_steps++;
+            make_dist(lg, V, NULL, &smp, &seen, pd);
+            x = dist_draw(pd, &rng);
+            seen_add(&seen, x);
+            if (emit(&g, x)) goto done;
+            continue;
+        }
         if (!from_lookup) {
-            k = mtp_drafts > 0 ? mtp_drafts : 0;
+            k = mtp_drafts;
             for (int j = 1; j <= k; j++) {
                 make_dist(dlg, n_draft, dids, &smp, &seen, &qd[j]);
                 rows[j] = dist_draw(&qd[j], &rng);
