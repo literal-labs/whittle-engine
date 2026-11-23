@@ -2961,7 +2961,11 @@ static inline NSUInteger wm_rms_tg(id<MTLComputePipelineState> p) {
  * GEMV's bandwidth leaves room for it: 2 drafts measured 75-79 tok/s against 67-69 for 1, at
  * T 0, 0.6 and 1.0 alike. On an M4 (Apple9), served chat: 61.7 against 57.2 tok/s over 12
  * requests, 2 faster on code, arithmetic and copying, 1 on prose. M3, A17 Pro and A18 (also
- * Apple9) are not measured. Apple9 includes Apple10. */
+ * Apple9) are not measured. Apple9 includes Apple10. On an M5 Max (23 Nov 2026, v14247, knife-frame
+ * workloads, 12 copy-heavy and 24 everyday prompts, tok/s): greedy, 2 drafts 230.8 / 192.4 against
+ * 3's 235.6 / 180.6 and 4's 214.6 / 157.4; sampled, 2 drafts 226.5 / 188.7 against 1's 201.5 /
+ * 184.9 and 3's 229.9 / 174.5. On the iPhone 18 Pro, served chat: 2 drafts 68.9 against 1's 66.1.
+ * So 2 stays the default on Apple9+, greedy and sampled alike (#18). */
 int whittle_metal_mtp_drafts(void *ctx_) {
     wm_ctx *ctx = (wm_ctx *)ctx_;
     if (!ctx) return 1;
