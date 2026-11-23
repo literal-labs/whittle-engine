@@ -218,6 +218,12 @@ A text-only deployment needs neither the file nor its memory.
   with the bf16 encoder and 88.3% with float32, against 87.0% on the served path (vLLM); 300 items put about
   3.7 points either way on each, so all three agree.
 
+`tools/vision_bench.py` times an image like for like across `tg_server`, llama-server with `--mmproj` and
+mlx-vlm: time to first token for one image and a short question at 448, 672 and 896 px (196, 441 and 784 image
+tokens; median of 5, a fresh image each), the image's cost over the same question without one, the tower's
+encode time where the server logs it, energy per image request, decode after an image and peak memory
+(numpy and Pillow; the docstring has the commands).
+
 `tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files
 (`--photos DIR` holding `big.jpg`, `photo.heic` and `alpha.png`). On an iPhone, WhittleBench's
 `WHITTLE_PROTOCOL=vision` checks the encoder and the image decoding against references made on the Mac
