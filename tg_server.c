@@ -952,6 +952,8 @@ typedef struct {
     size_t line_start;
     const int32_t *prompt_ids; /* prompt lookup: the request's tokens (an image's are negative), */
     int prompt_n, prompt_from; /* and how many of them the session held before the first call */
+    int32_t *seq; /* prompt lookup: the tokens the session holds for this request, in order: the prompt, */
+    int seq_n, seq_cap; /* then each call's feed and what it emitted (a later call copies from them too) */
     int n_lines;
     int content_started;
     int in_fence; /* the answer is inside a ``` code block */
@@ -1231,12 +1233,25 @@ static int answer_lines_looping(gen_req *g, size_t nb) {
     return 0;
 }
 
+/* Append to the request's token sequence (prompt lookup's context); a failed grow only drops lookup. */
+static void seq_push(gen_req *g, const int32_t *t, int n) {
+    if (!g->seq || g->seq_n + n > g->seq_cap) {
+        const int cap = (g->seq_n + n) * 2 + 256;
+        int32_t *p = realloc(g->seq, (size_t)cap * sizeof *p);
+        if (!p) { free(g->seq); g->seq = NULL; g->seq_n = g->seq_cap = 0; return; }
+        g->seq = p, g->seq_cap = cap;
+    }
+    memcpy(g->seq + g->seq_n, t, (size_t)n * sizeof *t);
+    g->seq_n += n;
+}
+
 static int on_token(int32_t tok, void *user) {
     gen_req *g = user;
     server *sv = g->sv;
     g->n_gen++;
     g->call_n++;
     g->call_last = tok;
+    if (g->seq) seq_push(g, &tok, 1);
     if (whittle_engine_is_eos(sv->m, tok) && !g->ignore_eos) { g->finished_eos = 1; return 1; }
     char buf[256];
     const int nb = whittle_engine_piece_text(sv->m, tok, buf, sizeof buf);
@@ -1649,6 +1664,8 @@ static void history_preread(server *sv, const char *prompt_text, const char *rep
     pthread_mutex_unlock(&sv->mu);
 }
 
+static int gen_call_acc(whittle_gen_stats *acc, const whittle_gen_stats *stp, int rc);
+
 /* One whittle_generate call over `feed` (appended to what the session holds), into acc. */
 static int gen_call(gen_req *g, const int32_t *feed, int n, const whittle_sampler *smp, int max_new, whittle_gen_stats *acc) {
     server *sv = g->sv;
@@ -1658,14 +1675,28 @@ static int gen_call(gen_req *g, const int32_t *feed, int n, const whittle_sample
     whittle_gen_stats st;
     const int k = smp->temperature <= 0 ? sv->mtp_greedy : sv->mtp_sampled;
     if (max_new < 1) max_new = 1;
-    /* Prompt lookup searches what the session holds too: the first call's feed is the prompt's tail after
-     * the cached prefix, a later call's (the answer after thinking, a tool result) follows the whole prompt. */
+    /* Prompt lookup searches what the session holds too: g->seq is that, token for token. The first call's
+     * context is the cached prefix (the prompt's head); a later call's (the answer after thinking, the turn
+     * after a tool result) is the whole prompt, every earlier call's feed and every token they emitted, cut
+     * to the session's position (gen_feed rolls the last emitted token back and feeds it again). */
     whittle_lookup lk = sv->lookup;
     if (lk.min_match > 0 && g->prompt_ids) {
-        lk.context = g->prompt_ids;
-        lk.n_context = feed >= g->prompt_ids && feed < g->prompt_ids + g->prompt_n ? (int)(feed - g->prompt_ids) : g->prompt_n;
+        if (!g->seq && g->prompt_from >= 0) seq_push(g, g->prompt_ids, g->prompt_from);
+        const int pos = whittle_session_pos(sv->s);
+        if (g->seq && pos <= g->seq_n) g->seq_n = pos;
+        lk.context = g->seq;
+        lk.n_context = g->seq ? g->seq_n : 0;
     }
+    /* whittle_generate_lookup copies the context before it emits anything, so seq can grow (and move)
+     * during the call: the feed goes in now, on_token appends what the call emits after it. */
+    if (lk.min_match > 0 && g->seq) seq_push(g, feed, n);
     const int rc = whittle_generate_lookup(sv->s, feed, n, smp, k, &lk, max_new, on_token, g, &st);
+    return gen_call_acc(acc, &st, rc);
+}
+
+/* Add one call's stats into the request's. */
+static int gen_call_acc(whittle_gen_stats *acc, const whittle_gen_stats *stp, int rc) {
+    const whittle_gen_stats st = *stp;
     if (!acc->n_generated && st.n_generated) acc->t_first_token_s = acc->t_prefill_s + acc->t_decode_s + st.t_first_token_s;
     acc->n_prompt += st.n_prompt;
     acc->n_generated += st.n_generated;
@@ -2479,6 +2510,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         sb_free(&py_code);
         sb_free(&py_out);
         free(g.tok_end);
+        free(g.seq);
         free(prompt_text);
         return;
     }
@@ -2708,6 +2740,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     sb_free(&py_code);
     sb_free(&py_out);
     free(g.tok_end);
+    free(g.seq);
 }
 
 /* ------------------------------------------------------------ http ----- */
