@@ -305,7 +305,9 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `WHITTLE_KV=q8` | 8-bit KV cache (llama.cpp's q8_0 layout): less memory, faster decode at long context |
 | `WHITTLE_TG_MM=0` | prefill on the bit-plane GEMM instead of the matrix units (the M1–M4 path) |
 | `WHITTLE_FA_MM=0` | prefill attention on the simdgroup flash attention instead of the matrix units |
-| `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage |
+| `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage (`=2` also times the FFN's coders, the norm and SiLU·up, on their own) |
+| `WHITTLE_TG_TIMING=1` | each decode step's wall time against the GPU's own time, and the host's time between steps, averaged every 64 steps |
+| `WHITTLE_TG_GEMV=R1xCH1,RVxCHV` | the decode GEMV's shape (default `1x4,2x1`); on an M5 Max `1x4,1x1` makes MTP 2 to 4% faster for 4 to 7% more energy a token |
 | `WHITTLE_DELTANET_SNAP_CAP=N` | rollback depth of a session made with `whittle_session_new` (default 32) |
 
 ## Layout

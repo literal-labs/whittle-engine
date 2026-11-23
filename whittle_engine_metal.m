@@ -1664,6 +1664,13 @@ typedef struct {
  * activation row (decode, the drafter's heads) and for several (a verify). The M5's: 1 x 4 and 2 x 1.
  * WHITTLE_TG_GEMV=R1xCH1,RVxCHV overrides both (each 1-4) for sweeping a new GPU. Any shape
  * gives the same logits: the integer sums are exact in any order. */
+/* Seconds on the uptime clock, for WHITTLE_TG_TIMING. */
+static inline double wm_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 static void wm_tg_shape(wm_ctx *ctx) {
     ctx->tg_r1 = 1; ctx->tg_ch1 = 4; ctx->tg_rv = 2; ctx->tg_chv = 1;
     const char *e = getenv("WHITTLE_TG_GEMV");
@@ -3373,8 +3380,15 @@ static int wm_step_qwen(wm_ctx *ctx, wm_sess *s, int32_t token, int pos,
          * and each stage's GPU time printed per step ([tg-prof]). The stages run one after another
          * as they do anyway (each ends at a barrier), so the split adds a buffer's start-up per
          * stage but measures the kernels as they run. Off, nothing changes. */
+        /* WHITTLE_TG_PROFILE=2 also cuts at the FFN's coders (the norm, SiLU·up), to time them alone. */
         static int prof_on = -1;
-        if (prof_on < 0) prof_on = getenv("WHITTLE_TG_PROFILE") && atoi(getenv("WHITTLE_TG_PROFILE")) > 0;
+        if (prof_on < 0) prof_on = getenv("WHITTLE_TG_PROFILE") ? atoi(getenv("WHITTLE_TG_PROFILE")) : 0;
+        if (prof_on < 0) prof_on = 0;
+        /* WHITTLE_TG_TIMING=1: each step's wall time (encode to completion) against the GPU's own span
+         * over its buffers, and the host's time between steps, averaged every 64 steps ([tg-time]). */
+        static int time_on = -1;
+        if (time_on < 0) time_on = getenv("WHITTLE_TG_TIMING") && atoi(getenv("WHITTLE_TG_TIMING")) > 0;
+        const double t_enter = time_on ? wm_now() : 0;
         enum { WM_TGP_MAX = 512 };
         id<MTLCommandBuffer> prof_cb[WM_TGP_MAX];
         const char *prof_lab[WM_TGP_MAX];
@@ -3612,11 +3626,13 @@ static int wm_step_qwen(wm_ctx *ctx, wm_sess *s, int32_t token, int pos,
 
             WM_PROF_MARK("ffn_gate_up");
             wm_rms_stage(ctx, s, enc, s->x, b->ffn_norm_off, s->h, dn_barrier);
+            if (prof_on >= 2) WM_PROF_MARK("ffn_gu_gemv"); /* cut at the barrier the norm ends with */
             wm_qwen_gemv(ctx, s, c->concurrent, enc, &b->ffn_gate, s->h, 0, s->gate);
             wm_qwen_gemv(ctx, s, c->concurrent, enc, &b->ffn_up, s->h, 1, s->up);
             WM_GB_BARRIER();
             WM_PROF_MARK("ffn_down");
             wm_silu_stage(ctx, s, enc, dn_barrier);
+            if (prof_on >= 2) WM_PROF_MARK("ffn_down_gemv");
             wm_qwen_gemv_acc(ctx, s, c->concurrent, enc, &b->ffn_down, s->gate, 0, s->x, 1);
             WM_GB_BARRIER();
         }
@@ -3663,6 +3679,23 @@ static int wm_step_qwen(wm_ctx *ctx, wm_sess *s, int32_t token, int pos,
         /* In-order queue: the last buffer completing means these did too. */
         for (int i = 0; i < n_flushed; i++)
             if (flushed[i].error) return 4;
+        if (time_on) {
+            static double sum_wall, sum_gpu, sum_out, t_last_exit;
+            static int n_steps;
+            const double t_exit = wm_now();
+            const double gpu0 = n_flushed ? flushed[0].GPUStartTime
+                                          : (prof_on && n_prof ? prof_cb[0].GPUStartTime : cb.GPUStartTime);
+            sum_wall += t_exit - t_enter;
+            sum_gpu += cb.GPUEndTime - gpu0;
+            if (t_last_exit > 0 && t_enter - t_last_exit < 0.5) sum_out += t_enter - t_last_exit;
+            t_last_exit = t_exit;
+            if (++n_steps % 64 == 0) {
+                fprintf(stderr, "[tg-time] %d steps: wall %.3f ms, gpu span %.3f ms, in-step host %.3f ms, "
+                                "between steps %.3f ms\n", n_steps, 1e3 * sum_wall / 64, 1e3 * sum_gpu / 64,
+                        1e3 * (sum_wall - sum_gpu) / 64, 1e3 * sum_out / 64);
+                sum_wall = sum_gpu = sum_out = 0;
+            }
+        }
         if (want_logits && logits_out)
             memcpy(logits_out, s->logits.contents, (size_t)c->n_vocab * sizeof(float));
     }

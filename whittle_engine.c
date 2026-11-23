@@ -1368,6 +1368,7 @@ struct whittle_session {
     int snap_cap;            /* ring depth = rollback depth; 0 = no ring, no rollback */
     int prompt_rollback;     /* < 0: snap_cap; else how many of a multi-token eval's last
                               * tokens keep snapshots (whittle_session_set_prompt_rollback) */
+    int decode_rollback;     /* 0: a single-token eval stores no snapshot (whittle_session_set_decode_rollback) */
     int *snap_pos;           /* [snap_cap] absolute pos each slot holds, -1 if empty */
     float *snap_state;       /* [snap_cap·lin_layers·lin_state_stride] */
     float *snap_conv;        /* [snap_cap·lin_layers·lin_conv_stride] */
@@ -1407,6 +1408,7 @@ whittle_session *whittle_session_new_rollback(whittle_engine *eng, int max_ctx,
     if (!s) return NULL;
     s->eng = eng;
     s->prompt_rollback = -1;
+    s->decode_rollback = 1;
     s->max_ctx = max_ctx;
 
     s->kv_dim = c->n_head_kv * c->head_dim;
@@ -1600,6 +1602,11 @@ static void deltanet_snapshot(whittle_session *s, int pos) {
     memcpy(s->snap_state + (size_t)slot * st, s->lin_state, st * sizeof(float));
     if (cv) memcpy(s->snap_conv + (size_t)slot * cv, s->lin_conv, cv * sizeof(float));
     s->snap_pos[slot] = pos;
+}
+
+int whittle_session_set_decode_rollback(whittle_session *s, int on) {
+    s->decode_rollback = on != 0;
+    return 0;
 }
 
 int whittle_session_set_prompt_rollback(whittle_session *s, int depth) {
@@ -2078,6 +2085,18 @@ static int session_eval(whittle_session *s, const int32_t *tokens, int n_tokens,
          * loads the state, rather than a host copy of all of it (~50 MB on the
          * 9B) before every token. WHITTLE_ENGINE_NO_BATCH keeps the whole
          * prompt on that loop. */
+        /* A single token with decode rollback off (a plain decode loop, which never rolls back):
+         * the same step kernels with no snapshot stored, saving the GPU a write of the whole
+         * DeltaNet state (~50 MB on the 9B) every token. Its slot is marked empty, so a
+         * rollback to here is refused rather than restoring a stale state. */
+        if (n_tokens == 1 && !s->decode_rollback && s->lin_layers > 0) {
+            if (s->snap_cap > 0) s->snap_pos[s->pos % s->snap_cap] = -1;
+            const int rc = whittle_metal_step(s->eng->metal, s->metal_sess, tokens[0], s->pos, 1,
+                                              logits_out);
+            if (rc != 0) return rc;
+            s->pos++;
+            return 0;
+        }
         int t0 = 0;
         /* Rollback depth 0: batch every token but the last, and step that one
          * for the logits, with no snapshot anywhere. */
