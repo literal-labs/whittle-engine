@@ -13,7 +13,8 @@ What it runs:
   sha256[:12]>.json). Within 2 positions passes: MLX sums in its own order, so it is not bit-identical.
 - bench (on mains), for each version: tg128 (a 128-token decode from a new chat), time to first token at 128,
   512, 1,024 and 4,096 prompt tokens (pp512 is the 512-token prompt's prefill rate), decode at depth 4k
-  (--full: 16k and 32k too), the process's peak memory, and with macmon (brew install macmon) the chip's
+  (--full, as tg_bench_std.py's: time to first token at 16k and 32k, decode at 16k, 32k and 64k), the
+  process's peak memory, and with macmon (brew install macmon) the chip's
   energy per token over a 1,024-token decode. Every measurement is a fresh process (mlx-lm's
   stream_generate, greedy, random-token prompts, end of sequence suppressed), after a warm-up, and starts
   with the GPU below 50 C when macmon is there.
@@ -46,8 +47,8 @@ import tg_device_bench as dbm  # noqa: E402  (machine, gpu_budget, sha256, the p
 
 REFS = HERE / "refs"
 ENGINE_REFS = TOOLS / "device_bench" / "refs"
-TTFT_P = (128, 512, 1024, 4096)
-DEPTHS, DEPTHS_FULL = (4096,), (4096, 16384, 32768)
+TTFT_P, TTFT_FULL = (128, 512, 1024, 4096), (16384, 32768)
+DEPTHS, DEPTHS_FULL = (4096,), (4096, 16384, 32768, 65536)
 ARMS = {  # name: (environment, setting suffix, what it runs)
     "whittle": ({}, ", MLX", "with Whittle's MLX kernels (decode GEMV and activation coder)"),
     "stock": ({"WHITTLE_MLX_STOCK": "1"}, ", MLX stock", "on stock MLX operations only (WHITTLE_MLX_STOCK=1)"),
@@ -137,7 +138,7 @@ def bench(model, arm, power, full, smoke, b):
     b["tg128"] = {"tps": med(x, "tg_tps"), "reps": reps, "peak_bytes": x["peak_bytes"]}
     log(f"  {arm} tg128: {b['tg128']['tps']:.1f} tok/s, peak memory {x['peak_bytes'] / 1e9:.2f} GB")
     b["ttft"] = {}
-    for P in (512,) if smoke else TTFT_P:
+    for P in (512,) if smoke else TTFT_P + (TTFT_FULL if full else ()):
         r = 1 if smoke or P > 1024 else 3
         x = measure(model, arm, "gen", P, 1, r, power)
         b["ttft"][P] = {"s": med(x, "ttft_s"), "pp_tps": med(x, "pp_tps"), "reps": r}
@@ -227,7 +228,7 @@ def summary(res):
         def at(x, k):  # a results dict's int key, also as read back from mlx_bench.json (a string)
             return x[k] if k in x else x[str(k)]
 
-        for P in TTFT_P:
+        for P in TTFT_P + TTFT_FULL:
             row(f"time to first token, {P:,} tokens", lambda b, P=P: f"{at(b['ttft'], P)['s'] * 1000:.0f} ms")
         for d in DEPTHS_FULL:
             row(f"decode at {d // 1024}k", lambda b, d=d: f"{at(b['depth'], d)['tps']:.1f} tok/s")
@@ -250,7 +251,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", help="the MLX pack folder (whittle-9b-mlx)")
     ap.add_argument("--smoke", action="store_true", help="parity, tg128 and a 512-token prompt once per version (minutes)")
-    ap.add_argument("--full", action="store_true", help="decode at 16k and 32k too")
+    ap.add_argument("--full", action="store_true", help="time to first token at 16k and 32k, decode at 16k, 32k and 64k too")
     ap.add_argument("--only", default="parity,bench", help="comma list of parity,bench")
     ap.add_argument("--arms", default="whittle,stock", help="comma list of whittle (Whittle's MLX kernels), stock (stock MLX)")
     ap.add_argument("--allow-battery", action="store_true", help="bench on battery (no CSV rows)")

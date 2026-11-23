@@ -34,6 +34,15 @@
 #include <TargetConditionals.h>
 #endif
 
+double whittle_engine_read_bandwidth(size_t bytes, int reps) {
+#ifdef WHITTLE_HAVE_METAL
+    return wm_read_bandwidth(bytes, reps);
+#else
+    (void)bytes, (void)reps;
+    return -1;
+#endif
+}
+
 /* ---------------------------------------------------------------- f16 -- */
 
 #if defined(__aarch64__)

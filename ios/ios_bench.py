@@ -70,6 +70,8 @@ LLAMA_GGUF = "model.gguf"  # the GGUF's name in the app's Documents
 LLAMA_FLAGS = ["-r", "1", "-ngl", "99", "-fa", "1", "-o", "jsonl"]
 TTFT_P = (128, 512, 1024, 4096)
 LONG = True  # --short drops the 4,096-token jobs (TTFT 4096, decode at 4k, the 4k profile)
+FULL = False  # --full adds decode at 16k and 32k
+DEPTHS_FULL = (16384, 32768)
 
 
 def ttft_p():
@@ -353,6 +355,9 @@ def bench(ph):
     s, i = t("tg128", "decode:0:128", 160)
     b["tg128"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]], "battery": i.get("battery_start"),
                   "footprint": i.get("footprint")}
+    o, _, _ = ph.run("bw", ["--time", "bw:512", "--reps", "5"])  # the read bandwidth decode is held against
+    b["read_gbps"] = last_json(o)["gbps"]
+    log(f"read bandwidth: {b['read_gbps']:.1f} GB/s")
     s, i = t("pp512", "prompt:512", 528)
     b["pp512"] = {"tps": 512 / s, "thermal": [i["thermal_start"], i["thermal_end"]]}
     for P in ttft_p():
@@ -361,6 +366,10 @@ def bench(ph):
     if LONG:
         s, i = t("depth4096", "decode:4096:128", 4096 + 160)
         b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]],
+                          "footprint": i.get("footprint")}
+    for d in DEPTHS_FULL if FULL else ():
+        s, i = t(f"depth{d}", f"decode:{d}:128", d + 160)
+        b[f"depth{d}"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]],
                           "footprint": i.get("footprint")}
     return b
 
@@ -670,6 +679,12 @@ def summary(res):
               f"| {b['tg128']['tps']:.1f}{mark(b['tg128']['thermal'])} | {b['pp512']['tps']:.0f}{mark(b['pp512']['thermal'])} | "
               + " | ".join(f"{b[f'ttft{P}']['s']:.2f} s{mark(b[f'ttft{P}']['thermal'])}" for P in tp)
               + (f" | {b['depth4096']['tps']:.1f}{mark(b['depth4096']['thermal'])} |" if "depth4096" in b else " | – |"), ""]
+        if b.get("read_gbps") and b.get("decode_gb"):
+            L += [db.bandwidth_line(b["read_gbps"], b["decode_gb"], b["tg128"]["tps"]), ""]
+        deep = [d for d in DEPTHS_FULL if f"depth{d}" in b]
+        if deep:
+            L += ["Decode at " + ", ".join(f"{d // 1024}k {b[f'depth{d}']['tps']:.1f}{mark(b[f'depth{d}']['thermal'])}"
+                                           for d in deep) + " tok/s.", ""]
         mem = [f"{name} {b[k]['footprint']['peak'] / 1e9:.2f} GB" for k, name in (("tg128", "new chat"), ("depth4096", "4k"))
                if (b.get(k) or {}).get("footprint")]
         if mem:
@@ -748,6 +763,7 @@ def main():
     ap.add_argument("--vision", help="memory: the Mac's copy of the vision whittlebin, copied to the phone as "
                                      "Documents/vision/vision.whittlebin with --push-model")
     ap.add_argument("--short", action="store_true", help="skip the 4,096-token jobs")
+    ap.add_argument("--full", action="store_true", help="bench: decode at 16k and 32k too")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
     ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
     ap.add_argument("--greedy-only", action="store_true", help="gen with the greedy sampler only (a third of the time)")
@@ -766,9 +782,10 @@ def main():
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
-    global MAX_WAIT_S, LONG, SETTLE
+    global MAX_WAIT_S, LONG, SETTLE, FULL
     MAX_WAIT_S = a.max_wait
     LONG = not a.short
+    FULL = a.full
     SETTLE = a.settle
     if SETTLE != "nominal" and not re.fullmatch(r"idle:\d+(\.\d+)?", SETTLE):
         sys.exit("--settle is nominal or idle:SECONDS")
@@ -816,6 +833,7 @@ def main():
         save()
     if "bench" in only:
         res["bench"] = bench(ph)
+        res["bench"]["decode_gb"] = db.decode_bytes(model) / 1e9
         save()
     if "gen" in only:
         res["gen"] = gen(ph, db.SAMPLERS[:1] if a.greedy_only else db.SAMPLERS)

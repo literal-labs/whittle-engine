@@ -157,4 +157,7 @@ int whittle_metal_set_rope(void *sess, int pos0, int n, const int32_t *pos3, int
 void whittle_metal_clear_rope(void *sess);
 int whittle_metal_set_image(void *sess, int pos0, int n, const float *rows, int d);
 
+/* whittle_engine_read_bandwidth's Metal side: GB/s, or -1. */
+double wm_read_bandwidth(size_t bytes, int reps);
+
 #endif /* WHITTLE_ENGINE_METAL_H */

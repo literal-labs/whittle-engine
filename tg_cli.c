@@ -93,10 +93,20 @@ int main(int argc, char **argv) {
          *   --time prompt:P     P random tokens through to the first token's logits (TTFT); fastest
          *   --time prefill:D:P  prefill D random tokens (untimed), then P more through to the first
          *                       token's logits: llama-bench's pp P at depth D (-p P -n 0 -d D); fastest
+         *   --time bw:MB        the GPU's sustained read bandwidth over an MB-megabyte buffer (GB/s, fastest
+         *                       of --reps): the ceiling decode's tokens/s x weight bytes is held against
          * Random ids are fixed by --seed0; each repetition starts from an empty session. */
         char kind[16] = {0};
         int a1 = 0, a2 = 0;
         sscanf(time_spec, "%15[^:]:%d:%d", kind, &a1, &a2);
+        if (!strcmp(kind, "bw")) {
+            const size_t bytes = (size_t)(a1 > 0 ? a1 : 1024) << 20;
+            const double gbps = whittle_engine_read_bandwidth(bytes, reps);
+            if (gbps <= 0) { fprintf(stderr, "bw: no Metal device, or the buffer could not be allocated\n"); return 1; }
+            printf("{\"kind\":\"bw\",\"a\":%d,\"b\":0,\"bytes\":%zu,\"gbps\":%.3f,\"seconds\":%.6f}\n", a1 > 0 ? a1 : 1024,
+                   bytes, gbps, (double)bytes / gbps / 1e9);
+            return 0;
+        }
         const int need = (a1 > 0 ? a1 : 0) + (a2 > 0 ? a2 : 0) + 16 + (strcmp(kind, "decodeslope") ? 0 : reps * 320);
         whittle_session *ts = whittle_session_new(m, need > ctx ? need : ctx);
         if (!ts) { fprintf(stderr, "session alloc failed\n"); return 1; }
