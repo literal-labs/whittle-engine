@@ -2828,9 +2828,9 @@ static void *conn_main(void *arg) {
             b.n--; /* reopen the object */
             sb_puts(&b, ",\"model\":");
             sb_json_cstr(&b, sv->name);
-            sb_printf(&b, ",\"ctx\":%d,\"vision\":%s,\"mtp\":{\"greedy\":%d,\"sampled\":%d},\"tools_available\":{\"wikipedia\":true,"
+            sb_printf(&b, ",\"ctx\":%d,\"vision\":%s,\"vision_encoder\":\"%s\",\"mtp\":{\"greedy\":%d,\"sampled\":%d},\"tools_available\":{\"wikipedia\":true,"
                           "\"fetch_url\":true,\"calculator\":true,\"python\":%s,\"web_search\":{\"tavily\":\"%s\",\"brave\":%s,\"exa\":%s,\"searxng\":%s}}}",
-                      sv->ctx, g_vision ? "true" : "false", sv->mtp_greedy, sv->mtp_sampled, access("/usr/bin/sandbox-exec", X_OK) == 0 ? "true" : "\"macOS sandbox-exec not found\"",
+                      sv->ctx, g_vision ? "true" : "false", g_vision ? whittle_vision_backend(g_vision) : "", sv->mtp_greedy, sv->mtp_sampled, access("/usr/bin/sandbox-exec", X_OK) == 0 ? "true" : "\"macOS sandbox-exec not found\"",
                       g_keys.tavily[0] ? "key" : "keyless", g_keys.brave[0] ? "true" : "false",
                       g_keys.exa[0] ? "true" : "false", g_keys.searxng[0] ? "true" : "false");
             send_json(fd, 200, b.p);
@@ -2912,13 +2912,13 @@ int main(int argc, char **argv) {
                 "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
                 "          [--mtp-greedy 3] [--mtp-sampled 1] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
-                "          [--allow-host NAME] [--vision model-vision.whittlebin]\n"
+                "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
                 "          (a non-loopback --host requires --api-key)\n",
                 argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
-    const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL, *vision_path = NULL;
+    const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL, *vision_path = NULL, *vision_prec = NULL;
     int port = 8080, ctx = 32768, cpu = 0;
     server *sv = &g_srv;
     /* -1: the device's default (whittle_engine_mtp_default: 2 drafts from Apple9 GPUs on, 1 before) */
@@ -2943,6 +2943,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--keys") && v) { keys_path = v; i++; }
         else if (!strcmp(a, "--config") && v) { config_path = v; i++; }
         else if (!strcmp(a, "--vision") && v) { vision_path = v; i++; }
+        else if (!strcmp(a, "--vision-precision") && v) { vision_prec = v; i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && !sv->api_key) {
@@ -2990,6 +2991,15 @@ int main(int argc, char **argv) {
         const whittle_vision_text *vt = g_vision ? whittle_vision_text_cfg(g_vision) : NULL;
         if (!g_vision || whittle_engine_set_mrope(sv->m, vt->image_token_id, vt->mrope_section, vt->mrope_interleaved)) {
             fprintf(stderr, "--vision %s: %s\n", vision_path, g_vision ? "its text block does not fit this model" : err);
+            return 2;
+        }
+        /* the encoder's default: bf16 where the GPU has matrix units, else float32 */
+        if (vision_prec && strcmp(vision_prec, "f32") && strcmp(vision_prec, "bf16")) {
+            fprintf(stderr, "--vision-precision: f32 or bf16\n");
+            return 2;
+        }
+        if (vision_prec && whittle_vision_set_bf16(g_vision, !strcmp(vision_prec, "bf16"))) {
+            fprintf(stderr, "--vision-precision bf16 needs an Apple10 GPU (M5, A19)\n");
             return 2;
         }
         fprintf(stderr, "[tg_server] vision: %s (%s)\n", vision_path, whittle_vision_backend(g_vision));

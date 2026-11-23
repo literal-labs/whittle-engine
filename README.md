@@ -148,6 +148,7 @@ A text-only deployment needs neither the file nor its memory.
 
 ```sh
 ./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin --port 8080
+./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin --vision-precision f32   # the float32 encoder
 ```
 
 - **API.** OpenAI's image parts: `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`
@@ -161,14 +162,29 @@ A text-only deployment needs neither the file nor its memory.
   by the libjpeg-turbo Pillow bundles, a PNG by libpng with Pillow's conversions, the resize as
   torchvision's antialiased bicubic on uint8, bit for bit on a Mac and an iPhone. iOS's own JPEG decoder
   differs from Pillow's, and from a Mac's.
-- **The encoder** (`whittle_vision.h`) runs on the GPU in float32 (and on the CPU with Accelerate, the
-  reference): within 4e-5 relative of transformers' encoder in float64, closer than transformers' own
-  float32. An image's embeddings enter the language model as bf16, as the served model holds them, at
-  Qwen3.5's multimodal (t, h, w) positions.
-- **Speed** (a 640 x 480 image, 300 image tokens): 0.39 s to encode on an M5 MacBook Pro, 0.70 s on an
-  iPhone 17 Pro; the largest image (0.8 MP, 3,136 patches) 1.3 s and 2.35 s.
-- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.3%, against 87.0%
-  on the served path (vLLM).
+- **The encoder** (`whittle_vision.h`) has two precisions:
+  - **bf16** (the default on M5 and A19 GPUs): the linears and the attention on the GPU's matrix units, with
+    bf16 activations and the residual stream in float32. Within 1-3% of transformers' encoder in float64,
+    closer than the served model's own bf16 tower (4-14%).
+  - **float32** (`--vision-precision f32`, or `WHITTLE_VISION_PRECISION=f32`; the only one on older GPUs):
+    within 4e-5 of transformers in float64, closer than transformers' own float32. The CPU path (Accelerate)
+    is the reference.
+
+  An image's embeddings enter the language model as bf16, as the served model holds them, at Qwen3.5's
+  multimodal (t, h, w) positions.
+- **Speed**, seconds to encode, with MLX's float32 and bf16 runs of the same tower for comparison:
+
+  | | 640 x 480 image (300 tokens), bf16 / float32 | the largest (0.8 MP, 3,136 patches), bf16 / float32 | MLX, bf16 / strict float32 |
+  |---|---|---|---|
+  | M5 MacBook Pro | 0.16 / 0.39 | 0.53 / 1.28 | 0.17 / 0.47 |
+  | iPhone 17 Pro | 0.32 / 0.70 | 1.00 / 2.39 | 0.31 / 0.83 |
+
+  From the request to the first token (the image's decoding, the encoder and the prompt's prefill, about 375
+  tokens), on the M5 MacBook Pro: 0.71 s and 14 J an image with bf16, 0.93 s and 18 J with float32 (median
+  of 40 A-OKVQA images, energy from macmon's CPU, GPU and memory power).
+- **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.7%
+  with the bf16 encoder and 88.3% with float32, against 87.0% on the served path (vLLM); 300 items put about
+  3.7 points either way on each, so all three agree.
 
 `tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files
 (`--photos DIR` holding `big.jpg`, `photo.heic` and `alpha.png`). On an iPhone, WhittleBench's
