@@ -53,6 +53,12 @@ const char *whittle_vision_backend(const whittle_vision *v);
  * ~1e-5; the served model's bf16 tower: 4-14%); A-OKVQA 87.7%, the served model 87.0%. Apple10 GPUs (M5,
  * A19) only: returns -1 elsewhere, leaving float32. WHITTLE_VISION_PRECISION=f32 at open keeps float32. */
 int whittle_vision_set_bf16(whittle_vision *v, int on);
+/* Bounds on an image's resized area in pixels, in place of the vision file's (its min_pixels and max_pixels,
+ * 65,536 and 802,816 in Whittle's, the cap it was trained and evaluated at). smart_resize keeps each side a
+ * whole multiple of patch * merge (32 px) and the area within the bounds, so any value is valid; an image
+ * becomes up to max_pixels / (patch * merge)^2 tokens. 0 keeps that bound. Returns -1, the bounds unchanged,
+ * unless (patch * merge)^2 <= min <= max <= 16,777,216 (Qwen3.5's own processor's limit). */
+int whittle_vision_set_pixels(whittle_vision *v, int min_pixels, int max_pixels);
 
 #ifdef __cplusplus
 }
