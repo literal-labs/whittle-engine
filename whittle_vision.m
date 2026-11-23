@@ -1118,6 +1118,16 @@ const char *whittle_vision_backend(const whittle_vision *v) {
     return v->mtl ? (((__bridge WVMetal *)v->mtl)->bf16 ? "metal bf16" : "metal") : "cpu";
 }
 
+int whittle_vision_set_pixels(whittle_vision *v, int min_pixels, int max_pixels) {
+    whittle_image_cfg *ic = &v->img;
+    const int lo = min_pixels > 0 ? min_pixels : ic->min_pixels, hi = max_pixels > 0 ? max_pixels : ic->max_pixels;
+    const int f = ic->patch * ic->merge;
+    if (lo < f * f || lo > hi || hi > 16777216) return -1;
+    ic->min_pixels = lo;
+    ic->max_pixels = hi;
+    return 0;
+}
+
 int whittle_vision_set_bf16(whittle_vision *v, int on) {
     WVMetal *m = v->mtl ? (__bridge WVMetal *)v->mtl : nil;
     if (on && (!m || !m->mm)) return -1;

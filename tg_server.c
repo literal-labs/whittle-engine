@@ -28,6 +28,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -2997,6 +2998,20 @@ done:
     return NULL;
 }
 
+/* --image-max-pixels / --image-min-pixels: a whole number above 0, or an error (atoi would read "abc"
+ * as 0 and quietly keep the file's bound). The range against the file's bounds is checked later. */
+static int parse_pixels(const char *flag, const char *v, int *out) {
+    char *end = NULL;
+    errno = 0;
+    const long n = strtol(v, &end, 10);
+    if (errno || end == v || *end || n <= 0 || n > INT_MAX) {
+        fprintf(stderr, "%s %s: need a whole number of pixels above 0\n", flag, v);
+        return -1;
+    }
+    *out = (int)n;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -3004,6 +3019,7 @@ int main(int argc, char **argv) {
                 "          [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
                 "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
+                "          [--image-max-pixels N] [--image-min-pixels N]   (default: the vision file's, 802816 = 784 tokens)\n"
                 "          (--mtp-greedy and --mtp-sampled default to the GPU's best draft count: 2 on M4, M5 and A19 class GPUs, else 1)\n"
                 "          (a non-loopback --host requires --api-key)\n",
                 argv[0]);
@@ -3011,6 +3027,7 @@ int main(int argc, char **argv) {
     }
     signal(SIGPIPE, SIG_IGN);
     const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL, *vision_path = NULL, *vision_prec = NULL;
+    int img_max_px = 0, img_min_px = 0; /* --image-max-pixels / --image-min-pixels: 0 keeps the vision file's */
     int port = 8080, ctx = 32768, cpu = 0;
     server *sv = &g_srv;
     /* -1: the device's default (whittle_engine_mtp_default: 2 drafts from Apple9 GPUs on, 1 before) */
@@ -3038,6 +3055,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--config") && v) { config_path = v; i++; }
         else if (!strcmp(a, "--vision") && v) { vision_path = v; i++; }
         else if (!strcmp(a, "--vision-precision") && v) { vision_prec = v; i++; }
+        else if (!strcmp(a, "--image-max-pixels") && v) { if (parse_pixels(a, v, &img_max_px)) return 2; i++; }
+        else if (!strcmp(a, "--image-min-pixels") && v) { if (parse_pixels(a, v, &img_min_px)) return 2; i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && !sv->api_key) {
@@ -3096,7 +3115,20 @@ int main(int argc, char **argv) {
             fprintf(stderr, "--vision-precision bf16 needs an Apple10 GPU (M5, A19)\n");
             return 2;
         }
-        fprintf(stderr, "[tg_server] vision: %s (%s)\n", vision_path, whittle_vision_backend(g_vision));
+        if ((img_min_px || img_max_px) && whittle_vision_set_pixels(g_vision, img_min_px, img_max_px)) {
+            const whittle_image_cfg *ic0 = whittle_vision_image_cfg(g_vision);
+            fprintf(stderr, "--image-min-pixels / --image-max-pixels: need %d <= min <= max <= 16777216 (the file's: %d, %d)\n",
+                    ic0->patch * ic0->merge * ic0->patch * ic0->merge, ic0->min_pixels, ic0->max_pixels);
+            return 2;
+        }
+        const whittle_image_cfg *ic = whittle_vision_image_cfg(g_vision);
+        const int px_tok = ic->patch * ic->merge * ic->patch * ic->merge;
+        fprintf(stderr, "[tg_server] vision: %s (%s), images resized to %d-%d pixels, up to %d tokens%s\n", vision_path,
+                whittle_vision_backend(g_vision), ic->min_pixels, ic->max_pixels, ic->max_pixels / px_tok,
+                img_min_px || img_max_px ? " (set on the command line)" : "");
+    } else if ((img_min_px || img_max_px) && !vision_path) {
+        fprintf(stderr, "--image-min-pixels / --image-max-pixels need --vision\n");
+        return 2;
     }
     if (sv->m) {
         const int k = whittle_engine_mtp_default(sv->m) > 0 ? whittle_engine_mtp_default(sv->m) : 1;
