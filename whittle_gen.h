@@ -42,7 +42,24 @@ typedef struct {
     double t_prefill_s;
     double t_decode_s;
     double t_first_token_s; /* from the call to the first token emitted */
+    int32_t n_lookup_steps;    /* steps whose drafts came from prompt lookup */
+    int32_t n_lookup_drafted;  /* prompt-lookup drafts proposed */
+    int32_t n_lookup_accepted; /* prompt-lookup drafts accepted */
 } whittle_gen_stats;
+
+/* Prompt lookup: drafts taken from the context itself. When the last min_match tokens (of this
+ * call's prompt and what it has generated so far) occurred earlier, the tokens that followed that
+ * earlier occurrence, up to max_draft of them, are the step's drafts, verified in one trunk pass as
+ * MTP's are; a step with no such match drafts with the MTP head (or decodes plainly). As exact as
+ * MTP: greedy emits the greedy tokens, sampled is speculative sampling with the draft as certain.
+ * It pays on output that copies its input (editing code, quoting a document): a long match is
+ * mostly accepted, and one pass then advances up to max_draft + 1 tokens. min_match 0 = off. */
+typedef struct {
+    int32_t min_match; /* tokens that must match (8 is safe: shorter matches displace MTP's better drafts) */
+    int32_t max_draft; /* drafts a step at most (0 = 6, the fastest on an M5 and an iPhone 17 Pro; at most 15) */
+    const int32_t *context; /* optional: tokens already in the session before `prompt` (a server's cached prefix), */
+    int32_t n_context;      /* searched as well: a reply copies from the whole conversation, not only the new part */
+} whittle_lookup;
 
 /* Called per emitted token; return non-zero to stop. */
 typedef int (*whittle_token_cb)(int32_t token, void *user);
@@ -56,6 +73,12 @@ typedef int (*whittle_token_cb)(int32_t token, void *user);
 int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
                      const whittle_sampler *smp, int mtp_drafts, int max_new,
                      whittle_token_cb cb, void *user, whittle_gen_stats *stats);
+
+/* whittle_generate with prompt lookup (NULL or min_match 0: the same as whittle_generate). Needs a
+ * rollback depth above max(mtp_drafts, max_draft). */
+int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_prompt,
+                            const whittle_sampler *smp, int mtp_drafts, const whittle_lookup *lookup,
+                            int max_new, whittle_token_cb cb, void *user, whittle_gen_stats *stats);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,7 @@
 /* tg_cli — generate, time and dump with whittle_engine + whittle_gen from the command line.
  *
  *   tg_cli <model.whittlebin> -p "prompt" [-n 64] [--metal] [--mtp K] [--temp T] [--seed S] [--chat]
+ *          [--lookup M] [--lookup-draft K]   prompt lookup: draft from an M-token match in the context
  *   tg_cli <model.whittlebin> --ids 1,2,3 --dump logits.f32   every position's logits (vocab order)
  *   tg_cli <model.whittlebin> --ids 1,2,3 -n 16 --greedy-ids  greedy continuation printed as ids
  */
@@ -41,13 +42,14 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.whittlebin> [-p prompt | --ids a,b,c] [-n N] [--metal] [--mtp K]\n"
                         "       [--temp T] [--top-p P] [--top-k K] [--seed S] [--chat] [--no-think]\n"
-                        "       [--dump file.f32] [--greedy-ids] [--threads N] [--ctx N]\n", argv[0]);
+                        "       [--dump file.f32] [--greedy-ids] [--threads N] [--ctx N] [--lookup M] [--lookup-draft K]\n", argv[0]);
         return 2;
     }
     const char *path = argv[1], *prompt = NULL, *ids_s = NULL, *dump = NULL;
     unsigned long long seed0 = 1;
     const char *time_spec = NULL;
     int draws = 0, reps = 3, n_new = 32, metal = 0, mtp = 0, chat = 0, think = 1, greedy_ids = 0, threads = 0, ctx = 8192;
+    whittle_lookup lookup = {.min_match = 0, .max_draft = 6};
     whittle_sampler smp;
     whittle_sampler_greedy(&smp);
     for (int i = 2; i < argc; i++) {
@@ -58,6 +60,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-n") && v) { n_new = atoi(v); i++; }
         else if (!strcmp(a, "--metal")) metal = 1;
         else if (!strcmp(a, "--mtp") && v) { mtp = atoi(v); i++; }
+        else if (!strcmp(a, "--lookup") && v) { lookup.min_match = atoi(v); i++; }
+        else if (!strcmp(a, "--lookup-draft") && v) { lookup.max_draft = atoi(v); i++; }
         else if (!strcmp(a, "--temp") && v) { smp.temperature = (float)atof(v); i++; }
         else if (!strcmp(a, "--top-p") && v) { smp.top_p = (float)atof(v); i++; }
         else if (!strcmp(a, "--top-k") && v) { smp.top_k = atoi(v); i++; }
@@ -192,9 +196,10 @@ int main(int argc, char **argv) {
     /* Rollback depth: MTP's verify rolls back at most `mtp` positions, so the DeltaNet snapshot ring
      * needs mtp + 1 slots, not the library's 32 (each slot is the whole recurrent state, ~50 MB; a
      * deep ring cost ~0.5 GB a draft on iOS for nothing). WHITTLE_DELTANET_SNAP_CAP still overrides. */
+    const int drafts = lookup.min_match > 0 && lookup.max_draft > mtp ? lookup.max_draft : mtp; /* prompt lookup's too */
     whittle_session *s = getenv("WHITTLE_DELTANET_SNAP_CAP")
                              ? whittle_session_new(m, ctx)
-                             : whittle_session_new_rollback(m, ctx, (mtp > 1 ? mtp : 1) + 1);
+                             : whittle_session_new_rollback(m, ctx, (drafts > 1 ? drafts : 1) + 1);
     if (!s) { fprintf(stderr, "session alloc failed\n"); return 1; }
     if (dump) {
         const int V = whittle_engine_n_vocab(m);
@@ -222,7 +227,7 @@ int main(int argc, char **argv) {
             whittle_session_reset(s);
             smp.seed = seed0 + (unsigned long long)d;
             g_nout = 0;
-            if (whittle_generate(s, ids, n, &smp, mtp, n_new, on_token, NULL, &st)) { fprintf(stderr, "generate failed\n"); return 1; }
+            if (whittle_generate_lookup(s, ids, n, &smp, mtp, &lookup, n_new, on_token, NULL, &st)) { fprintf(stderr, "generate failed\n"); return 1; }
             acc += st.n_accepted;
             dr += st.n_drafted;
             printf("[");
@@ -234,7 +239,7 @@ int main(int argc, char **argv) {
     }
     g_print_text = !greedy_ids;
     whittle_gen_stats st;
-    const int grc = whittle_generate(s, ids, n, &smp, mtp, n_new, on_token, NULL, &st);
+    const int grc = whittle_generate_lookup(s, ids, n, &smp, mtp, &lookup, n_new, on_token, NULL, &st);
     if (grc) {
         fprintf(stderr, "generate failed (rc %d)\n", grc);
         return 1;
@@ -252,6 +257,10 @@ int main(int argc, char **argv) {
             st.n_prompt, st.t_prefill_s > 0 ? st.n_prompt / st.t_prefill_s : 0, st.n_generated,
             st.t_decode_s > 0 ? st.n_generated / st.t_decode_s : 0, st.t_first_token_s, st.n_steps,
             st.n_drafted, st.n_accepted, st.n_drafted ? 100.0 * st.n_accepted / st.n_drafted : 0.0);
+    if (lookup.min_match > 0)
+        fprintf(stderr, "[tg] lookup: %d of %d steps, drafts %d accepted %d (%.0f%%)\n", st.n_lookup_steps, st.n_steps,
+                st.n_lookup_drafted, st.n_lookup_accepted,
+                st.n_lookup_drafted ? 100.0 * st.n_lookup_accepted / st.n_lookup_drafted : 0.0);
     whittle_session_free(s);
     whittle_engine_free(m);
     return 0;
