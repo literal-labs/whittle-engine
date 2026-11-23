@@ -7,7 +7,9 @@ MTP_SETTINGS, sends the same greedy chat requests to both, and checks that:
   2. lookup fired on the copy prompt (timings.draft_n_lookup > 0) and its counts add up: lookup's
      drafts are part of draft_n, its accepted drafts part of draft_n_accepted;
   3. without --lookup the lookup counts are all zero;
-  4. a sampled request with lookup on completes with a non-empty reply.
+  4. a sampled request with lookup on completes with a non-empty reply;
+  5. with thinking on (a thinking call, then the answer's call), the answer can draft from the
+     thinking: lookup fires in the answer, and the reply is still identical without --lookup.
 
 Usage: tg_lookup_test.py <tg_server> <model.whittlebin> [port]   (default port 8127)
 Stdlib only. Exits non-zero on the first failure.
@@ -41,6 +43,9 @@ PROMPTS = {
     # Ordinary chat: few long matches, so MTP drafts most steps.
     "everyday": "Explain in four sentences why the sky is blue.",
 }
+# Thinking on: the answer repeats what the thinking wrote, which only the second call's context holds.
+THINK = (f"In your thinking, write out this whole function with `total` renamed to `size_sum`. Then answer "
+         f"with exactly that function in a Python code block and nothing else.\n\n```python\n{CODE}```")
 
 
 def post(body):
@@ -50,14 +55,17 @@ def post(body):
         return json.loads(r.read())
 
 
-def ask(prompt, temperature=0.0):
-    body = {"model": "m", "messages": [{"role": "user", "content": prompt}], "max_tokens": 160,
+def ask(prompt, temperature=0.0, thinking=False):
+    body = {"model": "m", "messages": [{"role": "user", "content": prompt}], "max_tokens": 700 if thinking else 160,
             "temperature": temperature, "stream": False, "cache_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": False}}
+            "chat_template_kwargs": {"enable_thinking": thinking}}
+    if thinking:
+        body["thinking_budget"] = 400
     if temperature > 0:
         body.update({"top_p": 0.95, "top_k": 20, "seed": 7})
     r = post(body)
-    return r["choices"][0]["message"]["content"] or "", r["timings"]
+    msg = r["choices"][0]["message"]
+    return (msg.get("reasoning_content") or "") + "\n---\n" + (msg["content"] or ""), r["timings"]
 
 
 def serve(mtp, lookup):
@@ -81,6 +89,7 @@ def run(mtp, lookup):
     p = serve(mtp, lookup)
     try:
         out = {name: ask(text) for name, text in PROMPTS.items()}
+        out["think"] = ask(THINK, thinking=True)
         sampled = ask(PROMPTS["copy"], temperature=1.0) if lookup else None
     finally:
         p.terminate()
@@ -92,7 +101,7 @@ def main():
     for mtp in MTP_SETTINGS:
         base, _ = run(mtp, lookup=False)
         look, sampled = run(mtp, lookup=True)
-        for name in PROMPTS:
+        for name in [*PROMPTS, "think"]:
             (a, ta), (b, tb) = base[name], look[name]
             if a != b:
                 sys.exit(f"FAIL mtp {mtp} {name}: replies differ with --lookup 8\n--- without\n{a}\n--- with\n{b}")
@@ -105,6 +114,8 @@ def main():
                 sys.exit(f"FAIL mtp 0 {name}: drafts other than lookup's at MTP 0: {tb}")
             print(f"ok   mtp {mtp} {name}: identical ({len(a)} chars); drafts {tb['draft_n_accepted']}/{tb['draft_n']}, "
                   f"lookup {tb['draft_n_lookup_accepted']}/{tb['draft_n_lookup']} in {tb['lookup_steps']} steps")
+        if look["think"][1]["draft_n_lookup"] == 0:
+            sys.exit(f"FAIL mtp {mtp}: lookup never fired with thinking on: {look['think'][1]}")
         if look["copy"][1]["draft_n_lookup"] == 0:
             sys.exit(f"FAIL mtp {mtp}: lookup never fired on the copy prompt: {look['copy'][1]}")
         if not sampled[0].strip():
