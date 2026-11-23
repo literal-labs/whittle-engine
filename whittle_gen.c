@@ -268,10 +268,13 @@ typedef struct {
     whittle_gen_stats *st;
     double t_call;
     int max_new;
+    int32_t *hist; /* prompt lookup: this call's prompt, then every token emitted */
+    int hist_n, hist_cap;
 } gen_ctx;
 
 /* Emit one token; 1 when generation must stop. */
 static int emit(gen_ctx *g, int32_t tok) {
+    if (g->hist && g->hist_n < g->hist_cap) g->hist[g->hist_n++] = tok;
     if (g->st->n_generated == 0) g->st->t_first_token_s = now_s() - g->t_call;
     g->st->n_generated++;
     int stop = g->cb ? g->cb(tok, g->user) : 0;
@@ -281,9 +284,32 @@ static int emit(gen_ctx *g, int32_t tok) {
     return stop;
 }
 
+/* Prompt lookup's drafts: when the last m tokens of h occurred earlier, up to k of the tokens that
+ * followed the latest such occurrence, into out. Returns how many (0: no match). */
+static int lookup_draft(const int32_t *h, int n, int m, int k, int32_t *out) {
+    if (n <= m) return 0;
+    const int32_t *suf = h + n - m;
+    for (int i = n - m - 1; i >= 0; i--) {
+        if (h[i] != suf[0] || memcmp(h + i, suf, (size_t)m * sizeof *h)) continue;
+        int c = 0; /* the tokens known after the occurrence, up to k, never an image's slot (negative) */
+        while (c < k && i + m + c < n && h[i + m + c] >= 0) {
+            out[c] = h[i + m + c];
+            c++;
+        }
+        if (c) return c;
+    }
+    return 0;
+}
+
 int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
                      const whittle_sampler *smp_in, int mtp_drafts, int max_new,
                      whittle_token_cb cb, void *user, whittle_gen_stats *stats) {
+    return whittle_generate_lookup(s, prompt, n_prompt, smp_in, mtp_drafts, NULL, max_new, cb, user, stats);
+}
+
+int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_prompt,
+                            const whittle_sampler *smp_in, int mtp_drafts, const whittle_lookup *lookup,
+                            int max_new, whittle_token_cb cb, void *user, whittle_gen_stats *stats) {
     whittle_engine *eng = whittle_session_engine(s);
     const int V = whittle_engine_n_vocab(eng);
     whittle_gen_stats local;
@@ -296,8 +322,19 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
     if (mtp_drafts > MTP_MAX) mtp_drafts = MTP_MAX;
     if (mtp_drafts > 0 && !whittle_engine_has_mtp(eng)) mtp_drafts = 0;
     if (n_prompt <= 0 || max_new <= 0) return -1;
+    const int lk_min = lookup && lookup->min_match > 0 ? lookup->min_match : 0;
+    int lk_max = lookup && lookup->max_draft > 0 ? lookup->max_draft : 6;
+    if (lk_max > MTP_MAX) lk_max = MTP_MAX;
 
-    gen_ctx g = {eng, &smp, cb, user, st, now_s(), max_new};
+    gen_ctx g = {eng, &smp, cb, user, st, now_s(), max_new, NULL, 0, 0};
+    if (lk_min) {
+        const int nc = lookup->context && lookup->n_context > 0 ? lookup->n_context : 0;
+        g.hist_cap = nc + n_prompt + max_new + 1;
+        if (!(g.hist = malloc((size_t)g.hist_cap * sizeof *g.hist))) return -3;
+        if (nc) memcpy(g.hist, lookup->context, (size_t)nc * sizeof *g.hist);
+        memcpy(g.hist + nc, prompt, (size_t)n_prompt * sizeof *prompt);
+        g.hist_n = nc + n_prompt;
+    }
     tg_seen seen = {calloc((size_t)V / 32 + 1, 4), NULL, 0, 0};
     const int n_draft = mtp_drafts ? whittle_engine_draft_vocab(eng, NULL, 0) : 0;
     int32_t *dids = mtp_drafts ? malloc((size_t)n_draft * sizeof *dids) : NULL;
@@ -329,7 +366,7 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
     t0 = now_s();
     if (emit(&g, x)) goto done;
 
-    if (mtp_drafts <= 0) {
+    if (mtp_drafts <= 0 && !lk_min) {
         /* Nothing below rolls back (the last token drawn is emitted, never fed), so the steps
          * store no DeltaNet snapshots. */
         whittle_session_set_decode_rollback(s, 0);
@@ -349,24 +386,40 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
     /* Speculative steps. Invariant at the top: x is emitted but not in the trunk, which ends at
      * position T - 1; dlg holds the first draft's logits (slot T - 1, with x as its token). */
     for (;;) {
-        const int k = mtp_drafts, T = whittle_session_pos(s);
+        const int T = whittle_session_pos(s);
         int32_t rows[MTP_MAX + 1];
         int added[MTP_MAX + 1];
         rows[0] = x;
+        /* Prompt lookup first: a match's continuation is drafted as certain (q = 1 on it). */
+        int k = lk_min ? lookup_draft(g.hist, g.hist_n, lk_min, lk_max, rows + 1) : 0;
+        const int from_lookup = k > 0;
         for (int j = 1; j <= k; j++) {
-            make_dist(dlg, n_draft, dids, &smp, &seen, &qd[j]);
-            rows[j] = dist_draw(&qd[j], &rng);
-            added[j] = !seen_has(&seen, rows[j]);
-            seen_add(&seen, rows[j]); /* the next draft is conditioned on this one */
-            if (j < k && (rc = whittle_session_mtp(s, 1, 0, &rows[j], 1, T + j - 1, dlg)))
-                goto out;
+            qd[j].n = 1;
+            qd[j].id[0] = rows[j];
+            qd[j].p[0] = 1.0f;
         }
-        for (int j = k; j >= 1; j--)
-            if (added[j]) seen_del(&seen, rows[j]);
+        if (!from_lookup) {
+            k = mtp_drafts > 0 ? mtp_drafts : 0;
+            for (int j = 1; j <= k; j++) {
+                make_dist(dlg, n_draft, dids, &smp, &seen, &qd[j]);
+                rows[j] = dist_draw(&qd[j], &rng);
+                added[j] = !seen_has(&seen, rows[j]);
+                seen_add(&seen, rows[j]); /* the next draft is conditioned on this one */
+                if (j < k && (rc = whittle_session_mtp(s, 1, 0, &rows[j], 1, T + j - 1, dlg)))
+                    goto out;
+            }
+            for (int j = k; j >= 1; j--)
+                if (added[j]) seen_del(&seen, rows[j]);
+        }
         /* Verify [x, d_1..d_k]: k + 1 trunk rows. */
         if ((rc = whittle_session_verify_logits(s, rows, k + 1, lg))) goto out;
         st->n_steps++;
-        st->n_drafted += k;
+        if (from_lookup) {
+            st->n_lookup_steps++;
+            st->n_lookup_drafted += k;
+        } else {
+            st->n_drafted += k;
+        }
         int a = 0; /* drafts accepted */
         int32_t next = 0;
         int stop = 0;
@@ -387,7 +440,8 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
             }
             seen_add(&seen, d);
             a++;
-            st->n_accepted++;
+            if (from_lookup) st->n_lookup_accepted++;
+            else st->n_accepted++;
             if ((stop = emit(&g, d))) break;
         }
         /* Keep x and the accepted drafts. */
@@ -400,7 +454,7 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
         int32_t nxt[MTP_MAX + 1];
         for (int j = 0; j < a; j++) nxt[j] = rows[j + 1];
         nxt[a] = next;
-        if ((rc = whittle_session_mtp(s, 0, 0, nxt, a + 1, T, dlg))) goto out;
+        if (mtp_drafts > 0 && (rc = whittle_session_mtp(s, 0, 0, nxt, a + 1, T, dlg))) goto out;
         x = next;
     }
 
@@ -414,5 +468,6 @@ out:
     free(dlg);
     free(pd);
     free(qd);
+    free(g.hist);
     return rc;
 }

@@ -1,7 +1,7 @@
 /* tg_server — an OpenAI-compatible HTTP server over whittle_engine.h + whittle_gen.h.
  *
  *   tg_server <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]
- *             [--mtp-greedy 1] [--mtp-sampled 1] [--name NAME] [--api-key KEY]
+ *             [--mtp-greedy 1] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
  *             [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]
  *
  * Security: no CORS headers unless --cors-origin names an origin; POST bodies must be
@@ -803,6 +803,7 @@ typedef struct {
     const char *api_key;
     int ctx;
     int mtp_greedy, mtp_sampled;
+    whittle_lookup lookup; /* prompt lookup (--lookup M): drafts from an M-token match in the context; 0 = off */
     int reasoning_separate;
     const char *cors_origin; /* NULL: no CORS headers (same-origin only, the bundled UI included) */
     char cors_host[256];     /* the origin's host, matched exactly against Host */
@@ -949,6 +950,8 @@ typedef struct {
     uint32_t line_hash[256];
     uint8_t line_count[256];
     size_t line_start;
+    const int32_t *prompt_ids; /* prompt lookup: the request's tokens (an image's are negative), */
+    int prompt_n, prompt_from; /* and how many of them the session held before the first call */
     int n_lines;
     int content_started;
     int in_fence; /* the answer is inside a ``` code block */
@@ -1655,12 +1658,22 @@ static int gen_call(gen_req *g, const int32_t *feed, int n, const whittle_sample
     whittle_gen_stats st;
     const int k = smp->temperature <= 0 ? sv->mtp_greedy : sv->mtp_sampled;
     if (max_new < 1) max_new = 1;
-    const int rc = whittle_generate(sv->s, feed, n, smp, k, max_new, on_token, g, &st);
+    /* Prompt lookup searches what the session holds too: the first call's feed is the prompt's tail after
+     * the cached prefix, a later call's (the answer after thinking, a tool result) follows the whole prompt. */
+    whittle_lookup lk = sv->lookup;
+    if (lk.min_match > 0 && g->prompt_ids) {
+        lk.context = g->prompt_ids;
+        lk.n_context = feed >= g->prompt_ids && feed < g->prompt_ids + g->prompt_n ? (int)(feed - g->prompt_ids) : g->prompt_n;
+    }
+    const int rc = whittle_generate_lookup(sv->s, feed, n, smp, k, &lk, max_new, on_token, g, &st);
     if (!acc->n_generated && st.n_generated) acc->t_first_token_s = acc->t_prefill_s + acc->t_decode_s + st.t_first_token_s;
     acc->n_prompt += st.n_prompt;
     acc->n_generated += st.n_generated;
     acc->n_drafted += st.n_drafted;
     acc->n_accepted += st.n_accepted;
+    acc->n_lookup_steps += st.n_lookup_steps;
+    acc->n_lookup_drafted += st.n_lookup_drafted;
+    acc->n_lookup_accepted += st.n_lookup_accepted;
     acc->n_steps += st.n_steps;
     acc->t_prefill_s += st.t_prefill_s;
     acc->t_decode_s += st.t_decode_s;
@@ -2263,6 +2276,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     char last_call[512] = "";
     sbuf py_code = {0}, py_out = {0}; /* the last python call: its code and what it printed */
     int32_t *feed = ids + (from > 0 ? from : 0);
+    g.prompt_ids = ids, g.prompt_n = n, g.prompt_from = from > 0 ? from : 0;
     int img_late = 0; /* an image the prefix did not take (one after the last turn's start): fail below */
     for (int i = from > 0 ? from : 0; i < n; i++) img_late |= ids[i] < 0;
     int nfeed = n - (from > 0 ? from : 0);
@@ -2421,10 +2435,11 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
 
     fprintf(stderr, "[tg_server] prefix cache: %d of %d prompt tokens reused (state load %.1f ms, prefix prefill %.0f ms)\n", pc_hit, n,
             t_load * 1e3, t_pre * 1e3);
-    fprintf(stderr, "[tg_server] %s %d prompt + %d generated tokens (%d thinking%s) in %.2fs (%.1f tok/s decode, ttft %.3fs, %d drafted / %d accepted)%s\n",
+    fprintf(stderr, "[tg_server] %s %d prompt + %d generated tokens (%d thinking%s) in %.2fs (%.1f tok/s decode, ttft %.3fs, %d drafted / %d accepted, of them lookup %d / %d in %d steps)%s\n",
             chat ? "chat" : "completion", n, stats.n_generated, g.n_think_total, rounds ? ", tools" : "", dt,
             stats.t_decode_s > 0 ? stats.n_generated / stats.t_decode_s : 0.0, stats.t_first_token_s,
-            stats.n_drafted, stats.n_accepted, g.client_gone ? " [client gone]" : "");
+            stats.n_drafted + stats.n_lookup_drafted, stats.n_accepted + stats.n_lookup_accepted, stats.n_lookup_drafted,
+            stats.n_lookup_accepted, stats.n_lookup_steps, g.client_gone ? " [client gone]" : "");
     pthread_mutex_lock(&sv->mu);
     {
         __typeof__(sv->st) *t = &sv->st;
@@ -2622,9 +2637,11 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
             sb_printf(&b, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
                           "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
                           "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"predicted_n\":%d,\"predicted_ms\":%.3f,"
-                          "\"draft_n\":%d,\"draft_n_accepted\":%d,\"ttft_ms\":%.3f%s}}",
+                          "\"draft_n\":%d,\"draft_n_accepted\":%d,"
+                          "\"draft_n_lookup\":%d,\"draft_n_lookup_accepted\":%d,\"lookup_steps\":%d,\"ttft_ms\":%.3f%s}}",
                       n, completion_tokens, n + completion_tokens, reasoning_tokens, n, stats.t_prefill_s * 1e3, completion_tokens,
-                      stats.t_decode_s * 1e3, stats.n_drafted, stats.n_accepted, stats.t_first_token_s * 1e3, dbg);
+                      stats.t_decode_s * 1e3, stats.n_drafted + stats.n_lookup_drafted, stats.n_accepted + stats.n_lookup_accepted,
+                      stats.n_lookup_drafted, stats.n_lookup_accepted, stats.n_lookup_steps, stats.t_first_token_s * 1e3, dbg);
             sse_send(&g, b.p);
         }
         sse_send(&g, "[DONE]");
@@ -2658,11 +2675,15 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         sb_printf(&b, ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
                       "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}", n, completion_tokens, n + completion_tokens,
                   reasoning_tokens);
-        /* llama.cpp's server timings, under its names, so one harness reads both servers */
+        /* llama.cpp's server timings, under its names, so one harness reads both servers: draft_n and
+         * draft_n_accepted count every draft (MTP's and prompt lookup's, as llama.cpp's count its n-gram
+         * drafts); draft_n_lookup, draft_n_lookup_accepted and lookup_steps are lookup's share. */
         sb_printf(&b, ",\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"predicted_n\":%d,\"predicted_ms\":%.3f,"
-                      "\"predicted_per_second\":%.3f,\"draft_n\":%d,\"draft_n_accepted\":%d,\"ttft_ms\":%.3f%s}}",
+                      "\"predicted_per_second\":%.3f,\"draft_n\":%d,\"draft_n_accepted\":%d,"
+                          "\"draft_n_lookup\":%d,\"draft_n_lookup_accepted\":%d,\"lookup_steps\":%d,\"ttft_ms\":%.3f%s}}",
                   n, stats.t_prefill_s * 1e3, completion_tokens, stats.t_decode_s * 1e3,
-                  stats.t_decode_s > 0 ? (completion_tokens - 1) / stats.t_decode_s : 0.0, stats.n_drafted, stats.n_accepted,
+                  stats.t_decode_s > 0 ? (completion_tokens - 1) / stats.t_decode_s : 0.0, stats.n_drafted + stats.n_lookup_drafted,
+                  stats.n_accepted + stats.n_lookup_accepted, stats.n_lookup_drafted, stats.n_lookup_accepted, stats.n_lookup_steps,
                   stats.t_first_token_s * 1e3, dbg);
         send_json(fd, 200, b.p);
         sb_free(&b);
@@ -2947,7 +2968,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
-                "          [--mtp-greedy 3] [--mtp-sampled 1] [--name NAME] [--api-key KEY]\n"
+                "          [--mtp-greedy 3] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
                 "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
                 "          (a non-loopback --host requires --api-key)\n",
@@ -2971,6 +2992,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--cpu")) cpu = 1;
         else if (!strcmp(a, "--mtp-greedy") && v) { sv->mtp_greedy = atoi(v); i++; }
         else if (!strcmp(a, "--mtp-sampled") && v) { sv->mtp_sampled = atoi(v); i++; }
+        else if (!strcmp(a, "--lookup") && v) { sv->lookup.min_match = atoi(v); i++; }
+        else if (!strcmp(a, "--lookup-draft") && v) { sv->lookup.max_draft = atoi(v); i++; }
         else if (!strcmp(a, "--name") && v) { name = v; i++; }
         else if (!strcmp(a, "--api-key") && v) { sv->api_key = v; i++; }
         else if (!strcmp(a, "--cors-origin") && v) { sv->cors_origin = v; i++; }
@@ -3074,6 +3097,10 @@ int main(int argc, char **argv) {
      * go through state save/load, not the ring. WHITTLE_DELTANET_SNAP_CAP still overrides. */
     {
         int depth = sv->mtp_greedy > sv->mtp_sampled ? sv->mtp_greedy : sv->mtp_sampled;
+        if (sv->lookup.min_match > 0) {  /* prompt lookup drafts up to max_draft (6 by default) */
+            const int lk = sv->lookup.max_draft > 0 ? sv->lookup.max_draft : 6;
+            if (lk > depth) depth = lk;
+        }
         depth = (depth > 1 ? depth : 1) + 1;
         sv->s = getenv("WHITTLE_DELTANET_SNAP_CAP") ? whittle_session_new(sv->m, ctx)
                                                     : whittle_session_new_rollback(sv->m, ctx, depth);
