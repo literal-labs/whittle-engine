@@ -17,7 +17,9 @@ What it runs, in order (--only picks a subset):
   token. Within this Mac, MTP 2 must give the same tokens as MTP off.
 - served (the headline): tg_server with MTP off, 1 and 2 drafts, 4 prompts x 3 samplers x 512
   tokens. Client-side decode tok/s and TTFT, and macmon all_power over each reply's decode
-  (tokens per joule).
+  (tokens per joule). With --lookup M, the same three again with prompt lookup on (tg_server
+  --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
+  parity then also checks that MTP 2 with lookup gives MTP off's tokens.
 - bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
   energy over a 1,024-token decode (--full adds the MLPerf pairs, 64k, 16k/32k TTFT and an
   8-bit KV cache).
@@ -178,17 +180,33 @@ def tg_cli(bin_dir, model, *args, env=None):
     return json.loads(p.stdout.strip().splitlines()[-1]), p.stderr
 
 
-def parity(bin_dir, model, out, env=None):
+def lookup_args(lookup):
+    """tg_cli's and tg_server's prompt-lookup flags for (M, K): [] when M is 0 (off)."""
+    m, k = lookup or (0, 0)
+    return (["--lookup", str(m)] + (["--lookup-draft", str(k)] if k else [])) if m else []
+
+
+def lookup_name(lookup):
+    m, k = lookup
+    return f"lookup {m}" + (f", drafts up to {k}" if k else "")
+
+
+def parity(bin_dir, model, out, env=None, lookup=None):
     res = {"generations": {}}
+    runs = [(k, []) for k in (0, 2)] + ([(2, lookup_args(lookup))] if lookup_args(lookup) else [])
     for name, prompt, think, n in PARITY:
-        for k in (0, 2):
-            args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192"]
+        for k, lk in runs:
+            args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192", *lk]
             if not think:
                 args.append("--no-think")
             r, err = tg_cli(bin_dir, model, *args, env=env)
             stat = next((l for l in err.splitlines() if l.startswith("[tg] prompt")), "")
-            res["generations"][f"{name}_mtp{k}"] = {"tokens": r["tokens"], "stats": stat}
-            log(f"parity {name} mtp {k}: {len(r['tokens'])} tokens; {stat[5:]}")
+            g = res["generations"][f"{name}_mtp{k}" + ("_lookup" if lk else "")] = {"tokens": r["tokens"], "stats": stat}
+            lstat = next((l for l in err.splitlines() if l.startswith("[tg] lookup")), "")
+            if lstat:
+                g["lookup"] = lstat
+            log(f"parity {name} mtp {k}{' + ' + lookup_name(lookup) if lk else ''}: {len(r['tokens'])} tokens; {stat[5:]}"
+                + (f"; {lstat[5:]}" if lstat else ""))
     dump = out / "logits.f32"
     r, _ = tg_cli(bin_dir, model, "-p", DUMP_TEXT, "--dump", str(dump), env=env)
     res["dump"] = {"sha256": sha256(dump), "argmax": r["ids"], "bytes": dump.stat().st_size}
@@ -208,6 +226,8 @@ def against(p, rp):
     agree = sum(x == y for x, y in zip(rd["argmax"], md["argmax"]))
     gens = {}
     for key, g in p["generations"].items():
+        if key not in rp["generations"]:  # a lookup generation: checked within this Mac (compare)
+            continue
         d = first_diff(rp["generations"][key]["tokens"], g["tokens"])
         gens[key] = "identical" if d is None else f"differs from token {d}"
     return {"logits": "bit-identical" if rd["sha256"] == md["sha256"] else "differ",
@@ -224,6 +244,9 @@ def compare(p, ref):
     for name, *_ in PARITY:
         d = first_diff(p["generations"][f"{name}_mtp0"]["tokens"], p["generations"][f"{name}_mtp2"]["tokens"])
         v["mtp_lossless"][name] = "identical" if d is None else f"differs from token {d}"
+        if f"{name}_mtp2_lookup" in p["generations"]:
+            d = first_diff(p["generations"][f"{name}_mtp0"]["tokens"], p["generations"][f"{name}_mtp2_lookup"]["tokens"])
+            v.setdefault("lookup_lossless", {})[name] = "identical" if d is None else f"differs from token {d}"
     if ref:
         v["vs_ref"] = {"ref_device": ref["machine"]["device"], "ref_engine": ref["engine"],
                        "default_path": against(p, ref["parity"])}
@@ -235,6 +258,8 @@ def compare(p, ref):
 def verdict(v):
     """One line for a tester: PASS, or FAIL and why. Against the reference, either path may match."""
     bad = [f"MTP 2 not lossless on '{k}' ({d})" for k, d in v["mtp_lossless"].items() if d != "identical"]
+    bad += [f"MTP 2 + lookup not lossless on '{k}' ({d})" for k, d in (v.get("lookup_lossless") or {}).items()
+            if d != "identical"]
     ref = v.get("vs_ref")
     if not ref:
         return ("FAIL: " + "; ".join(bad)) if bad else "PASS (within this Mac; no reference for this model)"
@@ -265,13 +290,22 @@ def bench_arms(ctx):
 
 
 def served_arms(ctx):
-    """name, family, model file, server command, MTP drafts, engine text."""
+    """name, family, model file, server command, MTP drafts, engine text, prompt lookup (M, K) or None.
+    With --lookup, each MTP setting runs a second time with prompt lookup on."""
     tg, eng = str(ctx["bin_dir"] / "tg_server"), ctx["engine"]
     m = str(ctx["model"])
-    arms = [] if not ctx["model"] else [(f"whittle_{'mtp%d' % k if k else 'plain'}", "whittle", ctx["model"],
-             [tg, m, "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k)], k,
-             f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else ""))
-            for k in (0, 1, 2)]
+    lk = ctx.get("lookup") if (ctx.get("lookup") or (0, 0))[0] else None
+    arms = []
+    for look in ([None, lk] if lk else [None]):
+        for k in (0, 1, 2):
+            if not ctx["model"]:
+                break
+            name = f"whittle_{'mtp%d' % k if k else 'plain'}" + (f"_lookup{look[0]}" if look else "")
+            text = (f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
+                    + ((" + " if k else ", ") + f"prompt {lookup_name(look)}" if look else ""))
+            arms.append((name, "whittle", ctx["model"],
+                         [tg, m, "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k), *lookup_args(look)],
+                         k, text, look))
     return [x for x in arms if x[1] in ctx["families"]]
 
 
@@ -349,6 +383,9 @@ def request(url, prompt, think, samp, power):
     n = (usage or {}).get("completion_tokens") or chunks
     out = {"ttft": first - t0, "tps": (n - 1) / (last - first) if last > first else None, "n": n,
            "drafts": (timings or {}).get("draft_n"), "accepted": (timings or {}).get("draft_n_accepted")}
+    if (timings or {}).get("draft_n_lookup") is not None:  # tg_server with --lookup: lookup's share of the drafts
+        out.update(lookup_drafts=timings["draft_n_lookup"], lookup_accepted=timings.get("draft_n_lookup_accepted"),
+                   lookup_steps=timings.get("lookup_steps"))
     w = [x[1] for x in power.window(first, last)] if power else []
     if w and out["tps"]:
         out["all_w"] = statistics.mean(w)
@@ -358,7 +395,7 @@ def request(url, prompt, think, samp, power):
 
 def served(arms, out, power, budget):
     res = {}
-    for name, fam, path, cmd, k, engine in arms:
+    for name, fam, path, cmd, k, engine, look in arms:
         ok, need = fits(path, budget)
         if not ok:
             res[name] = {"family": fam, "skipped": f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use "
@@ -397,15 +434,22 @@ def served(arms, out, power, budget):
                     runs.append(r)
                     pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok'] * 3.6:.3f} J/tok" if "all_w" in r else ""
                     log(f"served {name} {pname} {sname}: {r['tps']:.1f} tok/s, ttft {r['ttft']:.3f}s{pw}")
-            a = res[name] = {"family": fam, "mtp": k, "engine": engine, "runs": runs, "idle": base, "busy": busy or hot,
+            a = res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
+                             "runs": runs, "idle": base, "busy": busy or hot,
                              "tps": statistics.mean(r["tps"] for r in runs),
                              "ttft_s": statistics.median(r["ttft"] for r in runs)}
             e = [r for r in runs if "all_w" in r]
             if e:
                 a["all_w"] = statistics.mean(r["all_w"] for r in e)
                 a["mwh_per_tok"] = statistics.mean(r["mwh_per_tok"] for r in e)
-            if k:
+            if k or look:
                 a["accepted"] = f"{sum(r['accepted'] or 0 for r in runs)} of {sum(r['drafts'] or 0 for r in runs)}"
+            if look:
+                a["lookup_accepted"] = (f"{sum(r.get('lookup_accepted') or 0 for r in runs)} of "
+                                        f"{sum(r.get('lookup_drafts') or 0 for r in runs)} in "
+                                        f"{sum(r.get('lookup_steps') or 0 for r in runs)} steps")
+                a["by_prompt"] = {p: statistics.mean(r["tps"] for r in runs if r["prompt"] == p)
+                                  for p in dict.fromkeys(r["prompt"] for r in runs)}
         finally:
             srv.terminate()
             srv.wait()
@@ -439,6 +483,11 @@ def main(families=("whittle",), prog=None):
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--allow-battery", action="store_true", help="run on battery (numbers flagged)")
     ap.add_argument("--allow-low-power", action="store_true", help="run in Low Power Mode (no CSV rows)")
+    ap.add_argument("--lookup", type=int, default=0, metavar="M",
+                    help="also serve each MTP setting with prompt lookup on (tg_server --lookup M; 8 is the engine's "
+                         "recommended match), and check in parity that it keeps MTP off's tokens")
+    ap.add_argument("--lookup-draft", type=int, default=0, metavar="K",
+                    help="with --lookup: drafts a lookup step at most (tg_server --lookup-draft; default the engine's 6)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
@@ -494,7 +543,8 @@ def main(families=("whittle",), prog=None):
         res["engine"] = engine_rev(bin_dir)
         res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": model.stat().st_size}
         res["files"]["whittle"] = {"file": model.name, "gb": model.stat().st_size / 1e9}
-    ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families}
+    ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families,
+           "lookup": (a.lookup, a.lookup_draft)}
 
     def save():
         path.write_text(json.dumps(res, indent=1, default=str))
@@ -502,7 +552,7 @@ def main(families=("whittle",), prog=None):
     save()
     if model and "parity" in only:
         ref_path = HERE / "refs" / f"{res['model']['sha256'][:12]}.json"
-        res["parity"] = parity(bin_dir, model, out)
+        res["parity"] = parity(bin_dir, model, out, lookup=ctx["lookup"])
         if a.make_ref:
             log("the reference's fallback path (WHITTLE_TG_MM=0, as on an M1-M4) ...")
             res["parity_fallback"] = parity(bin_dir, model, out, env={"WHITTLE_TG_MM": "0"})
@@ -610,7 +660,9 @@ def summary(res):
         L += ["Runs: " + "; ".join(f"{r['script']} {r['when']} ({r['power']})" for r in res["runs"]) + ".", ""]
     v = res.get("parity_verdict")
     if v:
-        L.append(f"**Parity: {v.get('result') or verdict(v)}.** MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in v["mtp_lossless"].items()) + ".")
+        L.append(f"**Parity: {v.get('result') or verdict(v)}.** MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in v["mtp_lossless"].items()) + "."
+                 + (" MTP 2 + prompt lookup lossless: " + ", ".join(f"{k} {s}" for k, s in v["lookup_lossless"].items()) + "."
+                    if v.get("lookup_lossless") else ""))
         r = v["vs_ref"]
         paths = [p for p in ("default_path", "fallback_path") if r and r.get(p)]
         match = [p for p in paths if r[p]["logits"] == "bit-identical"
@@ -640,9 +692,23 @@ def summary(res):
                 continue
             tpj = f"{1 / (a['mwh_per_tok'] * 3.6):.2f}" if "mwh_per_tok" in a else "-"
             busy = " (BUSY: re-run)" if a.get("busy") else ""
+            acc = a.get("accepted", "") + (f" (lookup {a['lookup_accepted']})" if a.get("lookup_accepted") else "")
             L.append(f"| {name}{busy} | {a['tps']:.1f} | {a['ttft_s']:.2f} s | {a.get('all_w', float('nan')):.1f} | "
-                     f"{tpj} | {a.get('accepted', '')} |")
+                     f"{tpj} | {acc} |")
         L.append("")
+        look = [n for n, a in s.items() if a.get("lookup") and not a.get("skipped")]
+        if look:  # lookup pays on output that copies its input: each prompt's rate, without and with it
+            pnames = [p for p, *_ in PROMPTS]
+            L += ["Decode tok/s by prompt (mean over the samplers): prompt lookup drafts from the context, so it "
+                  "pays on the copy prompt and should cost the others nothing.", "",
+                  "| Arm | " + " | ".join(pnames) + " |", "|---|" + "---|" * len(pnames)]
+            for name, a in s.items():
+                if a.get("skipped") or not a.get("runs"):
+                    continue
+                bp = a.get("by_prompt") or {p: statistics.mean(r["tps"] for r in a["runs"] if r["prompt"] == p)
+                                            for p in pnames if any(r["prompt"] == p for r in a["runs"])}
+                L.append(f"| {name} | " + " | ".join(f"{bp[p]:.1f}" if p in bp else "-" for p in pnames) + " |")
+            L.append("")
         L.append("")
     b = res.get("bench") or {}
     if b.get("arms") or b.get("skipped"):
