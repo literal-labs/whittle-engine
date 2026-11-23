@@ -99,6 +99,38 @@ def engine_rev(bin_dir):
     return rev + ("+dirty" if dirty else "")
 
 
+def decode_bytes(path):
+    """Bytes of weights a decode step reads from a .whittlebin: every tensor but the embedding table (a token
+    reads one row of it), the MTP head (plain decode doesn't run it) and the tokenizer. The KV cache and the
+    DeltaNet state come on top, and grow with the context."""
+    with open(path, "rb") as f:
+        f.seek(8)  # WHITLBIN
+        n = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(n))
+    return sum(t["nbytes"] for t in header["tensors"]
+               if not t["name"].startswith(("token_embd.", "mtp.", "tokenizer.")))
+
+
+def read_bandwidth(bin_dir, model, mb=2048):
+    """The GPU's sustained read bandwidth, GB/s (tg_cli --time bw), or None."""
+    p = subprocess.run([str(Path(bin_dir).resolve() / "tg_cli"), str(model), "--time", f"bw:{mb}", "--reps", "5"],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(p.stdout.strip().splitlines()[-1])["gbps"]
+    except (IndexError, ValueError, KeyError):
+        return None
+
+
+def bandwidth_line(gbps, gb, tps):
+    """How close decode is to the memory's limit: tg128 x the weights a token reads, against the read bandwidth."""
+    eff = tps * gb
+    return (f"Decode reads {gb:.2f} GB of weights a token (the model file less its embedding table, of which a token "
+            f"reads one row, and the MTP head): tg128 at {tps:.1f} tok/s is {eff:.0f} GB/s, {100 * eff / gbps:.0f}% of "
+            f"this GPU's read bandwidth, {gbps:.0f} GB/s (tg_cli --time bw)"
+            + ("; above 100%, so the read bandwidth was measured while something else used the memory: re-run on an idle "
+               "device." if eff > gbps else "."))
+
+
 def sha256(path, bufsize=1 << 24):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -528,6 +560,10 @@ def main(families=("whittle",), prog=None):
                 b["meta"][name] = [fam, str(p), kind, suf, engine, ttft_set]
                 b["when"][name] = run["when"]
                 b["skipped"].pop(name, None)
+            if model and not a.smoke:  # the ceiling decode is held against, and the weights a token reads
+                b["read_gbps"] = read_bandwidth(bin_dir, model)
+                b["decode_gb"] = decode_bytes(model) / 1e9
+                log(f"read bandwidth {b['read_gbps']} GB/s; decode reads {b['decode_gb']:.3f} GB of weights a token")
         save()
     run["power_after"] = bs.power_source()
     save()
@@ -626,6 +662,9 @@ def summary(res):
         for name, why in (b.get("skipped") or {}).items():
             L.append(f"| {name} | {why} | | | | | |")
         L.append("")
+        tg = (b["arms"].get("whittle") or {}).get("tg128")
+        if b.get("read_gbps") and b.get("decode_gb") and tg:
+            L += [bandwidth_line(b["read_gbps"], b["decode_gb"], tg), ""]
         for name, x in b["arms"].items():
             if x.get("failed"):
                 L += [f"{name}: not measured: " + "; ".join(f"{k} ({v})" for k, v in x["failed"].items()) + ".", ""]

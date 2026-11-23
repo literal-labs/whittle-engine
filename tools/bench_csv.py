@@ -303,10 +303,11 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
     if "pp512" in b:
         t.append({**base(), "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "engine": engine,
                   "basis": "", "value": b["pp512"]["tps"], "source": f"{where}: tg_cli --time prompt:512{th(b['pp512'])}{par}"})
-    if "depth4096" in b:
-        t.append({**base(), "phase": "decode", "setting": "4k" + suf, "decoding": "plain", "sampler": "", "engine": engine,
-                  "basis": "", "value": b["depth4096"]["tps"],
-                  "source": f"{where}: tg_cli --time decode:4096:128{th(b['depth4096'])}{par}"})
+    for k in sorted((k for k in b if k.startswith("depth")), key=lambda k: int(k[5:])):  # 4k; 16k and 32k with --full
+        d = int(k[5:])
+        t.append({**base(), "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
+                  "sampler": "", "engine": engine, "basis": "", "value": b[k]["tps"],
+                  "source": f"{where}: tg_cli --time decode:{d}:128{th(b[k])}{par}"})
     for k, x in b.items():
         if k.startswith("ttft"):
             p = int(k[4:])

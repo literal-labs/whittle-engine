@@ -5041,3 +5041,59 @@ int whittle_metal_step(void *ctx_, void *sess_, int32_t token, int pos,
     if (token < 0 || token >= c->n_vocab) return 2;
     return wm_step_qwen(ctx, s, token, pos, want_logits, logits_out);
 }
+
+/* ---- The GPU's sustained read bandwidth (whittle_engine_read_bandwidth). A GPU-private buffer, filled once,
+ * read by a grid-stride loop of 16-byte loads, four in flight per thread (adjacent threads read adjacent
+ * addresses, so every pass is coalesced); each thread folds what it read into one word, so nothing is optimised away and the writes are
+ * negligible. Timed on the GPU's own clock (GPUStartTime/GPUEndTime), fastest of reps after a warm-up. */
+double wm_read_bandwidth(size_t bytes, int reps) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev || bytes < (1u << 20)) return -1;
+        bytes &= ~(size_t)15;
+        static NSString *const src =
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void wm_read(device const uint4 *a [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+             "                    constant ulong &n [[buffer(2)]], uint gid [[thread_position_in_grid]],\n"
+             "                    uint gsz [[threads_per_grid]]) {\n"
+             "    uint4 acc = 0;\n"
+             "    ulong i = gid;\n"
+             "    for (; i + 3 * (ulong)gsz < n; i += 4 * (ulong)gsz)\n"  /* four loads in flight per thread */
+             "        acc ^= a[i] ^ a[i + gsz] ^ a[i + 2 * (ulong)gsz] ^ a[i + 3 * (ulong)gsz];\n"
+             "    for (; i < n; i += gsz) acc ^= a[i];\n"
+             "    out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w;\n"
+             "}\n";
+        NSError *e = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&e];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"wm_read"];
+        id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+        id<MTLBuffer> a = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        const NSUInteger threads = 1u << 18, tg = 256;
+        id<MTLBuffer> out = [dev newBufferWithLength:threads * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!ps || !a || !out || !q) return -1;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl fillBuffer:a range:NSMakeRange(0, bytes) value:0x5a];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const uint64_t n = bytes / 16;
+        double best = 0;
+        for (int r = 0; r <= (reps > 0 ? reps : 1); r++) {
+            cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ps];
+            [enc setBuffer:a offset:0 atIndex:0];
+            [enc setBuffer:out offset:0 atIndex:1];
+            [enc setBytes:&n length:sizeof n atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const double s = cb.GPUEndTime - cb.GPUStartTime;
+            if (r > 0 && s > 0 && (best == 0 || s < best)) best = s; /* r 0 warms up */
+        }
+        return best > 0 ? (double)bytes / best / 1e9 : -1;
+    }
+}

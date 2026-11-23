@@ -172,6 +172,12 @@ int whittle_engine_piece_text(const whittle_engine *eng,
                            char *buf,
                            size_t cap);
 
+/* The GPU's sustained read bandwidth on this device, in GB/s: a streaming read of a `bytes`-long GPU buffer
+ * (far larger than any cache), timed on the GPU's clock, the fastest of `reps` after a warm-up. Decode reads
+ * every weight once a token, so tokens per second times the weights' bytes, against this, says how close a
+ * decode is to the memory's limit. -1 without Metal or if the buffer can't be allocated. */
+double whittle_engine_read_bandwidth(size_t bytes, int reps);
+
 #ifdef __cplusplus
 }
 #endif
