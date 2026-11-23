@@ -91,6 +91,8 @@ int main(int argc, char **argv) {
          *   --time decode:D:N   prefill D random tokens, then N decode steps, each feeding the greedy
          *                       token; prints the decode seconds (fastest of --reps)
          *   --time prompt:P     P random tokens through to the first token's logits (TTFT); fastest
+         *   --time prefill:D:P  prefill D random tokens (untimed), then P more through to the first
+         *                       token's logits: llama-bench's pp P at depth D (-p P -n 0 -d D); fastest
          * Random ids are fixed by --seed0; each repetition starts from an empty session. */
         char kind[16] = {0};
         int a1 = 0, a2 = 0;
@@ -99,9 +101,10 @@ int main(int argc, char **argv) {
         whittle_session *ts = whittle_session_new(m, need > ctx ? need : ctx);
         if (!ts) { fprintf(stderr, "session alloc failed\n"); return 1; }
         const int V = whittle_engine_n_vocab(m);
-        int32_t *rnd = malloc(sizeof(int32_t) * (size_t)(a1 + 1));
+        const int n_rnd = a1 + (!strcmp(kind, "prefill") && a2 > 0 ? a2 : 0);
+        int32_t *rnd = malloc(sizeof(int32_t) * (size_t)(n_rnd + 1));
         unsigned long long x = seed0 * 0x9E3779B97F4A7C15ull + 1;
-        for (int i = 0; i < a1; i++) { x = x * 6364136223846793005ull + 1442695040888963407ull; rnd[i] = (int32_t)((x >> 33) % 150000u) + 1000; }
+        for (int i = 0; i < n_rnd; i++) { x = x * 6364136223846793005ull + 1442695040888963407ull; rnd[i] = (int32_t)((x >> 33) % 150000u) + 1000; }
         float *lg = malloc(sizeof(float) * (size_t)V);
         double best = 1e30;
         for (int r = 0; r < (strcmp(kind, "decodeslope") ? reps : 1); r++) {
@@ -146,6 +149,16 @@ int main(int argc, char **argv) {
                     if (tt[1] < fast[1]) fast[1] = tt[1];
                 }
                 best = (256 - 64) / (fast[1] - fast[0]); /* reported as a rate (tok/s) for this kind */
+            } else if (!strcmp(kind, "prefill")) {
+                /* as a prompt is evaluated: no snapshots; the depth untimed, then a2 tokens timed */
+                whittle_session_set_prompt_rollback(ts, 0);
+                if (a1 > 0 && whittle_session_eval(ts, rnd, a1, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
+                struct timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                if (whittle_session_eval(ts, rnd + a1, a2, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                const double t = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+                if (t < best) best = t;
             } else if (!strcmp(kind, "prompt")) {
                 /* as whittle_generate (and so the server) evaluates a prompt: no snapshots */
                 whittle_session_set_prompt_rollback(ts, 0);
