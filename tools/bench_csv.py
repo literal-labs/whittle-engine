@@ -231,13 +231,17 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             continue
         used.add(a.get("when"))
         k = a["mtp"]
-        setting = SERVED_SET + (f", {drafts(k)}" if k else "")
+        lk = a.get("lookup")  # [M, K] for a prompt-lookup arm (tg_device_bench.py --lookup)
+        lk_text = (f"lookup {lk[0]}" + (f", drafts up to {lk[1]}" if lk[1] else "")) if lk else ""
+        setting = SERVED_SET + (f", {drafts(k)}" if k else "") + ((" + " if k else ", ") + lk_text if lk else "")
         src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server (OpenAI-compatible), streamed chat requests, "
                f"4 prompts x greedy/T 0.6/T 1.0, 512 output tokens with end of sequence ignored, decode = (tokens - 1) "
                f"over first to last token, mean of {len(a['runs'])}; {name}"
-               + (f", {a['accepted']} drafts accepted" if k else "") + par)
-        dec = "speculative" if k else "plain"
-        engine = a.get("engine") or f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", {drafts(k)}" if k else "")
+               + (f", {a['accepted']} drafts accepted" if k or lk else "")
+               + (f" (prompt lookup's {a['lookup_accepted']})" if a.get("lookup_accepted") else "") + par)
+        dec = "speculative" if k or lk else "plain"
+        engine = a.get("engine") or (f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", {drafts(k)}" if k else "")
+                                     + (f", prompt {lk_text}" if lk else ""))
         rows["throughput"].append({**base(), "phase": "decode", "setting": setting, "decoding": dec, "sampler": "",
                                    "engine": engine, "basis": "", "value": a["tps"], "source": src})
         if "mwh_per_tok" in a:

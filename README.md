@@ -296,7 +296,10 @@ macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the
 GPU takes to cool below 50 C before each measurement (13 minutes on an idle M5 MacBook Pro, about 3 hours
 on a MacBook Air, which has no fan); `--full` adds
-the 8-bit KV cache and longer contexts. `--smoke --allow-battery` runs every step briefly, to check the tool
+the 8-bit KV cache and longer contexts. `--lookup 8` also serves each MTP setting with prompt lookup on
+(`tg_server --lookup 8`, `--lookup-draft K` to change its draft length), beside the plain arms, with each
+prompt's rate (lookup pays on the copy prompt) and lookup's own accepted drafts, and parity then checks that
+MTP 2 with lookup keeps MTP off's tokens. `--smoke --allow-battery` runs every step briefly, to check the tool
 itself rather than to measure. Running it again into the same folder (after plugging in, say) adds to it,
 and the CSVs keep each measurement whose own run was on mains.
 
