@@ -130,6 +130,30 @@ when it brings none, and a thinking budget picked from the kind of request (`"re
 the server beside another, set them, per request (`"system_prompt": ""`, `"reasoning_effort":
 "medium"`) or for the whole server (`--config file.json`). `GET /v1/config` lists every default.
 
+A request sets thinking with `reasoning_effort` (`off`, `low`, `medium`, `high`, `max`, `auto`;
+`none` and `minimal` turn it off, and `xhigh` is `max`, no limit) or with a budget in tokens,
+`thinking_budget` or `thinking_budget_tokens` (the same field under the name other runtimes use; `0`
+turns thinking off). The budget wins over the effort, and a request giving the two budget fields
+different values is refused. Several system messages at the start of a conversation are joined into
+one, in order, separated by a blank line (Hugging Face's Qwen template refuses them). A system message
+anywhere else is still refused.
+
+### Sampling
+
+Whittle 9B samples as its parent's model card says, in every runtime. Greedy decoding in thinking mode
+loops: in a runtime whose default is greedy (`mlx-lm`), set these yourself.
+
+| Mode | temperature | top_p | top_k | min_p | presence penalty |
+|---|---|---|---|---|---|
+| Thinking: every eval we report, the GGUF's and the MLX folder's defaults | 1.0 | 0.95 | 20 | 0 | 1.5 |
+| Thinking off | 0.7 | 0.8 | 20 | 0 | 1.5 |
+| `tg_server`, its thinking | 1.0 | 0.95 | 20 | 0 | 1.5 |
+| `tg_server`, its answer after thinking | 0.3 | 0.8 | 20 | 0.05 | 0.5 |
+
+`tg_server` samples a reply's thinking and its answer apart, and guards both against loops (a
+restarted think, a line or a passage repeated). A presence penalty cannot be stored in a GGUF, so
+llama.cpp users pass it themselves (`--presence-penalty 1.5`).
+
 To check the server and the UI against a running `tg_server`. They need, beyond the build:
 `pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2, which its chat
 template needs) for the first, and Node 22 or newer (`brew install node`) with Google Chrome for the

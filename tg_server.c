@@ -583,6 +583,27 @@ static char *system_text(char *c) {
 /* The checkpoint's chat_template.jinja, text only. `sys_extra` (or NULL) is appended to the system
  * message (one is made if there is none): the server's own instructions, e.g. for its tools.
  * Returns 0 or -1 with err. */
+/* The leading system messages, joined by a blank line: a client that splits its instructions over
+ * several (a persona, then a policy) gets them as the one system turn Qwen's template has. *n is
+ * how many there were; *rc is set as content_trim sets it. */
+static char *leading_system(const tg_json *messages, int *n, char *err, size_t errn, int *rc) {
+    sbuf b = {0};
+    int k = 0;
+    for (; k < messages->n; k++) {
+        const tg_json *m = messages->kids[k];
+        const char *r = jstr(m, "role");
+        if (!r || strcmp(r, "system")) break;
+        char *c = content_trim(m, err, errn, rc, NULL);
+        if (*rc) { free(c); sb_free(&b); *n = k; return strdup(""); }
+        if (*c) { if (b.n) sb_puts(&b, "\n\n"); sb_puts(&b, c); }
+        free(c);
+    }
+    *n = k;
+    char *out = strdup(b.p ? b.p : "");
+    sb_free(&b);
+    return out;
+}
+
 static int render_chat(const tg_json *messages, const tg_json *tools, int add_generation_prompt,
                        int enable_thinking, const char *sys_extra, sbuf *out, char *err, size_t errn,
                        req_images *imgs) {
@@ -591,15 +612,19 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         snprintf(err, errn, "No messages provided.");
         return -1;
     }
-    if (messages->kids[0] && jstr(messages->kids[0], "role") && !strcmp(jstr(messages->kids[0], "role"), "system") &&
-        has_image_part(tg_json_get(messages->kids[0], "content"))) {
-        snprintf(err, errn, "System message cannot contain images.");
-        return -1;
+    for (int i = 0; i < messages->n; i++) {
+        const char *r = jstr(messages->kids[i], "role");
+        if (!r || strcmp(r, "system")) break;
+        if (has_image_part(tg_json_get(messages->kids[i], "content"))) {
+            snprintf(err, errn, "System message cannot contain images.");
+            return -1;
+        }
     }
     const int nm = messages->n;
-    int rc = 0;
-    const tg_json *m0 = messages->kids[0];
-    const char *r0 = jstr(m0, "role");
+    int rc = 0, nsys = 0;
+    char *sys = leading_system(messages, &nsys, err, errn, &rc);
+    if (rc) { free(sys); return -1; }
+    const char *r0 = nsys ? "system" : NULL;
     if (tools && tools->type == TG_JS_ARR && tools->n > 0) {
         sb_puts(out, "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
         for (int i = 0; i < tools->n; i++) {
@@ -608,25 +633,22 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         }
         sb_puts(out, "\n</tools>");
         sb_puts(out, TOOLS_INSTRUCTIONS);
-        if (r0 && !strcmp(r0, "system")) {
-            char *c = content_trim(m0, err, errn, &rc, NULL);
-            if (rc) { free(c); return -1; }
-            c = system_text(c);
+        if (r0) {
+            char *c = system_text(strdup(sys));
             if (*c) { sb_puts(out, "\n\n"); sb_puts(out, c); }
             free(c);
         }
         if (sys_extra && *sys_extra) { char *x = system_text(strdup(sys_extra)); sb_puts(out, "\n\n"); sb_puts(out, x); free(x); }
         sb_puts(out, "<|im_end|>\n");
-    } else if ((r0 && !strcmp(r0, "system")) || (sys_extra && *sys_extra)) {
-        char *c = r0 && !strcmp(r0, "system") ? content_trim(m0, err, errn, &rc, NULL) : strdup("");
-        if (rc) { free(c); return -1; }
-        c = system_text(c);
+    } else if (r0 || (sys_extra && *sys_extra)) {
+        char *c = system_text(strdup(r0 ? sys : ""));
         sb_puts(out, "<|im_start|>system\n");
         sb_puts(out, c);
         if (sys_extra && *sys_extra) { char *x = system_text(strdup(sys_extra)); sb_puts(out, *c ? "\n\n" : ""); sb_puts(out, x); free(x); }
         sb_puts(out, "<|im_end|>\n");
         free(c);
     }
+    free(sys);
     /* the last user message that is not a wrapped tool response */
     int multi_step_tool = 1, last_query = nm - 1;
     for (int i = nm - 1; i >= 0; i--) {
@@ -650,7 +672,7 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
         char *content = content_trim(m, err, errn, &rc, imgs);
         if (rc) { free(content); return -1; }
         if (!strcmp(role, "system")) {
-            if (i != 0) { free(content); snprintf(err, errn, "System message must be at the beginning."); return -1; }
+            if (i >= nsys) { free(content); snprintf(err, errn, "System message must be at the beginning."); return -1; }
         } else if (!strcmp(role, "user")) {
             sb_printf(out, "<|im_start|>user\n%s<|im_end|>\n", content);
         } else if (!strcmp(role, "assistant")) {
@@ -1905,13 +1927,28 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         effort = auto_effort = pick ? pick : "low";
     }
     if (effort) {
+        /* OpenAI's "xhigh" is this server's "max" (no limit) unless the efforts map names it */
+        if (!strcmp(effort, "xhigh") && !tg_json_get(efforts, "xhigh")) effort = "max";
         const tg_json *e = tg_json_get(efforts, effort);
         if (!e && (!strcmp(effort, "none") || !strcmp(effort, "minimal"))) budget = 0;
         else if (!e || e->type != TG_JS_NUM) { send_error(fd, 400, "unknown reasoning_effort", "invalid_request_error"); return; }
         else budget = (int)e->num;
         thinking = budget != 0;
     }
-    if (jhas_num(req, "thinking_budget", &d)) { budget = (int)d; thinking = budget != 0; }
+    /* thinking_budget_tokens is the same budget under the name other runtimes use for it; a request
+     * giving both with different values is refused rather than one of them silently winning */
+    double d2;
+    const int has_tb = jhas_num(req, "thinking_budget", &d), has_tbt = jhas_num(req, "thinking_budget_tokens", &d2);
+    if (has_tb && has_tbt && d != d2) {
+        send_error(fd, 400, "thinking_budget and thinking_budget_tokens disagree", "invalid_request_error");
+        return;
+    }
+    if (has_tbt) d = d2;
+    if (has_tb || has_tbt) { budget = (int)d; thinking = budget != 0; }
+    if (tg_json_get(req, "thinking_budget_tokens") && !has_tbt) {
+        send_error(fd, 400, "thinking_budget_tokens must be a number", "invalid_request_error");
+        return;
+    }
     /* built-in tools: run by the server's own loop; the client's tools pass through as before */
     const tg_json *bt = opt(sv, req, "builtin_tools");
     sbuf tools_json = {0};
