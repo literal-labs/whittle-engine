@@ -126,9 +126,12 @@ def llama_settings(d):
     if missing:
         sys.exit(f"--llama-ios {d}: no lib{missing[0]}.a (ios/iphone_setup.sh --with-llama-cpp builds it)")
     libs = " ".join(f"-l{n}" for n in LLAMA_LIBS)
+    # These replace project.yml's settings, so they repeat them: the image decoders the vision code links
+    # (build/deps/ios, -ljpeg -lpng16 -lz) as well as the engine.
     return ["GCC_PREPROCESSOR_DEFINITIONS=WHITTLE_LLAMA_BENCH=1",
-            "LIBRARY_SEARCH_PATHS=" + " ".join([str(REPO / "build/ios"), *dirs]),
-            f"OTHER_LDFLAGS=-lwhittle_engine -lm {libs} -lc++ -framework Accelerate -framework Metal -framework Foundation"]
+            "LIBRARY_SEARCH_PATHS=" + " ".join([str(REPO / "build/ios"), str(REPO / "build/deps/ios/lib"), *dirs]),
+            f"OTHER_LDFLAGS=-lwhittle_engine -ljpeg -lpng16 -lz -lm {libs} -lc++ -framework Accelerate -framework Metal "
+            "-framework Foundation"]
 
 
 def build(dev, llama_ios=None):
@@ -698,7 +701,8 @@ def summary(res):
     lb = (res.get("llama") or {}).get("bench")
     if lb:
         ll = res["llama"]
-        L += [f"## The same model on llama.cpp ({ll['file']}, whittle-llama.cpp {ll.get('fork', '?')}, llama-bench -fa 1, "
+        what = "The same model" if bench_csv.gguf_label(ll)[1] == "WTG" else f"{ll.get('name') or ll['file']} {ll.get('quant', '')}"
+        L += [f"## {what} on llama.cpp ({ll['file']}, whittle-llama.cpp {ll.get('fork', '?')}, llama-bench -fa 1, "
               "one rep each)", "", "| Measure | Whittle engine | llama.cpp |", "|---|---|---|"]
 
         def cell(x, unit):
@@ -738,6 +742,8 @@ def main():
                                         "into the app (ios/iphone_setup.sh --with-llama-cpp makes it)")
     ap.add_argument("--gguf", help="llama: the Mac's copy of the model as a GGUF, on the phone (or pushed with "
                                    "--push-model) as Documents/model.gguf")
+    ap.add_argument("--gguf-model-id", help="llama: the GGUF's model column in the CSVs (default: from its general.name, "
+                                            "e.g. qwen35-9b for Qwen3.5-9B, bonsai2-ternary-9b for Ternary-Bonsai-2-9B)")
     ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB)")
     ap.add_argument("--vision", help="memory: the Mac's copy of the vision whittlebin, copied to the phone as "
                                      "Documents/vision/vision.whittlebin with --push-model")
@@ -822,7 +828,13 @@ def main():
             sys.exit("llama needs --gguf (the model as a GGUF, made by whittle-llama.cpp's convert_whittlebin_to_gguf.py)")
         g = Path(a.gguf).expanduser()
         rev = HERE / "build" / "llama_rev.txt"
-        res["llama"] = {"file": g.name, "sha256": db.sha256(g), "bytes": g.stat().st_size,
+        meta = bench_csv.gguf_meta(g)  # the GGUF's own model and quant, so its rows aren't labelled Whittle
+        mid = a.gguf_model_id or bench_csv.gguf_model_id(meta.get("name"))
+        if not mid:
+            sys.exit(f"{g.name} is {meta.get('name') or 'unnamed'} ({meta.get('quant', '?')}): pass --gguf-model-id, "
+                     "its model column in the CSVs")
+        log(f"llama: {g.name}, {meta.get('name')} {meta.get('quant')}, model {mid}")
+        res["llama"] = {"file": g.name, "sha256": db.sha256(g), "bytes": g.stat().st_size, **meta, "model_id": mid,
                         "fork": rev.read_text().strip() if rev.exists() else "unknown", "bench": llama(ph)}
         save()
     missing = 0

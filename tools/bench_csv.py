@@ -27,11 +27,75 @@ import getpass
 import csv
 import json
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 MODEL_ID = "whittle-ternary-9b"
+# A GGUF's model, from its general.name: the model column of its rows. Anything else needs its ID given.
+GGUF_MODEL_IDS = ((r"^whittle\b", "whittle-ternary-9b"), (r"^qwen3\.?5-9b$", "qwen35-9b"),
+                  (r"^ternary-bonsai-2-9b$", "bonsai2-ternary-9b"))
+# general.file_type: llama.cpp's llama_ftype (whittle-llama.cpp adds WTG = 96), and PrismML's fork's own numbers
+GGUF_FTYPE = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S",
+              12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K",
+              19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL",
+              26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0",
+              37: "TQ2_0", 38: "MXFP4_MOE", 39: "NVFP4", 40: "Q1_0", 41: "Q2_0", 42: "F8_E4M3", 96: "WTG",
+              141: "PQ2_0", 143: "PTQ1_0"}
+
+
+def gguf_meta(path):
+    """A GGUF's general.name and general.file_type, read from its header ({} if it isn't a GGUF)."""
+    want, out = ("general.name", "general.file_type"), {}
+    size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            return {}
+        u32 = lambda: struct.unpack("<I", f.read(4))[0]  # noqa: E731
+        u64 = lambda: struct.unpack("<Q", f.read(8))[0]  # noqa: E731
+        u32(), u64()
+        for _ in range(u64()):
+            key = f.read(u64()).decode("utf-8", "replace")
+            t = u32()
+            if t == 8:
+                v = f.read(u64()).decode("utf-8", "replace")
+            elif t == 9:  # an array: skipped
+                et, n = u32(), u64()
+                for _ in range(n) if et == 8 else ():
+                    f.seek(u64(), 1)
+                if et != 8:
+                    f.seek(size[et] * n, 1)
+                v = None
+            else:
+                v = struct.unpack(fmt[t], f.read(size[t]))[0]
+            if key in want:
+                out[key.split(".")[1]] = v
+                if len(out) == len(want):
+                    break
+    if "file_type" in out:
+        out["quant"] = GGUF_FTYPE.get(out["file_type"], f"file type {out['file_type']}")
+    return out
+
+
+def gguf_model_id(name):
+    """The model column for a GGUF's general.name, or None when it isn't a model we know."""
+    for pat, mid in GGUF_MODEL_IDS:
+        if re.search(pat, (name or "").strip(), re.I):
+            return mid
+    return None
+
+
+def gguf_label(ll):
+    """(model, quant) of a run's GGUF, from what the run recorded; a run from before it did is taken to be
+    Whittle's GGUF, as those runs were."""
+    quant = ll.get("quant")
+    if not quant:  # older runs: the file name's quant, else Whittle's own type
+        m = re.search(r"(?i)(?:^|[-_.])(BF16|F16|F32|Q\d_K_[SML]|Q\d_K|Q\d_\d|IQ\d_\w+|P?T?Q\d_\d|WTG)(?=[-_.]|$)",
+                      Path(ll.get("file", "")).stem)
+        quant = m.group(1).upper() if m else "WTG"
+    return ll.get("model_id") or (MODEL_ID if quant == "WTG" else None), quant
 COLS = {
     "throughput": "device,phase,setting,model,decoding,sampler,engine,basis,value,source,at,by",
     "ttft": "device,prompt,model,setting,engine,value,source,at,by",
@@ -208,7 +272,7 @@ def job_footprint(folder, label):
     return None
 
 
-def ios_rows(res, by, folder, model_id=MODEL_ID):
+def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
     ph, eng, at = res["phone"], res["engine"], res["date"]
     dev = ph["device"] or "iPhone"
     gb = lambda v: v / 2**30  # noqa: E731
@@ -289,27 +353,33 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     ll = res.get("llama") or {}
     lb = ll.get("bench") or {}
     if lb:
-        # the same model as a GGUF on whittle-llama.cpp, from the same app: settings say llama.cpp, as on the Mac
-        leng = (f"whittle-llama.cpp {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), WTG GGUF, Metal, "
+        # The GGUF on whittle-llama.cpp, from the same app. Its own model and quant: Whittle's GGUF says llama.cpp in
+        # the setting, as on the Mac; another model's says its quant, unless it is the 16-bit baseline.
+        lmodel, quant = gguf_label(ll)
+        lmodel = gguf_model_id or lmodel
+        if not lmodel:
+            sys.exit(f"{ll['file']} ({ll.get('name') or 'no general.name'}): which model is it? Pass --gguf-model-id")
+        lsuf = ", llama.cpp" if quant == "WTG" else ("" if quant == "BF16" else f", {quant}")
+        leng = (f"whittle-llama.cpp {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), {quant} GGUF, Metal, "
                 "flash attention, f16 KV cache")
         lsrc = (f"{where}: {ll['file']} (sha256 {ll['sha256'][:12]}) through llama-bench -ngl 99 -fa 1 -r 1 in the same app")
-        lbase = {**base(), "engine": leng}
+        lbase = {**base(), "model": lmodel, "engine": leng}
         for k, setting, phase, how in (("tg128", "tg128", "decode", "-p 0 -n 128"), ("pp512", "pp512", "prefill", "-p 512 -n 0"),
                                        ("depth4096", "4k", "decode", "-p 0 -n 128 -d 4096")):
             if k in lb:
-                t.append({**lbase, "phase": phase, "setting": setting + ", llama.cpp" + suf,
+                t.append({**lbase, "phase": phase, "setting": setting + lsuf + suf,
                           "decoding": "plain" if phase == "decode" else "", "sampler": "", "basis": "", "value": lb[k]["tps"],
                           "source": f"{lsrc}, {how}{th(lb[k])}"})
         for k, x in lb.items():
             if k.startswith("ttft"):
                 p_ = int(k[4:])
-                rows["ttft"].append({**lbase, "prompt": p_, "setting": "llama.cpp" + suf, "value": x["s"] * 1000,
+                rows["ttft"].append({**lbase, "prompt": p_, "setting": lsuf[2:] + suf, "value": x["s"] * 1000,
                                      "source": f"{lsrc}, -p {p_} -n 0{th(x)}"})
         for k, ctx, how in (("tg128", "New chat", "-p 0 -n 128"), ("depth4096", "4k", "-p 0 -n 128 -d 4096")):
             fp = (lb.get(k) or {}).get("footprint")
             if not fp:
                 continue
-            m_ = {"device": dev, "context": ctx + ", llama.cpp" + suf, "model": model_id, "engine": leng, "at": at, "by": by}
+            m_ = {"device": dev, "context": ctx + lsuf + suf, "model": lmodel, "engine": leng, "at": at, "by": by}
             rows["memory"].append({**m_, "part": "file", "value": ll["bytes"] / 1e9,
                                    "source": f"{ll['file']}, {ll['bytes']:,} bytes, mapped and read in place by the GPU, "
                                              f"on the {dev} ({spec})"})
@@ -319,7 +389,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID):
     el = (res.get("energy") or {}).get("llama")
     if lb and el and "missing" not in el:
         e = res["energy"]
-        rows["energy"].append({**base(), "engine": leng, "setting": f"New chat, {e['tokens']:,}-token decode, llama.cpp" + suf,
+        rows["energy"].append({**base(), "model": lmodel, "engine": leng, "setting": f"New chat, {e['tokens']:,}-token decode" + lsuf + suf,
                                "decoding": "plain", "sampler": "", "basis": "", "value": el["J_per_token"],
                                "source": f"{lsrc}, -p 0 -n {e['tokens']}: {e['method']}, {e['covers']}, battery "
                                          f"{e['battery_wh']} Wh, unplugged; {el['W']:.2f} W over {el['tps']:.1f} tok/s, "
@@ -420,7 +490,7 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
 # ------------------------------------------------------------------ write
 
 
-def write(folder, by=None, model_id=MODEL_ID):
+def write(folder, by=None, model_id=MODEL_ID, gguf_model_id=None):
     """The CSVs of the results in folder, into folder/csv. Returns that path, or None for a run that gives no rows."""
     folder = Path(folder)
     by = by if by is not None else default_by()
@@ -429,7 +499,7 @@ def write(folder, by=None, model_id=MODEL_ID):
         rows, clean = mac_rows(res, by, folder, model_id)
     elif (folder / "ios_bench.json").exists():
         res = json.loads((folder / "ios_bench.json").read_text())
-        rows, clean = ios_rows(res, by, folder, model_id)
+        rows, clean = ios_rows(res, by, folder, model_id, gguf_model_id)
     elif (folder / "mlx_bench.json").exists():
         res = json.loads((folder / "mlx_bench.json").read_text())
         rows, clean = mlx_rows(res, by, folder, model_id)
@@ -458,8 +528,10 @@ def main():
     ap.add_argument("folder", help="a device_bench_*, ios_bench_* or mlx_bench_* results folder")
     ap.add_argument("--by", help="who ran it (default: git config user.name, else the Mac account's full name)")
     ap.add_argument("--model-id", default=MODEL_ID, help=f"the model column (default {MODEL_ID})")
+    ap.add_argument("--gguf-model-id", help="an iPhone run's llama.cpp rows: the GGUF's model column (default: what the "
+                                            "run recorded from the GGUF's general.name)")
     a = ap.parse_args()
-    write(a.folder, a.by, a.model_id)
+    write(a.folder, a.by, a.model_id, a.gguf_model_id)
 
 
 if __name__ == "__main__":

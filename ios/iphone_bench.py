@@ -117,6 +117,8 @@ def main():
                     help="the whittle-llama.cpp checkout iphone_setup.sh --with-llama-cpp built for iOS")
     ap.add_argument("--gguf", default=str(next(iter(sorted(ROOT.glob("models/*.gguf"))), "")),
                     help="the model as a GGUF, for the llama.cpp step (default: the one in ~/whittle-bench/models)")
+    ap.add_argument("--gguf-model-id", help="the GGUF's model column in the CSVs, when it isn't Whittle, Qwen3.5-9B or "
+                                            "Ternary Bonsai 2 9B (those are read from the file)")
     ap.add_argument("--no-llama", action="store_true", help="skip llama.cpp even if it is set up")
     a = ap.parse_args()
 
@@ -167,7 +169,7 @@ def main():
         step("Whittle's bench", [*common, "--only", "bench"], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
-        g = ["--gguf", str(gguf)] if use_llama else []
+        g = (["--gguf", str(gguf)] + (["--gguf-model-id", a.gguf_model_id] if a.gguf_model_id else [])) if use_llama else []
         if use_llama:
             step(f"the same model on llama.cpp ({gguf.name}, whittle-llama.cpp's llama-bench)", [*common, "--only", "llama", *g], env)
         if a.battery_wh:
