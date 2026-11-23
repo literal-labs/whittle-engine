@@ -1,7 +1,7 @@
 /* tg_server — an OpenAI-compatible HTTP server over whittle_engine.h + whittle_gen.h.
  *
  *   tg_server <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]
- *             [--mtp-greedy 1] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
+ *             [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
  *             [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]
  *
  * Security: no CORS headers unless --cors-origin names an origin; POST bodies must be
@@ -28,6 +28,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -2964,14 +2965,29 @@ done:
     return NULL;
 }
 
+/* --image-max-pixels / --image-min-pixels: a whole number above 0, or an error (atoi would read "abc"
+ * as 0 and quietly keep the file's bound). The range against the file's bounds is checked later. */
+static int parse_pixels(const char *flag, const char *v, int *out) {
+    char *end = NULL;
+    errno = 0;
+    const long n = strtol(v, &end, 10);
+    if (errno || end == v || *end || n <= 0 || n > INT_MAX) {
+        fprintf(stderr, "%s %s: need a whole number of pixels above 0\n", flag, v);
+        return -1;
+    }
+    *out = (int)n;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
-                "          [--mtp-greedy 3] [--mtp-sampled 1] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
+                "          [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
                 "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
                 "          [--image-max-pixels N] [--image-min-pixels N]   (default: the vision file's, 802816 = 784 tokens)\n"
+                "          (--mtp-greedy and --mtp-sampled default to the GPU's best draft count: 2 on M4, M5 and A19 class GPUs, else 1)\n"
                 "          (a non-loopback --host requires --api-key)\n",
                 argv[0]);
         return 2;
@@ -3006,8 +3022,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--config") && v) { config_path = v; i++; }
         else if (!strcmp(a, "--vision") && v) { vision_path = v; i++; }
         else if (!strcmp(a, "--vision-precision") && v) { vision_prec = v; i++; }
-        else if (!strcmp(a, "--image-max-pixels") && v) { img_max_px = atoi(v); i++; }
-        else if (!strcmp(a, "--image-min-pixels") && v) { img_min_px = atoi(v); i++; }
+        else if (!strcmp(a, "--image-max-pixels") && v) { if (parse_pixels(a, v, &img_max_px)) return 2; i++; }
+        else if (!strcmp(a, "--image-min-pixels") && v) { if (parse_pixels(a, v, &img_min_px)) return 2; i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && !sv->api_key) {
