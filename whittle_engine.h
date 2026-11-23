@@ -96,6 +96,9 @@ int whittle_session_state_load(whittle_session *s, const void *buf, int pos);
  * A caller that never rolls back into a prompt (whittle_generate) sets 0 for it: a
  * snapshot is the whole recurrence state, ~50 MB a token on a 9B. */
 int whittle_session_set_prompt_rollback(whittle_session *s, int depth);
+/* on = 0: single-token evals store no DeltaNet snapshot (rollback to them is refused); for a
+ * plain decode loop, which never rolls back. Default 1. */
+int whittle_session_set_decode_rollback(whittle_session *s, int on);
 
 /* Append n_tokens to the context and write the LAST token's logits
  * (n_vocab floats) to logits_out. The lm_head matmul runs only for the

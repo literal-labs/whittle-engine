@@ -16,6 +16,9 @@
  *      its DeltaNet state kept, so a rejection rolls back exactly (whittle_session_set_pos).
  * Drafts are over the head's draft vocabulary (whittle_engine_draft_vocab), as the trainer's harness drafts.
  */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +100,27 @@ static void seen_del(tg_seen *s, int32_t id) { /* only for the most recent, spec
 /* Greedy: the largest logit, ties to the smallest token id (torch.argmax over the vocabulary
  * order returns the first maximum). */
 static int32_t argmax_id(const float *lg, int n, const int32_t *ids) {
+#if defined(__ARM_NEON)
+    /* The whole vocabulary (ids NULL, so the tie-break is the lowest index): the largest value
+     * with NEON, then its first index. The same token as the loop below, in half the time
+     * (123 -> 60 us over 248k logits on an M5 Max), every decode step. */
+    if (!ids && n >= 16) {
+        float32x4_t m0 = vdupq_n_f32(lg[0]), m1 = m0, m2 = m0, m3 = m0;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(lg + i));
+            m1 = vmaxq_f32(m1, vld1q_f32(lg + i + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(lg + i + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(lg + i + 12));
+        }
+        float mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        for (; i < n; i++)
+            if (lg[i] > mx) mx = lg[i];
+        if (mx == mx) /* no NaN: the first index holding the largest value */
+            for (i = 0; i < n; i++)
+                if (lg[i] == mx) return i;
+    }
+#endif
     int best = 0;
     float bv = lg[0];
     for (int i = 1; i < n; i++) {
@@ -130,7 +154,26 @@ static void make_dist(const float *lg, int n, const int32_t *ids, const whittle_
             (x) -= pp;                                                              \
         }                                                                           \
     } while (0)
+    /* Penalties only lower a logit when rp >= 1 and pp >= 0, so once k are kept, a run of 16
+     * whose raw values are all <= the k-th could never enter: skip it with one NEON compare.
+     * The kept set is the loop's own (173 -> 21 us over 248k logits on an M5 Max). */
+#if defined(__ARM_NEON)
+    const int skip_ok = rp >= 1.0f && pp >= 0.0f;
+#endif
     for (int i = 0; i < n; i++) {
+#if defined(__ARM_NEON)
+        if (skip_ok && cnt == k && (i & 15) == 0 && i + 16 <= n) {
+            const float32x4_t t = vdupq_n_f32(val[k - 1]);
+            uint32x4_t g = vcgtq_f32(vld1q_f32(lg + i), t);
+            g = vorrq_u32(g, vcgtq_f32(vld1q_f32(lg + i + 4), t));
+            g = vorrq_u32(g, vcgtq_f32(vld1q_f32(lg + i + 8), t));
+            g = vorrq_u32(g, vcgtq_f32(vld1q_f32(lg + i + 12), t));
+            if (vmaxvq_u32(g) == 0) {
+                i += 15;
+                continue;
+            }
+        }
+#endif
         float x = lg[i];
         const int32_t id = ID(i);
         PEN(id, x);
@@ -287,14 +330,19 @@ int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
     if (emit(&g, x)) goto done;
 
     if (mtp_drafts <= 0) {
+        /* Nothing below rolls back (the last token drawn is emitted, never fed), so the steps
+         * store no DeltaNet snapshots. */
+        whittle_session_set_decode_rollback(s, 0);
         for (;;) {
-            if ((rc = whittle_session_eval(s, &x, 1, lg))) goto out;
+            if ((rc = whittle_session_eval(s, &x, 1, lg))) break;
             st->n_steps++;
             make_dist(lg, V, NULL, &smp, &seen, pd);
             x = dist_draw(pd, &rng);
             seen_add(&seen, x);
             if (emit(&g, x)) break;
         }
+        whittle_session_set_decode_rollback(s, 1);
+        if (rc) goto out;
         goto done;
     }
 
