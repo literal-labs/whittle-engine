@@ -275,6 +275,8 @@ def main():
         sys.exit(f"{sys.executable} has no mlx-lm: run tools/mlx_bench/setup.sh, then use the python it prints")
     model = Path(a.model).expanduser()
     weights = model / "model.safetensors"
+    if not weights.exists() and (model / "model.safetensors.index.json").exists():
+        weights = model / "model.safetensors.index.json"  # a sharded pack (a reference model's): its index names it
     if not weights.exists():
         sys.exit(f"{weights} not found: --model is the whittle-9b-mlx folder")
     only = set(a.only.split(","))
