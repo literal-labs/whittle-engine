@@ -281,11 +281,13 @@ Mac account's full name).
 
 ```sh
 tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # 1. check: under a minute, battery is fine
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # 1. check: two minutes, battery is fine
 python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 15–30 min on an M5 with a fan, on mains
 ```
 
-Step 1 only checks the engine against the reference Mac and gives no numbers; step 2 gives the numbers and
+Step 1 only checks the engine against the reference Mac and gives no numbers. It runs with the 8-bit KV cache
+(the default) and with the 16-bit one (`WHITTLE_KV=f16`), each against the reference's run with the same cache.
+Step 2 gives the numbers and
 refuses to start on battery or in Low Power Mode, which caps the GPU's clock (turn it off in **System
 Settings > Battery**, or `sudo pmset -a lowpowermode 0`).
 

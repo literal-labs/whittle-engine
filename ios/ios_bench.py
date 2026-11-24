@@ -323,18 +323,20 @@ def tg_stats(err):
             "drafts": int(f[f.index("drafts") + 1]), "accepted": int(f[f.index("accepted") + 1])}
 
 
-def parity(ph, dev, out):
-    res = {"generations": {}}
+def parity(ph, dev, out, kv="q8"):
+    """The device bench's parity runs with KV cache kv (WHITTLE_KV), named in each job and the result."""
+    res = {"kv": kv, "generations": {}}
+    env = {"WHITTLE_KV": kv}
     for name, prompt, think, n in db.PARITY:
         for k in (0, 2):
             args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192"]
             if not think:
                 args.append("--no-think")
-            o, e, _ = ph.run(f"parity_{name}_mtp{k}", args, timed=False)
+            o, e, _ = ph.run(f"parity_{name}_mtp{k}_{kv}", args, env=env, timed=False)
             stat = next((l for l in e.splitlines() if l.startswith("[tg] prompt")), "")
             res["generations"][f"{name}_mtp{k}"] = {"tokens": last_json(o)["tokens"], "stats": stat}
-            log(f"parity {name} mtp {k}: {stat[5:]}")
-    o, _, _ = ph.run("parity_dump", ["-p", db.DUMP_TEXT, "--dump", "@docs/out/logits.f32"], timed=False)
+            log(f"parity {name} mtp {k} ({kv} cache): {stat[5:]}")
+    o, _, _ = ph.run(f"parity_dump_{kv}", ["-p", db.DUMP_TEXT, "--dump", "@docs/out/logits.f32"], env=env, timed=False)
     dump = out / "logits.f32"
     if not pull(dev, "Documents/out/logits.f32", dump):
         raise RuntimeError("could not copy the logits dump back")
@@ -824,10 +826,11 @@ def main():
     only = set() if a.sweep else set(a.only.split(","))
     save = lambda: path.write_text(json.dumps(res, indent=1))  # noqa: E731
     if "parity" in only:
-        res["parity"] = parity(ph, dev, out)
+        res["parity"] = parity(ph, dev, out, kv=db.PARITY_KV[0])
+        res["parity_f16"] = parity(ph, dev, out, kv="f16")
         ref_path = REPO / "tools/device_bench/refs" / f"{res['model']['sha256'][:12]}.json"
         ref = json.loads(ref_path.read_text()) if ref_path.exists() else None
-        res["parity_verdict"] = db.compare(res["parity"], ref)
+        res["parity_verdict"] = db.compare(res["parity"], ref, res["parity_f16"])
         res["parity_verdict"]["result"] = db.verdict(res["parity_verdict"])
         log(f"parity: {res['parity_verdict']['result']}")
         save()

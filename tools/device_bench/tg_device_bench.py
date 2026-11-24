@@ -191,8 +191,14 @@ def lookup_name(lookup):
     return f"lookup {m}" + (f", drafts up to {k}" if k else "")
 
 
-def parity(bin_dir, model, out, env=None, lookup=None):
-    res = {"generations": {}}
+# The KV caches parity checks, the engine's default first: each run names its cache, so a change of default
+# can't turn a reference recorded with one cache into a comparison against the other.
+PARITY_KV = ("q8", "f16")
+
+
+def parity(bin_dir, model, out, env=None, lookup=None, kv="q8"):
+    env = {**(env or {}), "WHITTLE_KV": kv}
+    res = {"kv": kv, "generations": {}}
     runs = [(k, []) for k in (0, 2)] + ([(2, lookup_args(lookup))] if lookup_args(lookup) else [])
     for name, prompt, think, n in PARITY:
         for k, lk in runs:
@@ -234,35 +240,66 @@ def against(p, rp):
             "argmax_agreement": f"{agree}/{len(rd['argmax'])}", "generations": gens}
 
 
-def compare(p, ref):
-    """Verdicts: within this Mac (MTP lossless), and against the reference Mac's two prefill paths:
+# A reference's parity runs: key, prefill path, and the cache it used (a reference from before parity named its
+# cache was recorded with the 16-bit cache, then the default).
+REF_RUNS = (("parity", "default_path"), ("parity_fallback", "fallback_path"),
+            ("parity_f16", "default_path"), ("parity_f16_fallback", "fallback_path"))
+
+
+def ref_paths(ref, kv):
+    """The reference's runs with cache kv, by prefill path."""
+    return {path: ref[key] for key, path in REF_RUNS if ref.get(key) and ref[key].get("kv", "f16") == kv}
+
+
+def compare(p, ref, p_f16=None):
+    """Verdicts for each cache parity ran (p with the default cache, p_f16 with the 16-bit one, under "f16"):
+    within this Mac (MTP lossless), and against the reference Mac's two prefill paths with the same cache:
     its default (on an M5, the matrix-unit GEMM and flash attention) and the one every other GPU
     takes (WHITTLE_TG_MM=0: the bit-plane GEMM, llama.cpp's flash attention). The GEMMs give the
     same integers; the two attention kernels add in different orders, so a long prompt can turn at
     a near-tie. An M1-M4 should match the second; an M5 the first."""
-    v = {"mtp_lossless": {}, "vs_ref": None}
+    v = compare_one(p, ref)
+    if p_f16:
+        v["f16"] = compare_one(p_f16, ref)
+    return v
+
+
+def compare_one(p, ref):
+    v = {"kv": p.get("kv", "f16"), "mtp_lossless": {}, "vs_ref": None}
     for name, *_ in PARITY:
         d = first_diff(p["generations"][f"{name}_mtp0"]["tokens"], p["generations"][f"{name}_mtp2"]["tokens"])
         v["mtp_lossless"][name] = "identical" if d is None else f"differs from token {d}"
         if f"{name}_mtp2_lookup" in p["generations"]:
             d = first_diff(p["generations"][f"{name}_mtp0"]["tokens"], p["generations"][f"{name}_mtp2_lookup"]["tokens"])
             v.setdefault("lookup_lossless", {})[name] = "identical" if d is None else f"differs from token {d}"
-    if ref:
+    paths = ref_paths(ref, v["kv"]) if ref else {}
+    if paths:
         v["vs_ref"] = {"ref_device": ref["machine"]["device"], "ref_engine": ref["engine"],
-                       "default_path": against(p, ref["parity"])}
-        if ref.get("parity_fallback"):
-            v["vs_ref"]["fallback_path"] = against(p, ref["parity_fallback"])
+                       **{path: against(p, rp) for path, rp in paths.items()}}
     return v
 
 
+KV_NAME = {"q8": "8-bit cache", "f16": "16-bit cache"}
+
+
 def verdict(v):
-    """One line for a tester: PASS, or FAIL and why. Against the reference, either path may match."""
+    """One line for a tester: PASS, or FAIL and why, over each cache parity ran. Against the reference, either
+    path may match."""
+    parts = [verdict_one(v)] + ([verdict_one(v["f16"])] if v.get("f16") else [])
+    bad = [f"{KV_NAME.get(k, k)}: {x}" for k, ok, x in parts if not ok]
+    if bad:
+        return "FAIL: " + "; ".join(bad)
+    return "PASS (" + "; ".join(f"{KV_NAME.get(k, k)}: {x}" for k, ok, x in parts) + ")"
+
+
+def verdict_one(v):
+    """(cache, passed, what): one cache's verdict."""
     bad = [f"MTP 2 not lossless on '{k}' ({d})" for k, d in v["mtp_lossless"].items() if d != "identical"]
     bad += [f"MTP 2 + lookup not lossless on '{k}' ({d})" for k, d in (v.get("lookup_lossless") or {}).items()
             if d != "identical"]
-    ref = v.get("vs_ref")
+    ref, kv = v.get("vs_ref"), v.get("kv", "f16")
     if not ref:
-        return ("FAIL: " + "; ".join(bad)) if bad else "PASS (within this Mac; no reference for this model)"
+        return (kv, False, "; ".join(bad)) if bad else (kv, True, "within this device; no reference with this cache")
     paths = {k: x for k, x in ref.items() if k.endswith("_path")}
     ok = [k for k, x in paths.items()
           if x["logits"] == "bit-identical" and all(g == "identical" for g in x["generations"].values())]
@@ -271,7 +308,7 @@ def verdict(v):
             f"{k.replace('_', ' ')}: logits {x['logits']}, "
             f"{sum(g == 'identical' for g in x['generations'].values())}/{len(x['generations'])} generations identical"
             for k, x in paths.items()))
-    return ("FAIL: " + "; ".join(bad)) if bad else f"PASS (matches the {ref['ref_device']}'s {ok[0].replace('_', ' ')})"
+    return (kv, False, "; ".join(bad)) if bad else (kv, True, f"matches the {ref['ref_device']}'s {ok[0].replace('_', ' ')}")
 
 
 # ------------------------------------------------------------------ arms
@@ -552,17 +589,19 @@ def main(families=("whittle",), prog=None):
     save()
     if model and "parity" in only:
         ref_path = HERE / "refs" / f"{res['model']['sha256'][:12]}.json"
-        res["parity"] = parity(bin_dir, model, out, lookup=ctx["lookup"])
+        res["parity"] = parity(bin_dir, model, out, lookup=ctx["lookup"], kv=PARITY_KV[0])
+        res["parity_f16"] = parity(bin_dir, model, out, kv="f16")
         if a.make_ref:
-            log("the reference's fallback path (WHITTLE_TG_MM=0, as on an M1-M4) ...")
-            res["parity_fallback"] = parity(bin_dir, model, out, env={"WHITTLE_TG_MM": "0"})
-            keep = ("machine", "engine", "model", "date", "parity", "parity_fallback")
+            log("the reference's fallback path (WHITTLE_TG_MM=0, as on an M1-M4), with each cache ...")
+            res["parity_fallback"] = parity(bin_dir, model, out, env={"WHITTLE_TG_MM": "0"}, kv=PARITY_KV[0])
+            res["parity_f16_fallback"] = parity(bin_dir, model, out, env={"WHITTLE_TG_MM": "0"}, kv="f16")
+            keep = ("machine", "engine", "model", "date", *(key for key, _ in REF_RUNS))
             ref_path.write_text(json.dumps({k: res[k] for k in keep}, indent=1))
             log(f"wrote the reference {ref_path}")
         ref = json.loads(ref_path.read_text()) if ref_path.exists() else None
         if not ref:
             log(f"no reference for this model ({ref_path.name}): parity within this Mac only")
-        res["parity_verdict"] = compare(res["parity"], ref)
+        res["parity_verdict"] = compare(res["parity"], ref, res["parity_f16"])
         res["parity_verdict"]["result"] = verdict(res["parity_verdict"])
         log(f"parity details: {json.dumps(res['parity_verdict'], indent=1)}")
         log(f"parity: {res['parity_verdict']['result']}")
@@ -660,25 +699,29 @@ def summary(res):
         L += ["Runs: " + "; ".join(f"{r['script']} {r['when']} ({r['power']})" for r in res["runs"]) + ".", ""]
     v = res.get("parity_verdict")
     if v:
-        L.append(f"**Parity: {v.get('result') or verdict(v)}.** MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in v["mtp_lossless"].items()) + "."
-                 + (" MTP 2 + prompt lookup lossless: " + ", ".join(f"{k} {s}" for k, s in v["lookup_lossless"].items()) + "."
-                    if v.get("lookup_lossless") else ""))
-        r = v["vs_ref"]
-        paths = [p for p in ("default_path", "fallback_path") if r and r.get(p)]
-        match = [p for p in paths if r[p]["logits"] == "bit-identical"
-                 and all(g == "identical" for g in r[p]["generations"].values())]
-        for p in paths:
-            x = r[p]
-            same = sum(s == "identical" for s in x["generations"].values())
-            note = ""
-            if match and p not in match:
-                # see compare(): the two prefill paths' attention kernels add in different orders
-                note = (" Expected: this Mac takes the other path, whose prefill attention adds in a different "
-                        "order. A long greedy reply can reach a token whose top two logits are tied on one path "
-                        "(logits are bf16) and one bf16 step apart on the other; from there the paths pick different "
-                        "tokens.")
-            L.append(f"Against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: decode logits {x['logits']}, "
-                     f"argmax {x['argmax_agreement']}, generations identical {same}/{len(x['generations'])}.{note}")
+        L.append(f"**Parity: {v.get('result') or verdict(v)}.**")
+        for vv in [v] + ([v["f16"]] if v.get("f16") else []):
+            kv = KV_NAME.get(vv.get("kv", "f16"), vv.get("kv"))
+            L.append(f"With the {kv}: MTP 2 lossless: " + ", ".join(f"{k} {s}" for k, s in vv["mtp_lossless"].items()) + "."
+                     + (" MTP 2 + prompt lookup lossless: " + ", ".join(f"{k} {s}" for k, s in vv["lookup_lossless"].items())
+                        + "." if vv.get("lookup_lossless") else ""))
+            r = vv["vs_ref"]
+            paths = [p for p in ("default_path", "fallback_path") if r and r.get(p)]
+            match = [p for p in paths if r[p]["logits"] == "bit-identical"
+                     and all(g == "identical" for g in r[p]["generations"].values())]
+            for p in paths:
+                x = r[p]
+                same = sum(s == "identical" for s in x["generations"].values())
+                note = ""
+                if match and p not in match:
+                    # see compare(): the two prefill paths' attention kernels add in different orders
+                    note = (" Expected: this Mac takes the other path, whose prefill attention adds in a different "
+                            "order. A long greedy reply can reach a token whose top two logits are tied on one path "
+                            "(logits are bf16) and one bf16 step apart on the other; from there the paths pick different "
+                            "tokens.")
+                L.append(f"With the {kv}, against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: decode "
+                         f"logits {x['logits']}, argmax {x['argmax_agreement']}, generations identical "
+                         f"{same}/{len(x['generations'])}.{note}")
         L.append("")
     s = res.get("served") or {}
     if s:
