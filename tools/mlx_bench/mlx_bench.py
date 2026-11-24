@@ -14,7 +14,7 @@ What it runs:
 - bench (on mains), for each version: tg128 (a 128-token decode from a new chat), time to first token at 128,
   512, 1,024 and 4,096 prompt tokens (pp512 is the 512-token prompt's prefill rate), decode at depth 4k
   (--full, as tg_bench_std.py's: time to first token at 16k and 32k, decode at 16k, 32k and 64k), the
-  process's peak memory, and with macmon (brew install macmon) the chip's
+  process's peak memory, and with macmon (brew install macmon; required unless --no-energy) the chip's
   energy per token over a 1,024-token decode. Every measurement is a fresh process (mlx-lm's
   stream_generate, greedy, random-token prompts, end of sequence suppressed), after a warm-up, and starts
   with the GPU below 50 C when macmon is there.
@@ -256,6 +256,7 @@ def main():
     ap.add_argument("--arms", default="whittle,stock", help="comma list of whittle (Whittle's MLX kernels), stock (stock MLX)")
     ap.add_argument("--allow-battery", action="store_true", help="bench on battery (no CSV rows)")
     ap.add_argument("--allow-low-power", action="store_true", help="bench in Low Power Mode (no CSV rows)")
+    ap.add_argument("--no-energy", action="store_true", help="measure without macmon: no energy and no cool-down")
     ap.add_argument("--make-ref", metavar="ENGINE_SHA12", help="write refs/<sha>.json for --model, pointing at the engine's "
                                                                "tools/device_bench/refs/<ENGINE_SHA12>.json for the same weights")
     ap.add_argument("--by", default=bench_csv.default_by(), help="who ran it, for the CSVs' by column")
@@ -288,6 +289,8 @@ def main():
                  "System Settings > Battery > Low Power Mode (Never), or sudo pmset -a lowpowermode 0, "
                  "then run this again (or --allow-low-power)")
     if "bench" in only and not shutil.which("macmon"):
+        if not (a.smoke or a.no_energy):  # energy is part of every measuring run, as in the device bench
+            sys.exit("macmon not found: brew install macmon (it reads the chip's energy; --no-energy measures without it)")
         log("macmon not found (brew install macmon): no energy, and no cool-down between measurements")
 
     m = dbm.machine()

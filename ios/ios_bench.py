@@ -13,13 +13,17 @@ is needed with --build; see ios/README.md.
 
 Steps (--only picks a subset):
 - parity: the device bench's three greedy generations with MTP off and 2 drafts, and every
-  position's logits over a fixed text, against the M5 reference. PASS if MTP 2 is lossless and one
-  of the reference's paths (M5 default, or the M1-M4 fallback) matches bit for bit.
+  position's logits over a fixed text, with the 8-bit KV cache and again with the 16-bit one, each
+  against the M5 reference's runs with the same cache. PASS if MTP 2 is lossless and one of the
+  reference's paths (M5 default, or the M1-M4 fallback) matches bit for bit, for each cache.
 - bench: tg_bench_std's Whittle measures through tg_cli --time: tg128, pp512, time to first token
-  for 128-4,096-token prompts, decode after a 4k context.
+  for 128-4,096-token prompts, with the 16-bit KV cache (as llama.cpp and MLX keep theirs); decode
+  after a 4k context (and 16k, 32k with --full) with the 16-bit cache and with the 8-bit one, the
+  engine's default, which speeds decode as the context grows.
 - profile: GPU ms per decode stage (FFN, DeltaNet, attention, head) at depth 0 and 4k, from the
   engine's WHITTLE_TG_PROFILE mode.
-- gen: the device bench's four chat prompts x greedy/T 0.6/T 1.0, 512 new tokens, MTP off/1/2.
+- gen: the device bench's four chat prompts x greedy/T 0.6/T 1.0, 512 new tokens, MTP off/1/2, with
+  the 8-bit KV cache, the default (short prompts: the cache hardly matters here).
   tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
   comparable but the setting is "tg_cli generate", not "served".
 - llama (with --gguf, and an app built with --llama-ios): the bench's measures (tg128, pp512, time to
@@ -30,7 +34,8 @@ Steps (--only picks a subset):
 - memory (with --vision): the app's memory against iOS's limit with the language model alone and with the
   vision tower beside it, set up as tg_server sets them up, through a chat turn with a 640 x 480 image and a
   1600 x 1220 one (WhittleBench's vismem protocol): in use (the physical footprint, what iOS counts) and left
-  (os_proc_available_memory), at the peak and after the turn, at 8k and 32k context. Not timed.
+  (os_proc_available_memory), at the peak and after the turn, at 8k and 32k context, with the 8-bit KV
+  cache the app ships with. Not timed.
 
 A phone throttles on a scale of seconds (ios/README.md), so before each timed job this waits for
 iOS's thermal state to read nominal and then --pause seconds more (--settle nominal), or, for a
@@ -345,11 +350,17 @@ def parity(ph, dev, out, kv="q8"):
     return res
 
 
+# KV caches by step, each named in the job's environment: the headline measures with the 16-bit cache (as
+# llama.cpp and MLX keep theirs, and as every earlier row was), decode at depth with each, and chat (gen) and
+# memory with the engine's default, the 8-bit cache.
+KV_BENCH, KV_DEFAULT = "f16", "q8"
+
+
 def bench(ph):
     b = {}
 
-    def t(label, spec, ctx):
-        o, _, info = ph.run(label, ["--time", spec, "--reps", "1", "--ctx", str(ctx)])
+    def t(label, spec, ctx, kv=KV_BENCH):
+        o, _, info = ph.run(label, ["--time", spec, "--reps", "1", "--ctx", str(ctx)], env={"WHITTLE_KV": kv})
         s = last_json(o)["seconds"]
         log(f"{label}: {s:.3f} s (thermal {info['thermal_start']} -> {info['thermal_end']})")
         return s, info
@@ -365,14 +376,12 @@ def bench(ph):
     for P in ttft_p():
         s, i = t(f"ttft{P}", f"prompt:{P}", P + 16)
         b[f"ttft{P}"] = {"s": s, "thermal": [i["thermal_start"], i["thermal_end"]]}
-    if LONG:
-        s, i = t("depth4096", "decode:4096:128", 4096 + 160)
-        b["depth4096"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]],
-                          "footprint": i.get("footprint")}
-    for d in DEPTHS_FULL if FULL else ():
-        s, i = t(f"depth{d}", f"decode:{d}:128", d + 160)
-        b[f"depth{d}"] = {"tps": 128 / s, "thermal": [i["thermal_start"], i["thermal_end"]],
-                          "footprint": i.get("footprint")}
+    for d in ((4096,) if LONG else ()) + (tuple(DEPTHS_FULL) if FULL else ()):
+        for kv in (KV_BENCH, KV_DEFAULT):  # decode at depth with each cache: "depth4096", "depth4096_q8"
+            key = f"depth{d}" + ("" if kv == KV_BENCH else f"_{kv}")
+            s, i = t(key, f"decode:{d}:128", d + 160, kv)
+            b[key] = {"tps": 128 / s, "kv": kv, "thermal": [i["thermal_start"], i["thermal_end"]],
+                      "footprint": i.get("footprint")}
     return b
 
 
@@ -415,14 +424,14 @@ def gen(ph, samplers):
                     args += ["--top-p", str(smp["top_p"]), "--top-k", str(smp["top_k"])]
                 if not think:
                     args.append("--no-think")
-                _, e, info = ph.run(f"gen_mtp{k}_{pname}_{sname}", args)
+                _, e, info = ph.run(f"gen_mtp{k}_{pname}_{sname}", args, env={"WHITTLE_KV": KV_DEFAULT})
                 r = {"prompt": pname, "sampler": sname, **tg_stats(e),
                      "thermal": [info["thermal_start"], info["thermal_end"]], "battery": info.get("battery_start")}
                 runs.append(r)
                 log(f"gen mtp {k} {pname} {sname}: {r['tps']:.1f} tok/s over {r['n_gen']}, ttft {r['ttft_s']:.2f}s "
                     f"(thermal {info['thermal_start']} -> {info['thermal_end']})")
         tot = sum(r["n_gen"] for r in runs)
-        g[f"mtp{k}"] = {"runs": runs, "tps_mean": statistics.mean(r["tps"] for r in runs),
+        g[f"mtp{k}"] = {"runs": runs, "kv": KV_DEFAULT, "tps_mean": statistics.mean(r["tps"] for r in runs),
                         "tps_weighted": tot / sum(r["n_gen"] / r["tps"] for r in runs),
                         "ttft_median_s": statistics.median(r["ttft_s"] for r in runs),
                         "accepted": f"{sum(r['accepted'] for r in runs)} of {sum(r['drafts'] for r in runs)}"}
@@ -443,7 +452,7 @@ def profile(ph, depths=(0, 4096), steps=64, skip=16):
     out = {}
     for D in depths:
         o, e, info = ph.run(f"profile_d{D}", ["--time", f"decode:{D}:{steps}", "--reps", "1", "--ctx", str(D + steps + 16)],
-                            env={"WHITTLE_TG_PROFILE": "1"})
+                            env={"WHITTLE_TG_PROFILE": "1", "WHITTLE_KV": KV_BENCH})
         rows = []
         for l in e.splitlines():
             if l.startswith("[tg-prof]"):
@@ -502,7 +511,7 @@ def energy(ph, out, wh, tokens, gguf=False):
     drain rate, so it reads 0 on external power: the phone must be unplugged. The decode's window is
     the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
     figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
-    jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], None)]
+    jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], {"WHITTLE_KV": KV_BENCH})]
     if gguf:
         jobs.append(("llama", ["-m", f"@docs/{LLAMA_GGUF}", "-p", "0", "-n", str(tokens), *LLAMA_FLAGS],
                      {"WHITTLE_TOOL": "llama-bench"}))
@@ -538,29 +547,35 @@ def energy(ph, out, wh, tokens, gguf=False):
         elif pct is None:
             e["missing"] = "no power samples in the decode's window"
         else:
-            W, Wi = pct / 100 * wh, (idle or 0) / 100 * wh
-            e |= {"W": W, "J_per_token": W * sec / tokens, "idle_W": Wi if idle is not None else None,
-                  "J_per_token_above_idle": (W - Wi) * sec / tokens if idle is not None else None}
+            # battery percent a thousand tokens take: needs no capacity, and compares engines on one phone
+            e["pct_per_1k_tokens"] = pct * sec / 3600 / tokens * 1000
+            if wh:  # with the battery's capacity: watts and joules
+                W, Wi = pct / 100 * wh, (idle or 0) / 100 * wh
+                e |= {"W": W, "J_per_token": W * sec / tokens, "idle_W": Wi if idle is not None else None,
+                      "J_per_token_above_idle": (W - Wi) * sec / tokens if idle is not None else None}
         res[side] = e
         log(f"energy {side}: {tokens / sec:.1f} tok/s, power {pct} %/hr (idle {idle}), {len(smp)} samples: "
-            + (e["missing"] if "missing" in e else f"{e['W']:.2f} W, {e['J_per_token']:.3f} J/token"))
+            + (e["missing"] if "missing" in e else f"{e['pct_per_1k_tokens']:.3f}% of the battery per 1,000 tokens"
+               + (f", {e['W']:.2f} W, {e['J_per_token']:.3f} J/token" if "W" in e else " (no --battery-wh: no watts)")))
     return res
 
 
 def energy_table(en):
-    L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; battery {en['battery_wh']} Wh)", "",
-         "| Engine | tok/s | Power, W | Idle, W | J/token | J/token above idle | Display brightness | Thermal |",
-         "|---|---|---|---|---|---|---|---|"]
+    wh = f"battery {en['battery_wh']} Wh" if en.get("battery_wh") else "battery capacity not given: no watts"
+    L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; {wh})", "",
+         "| Engine | tok/s | Battery % per 1k tokens | Power, W | Idle, W | J/token | J/token above idle | Display brightness | Thermal |",
+         "|---|---|---|---|---|---|---|---|---|"]
     for side in ("whittle", "llama"):
         e = en.get(side)
         if not e:
             continue
         if "missing" in e:
-            L.append(f"| {side} | {e['tps']:.1f} | missing: {e['missing']} | | | | | {' → '.join(e['thermal'])} |")
+            L.append(f"| {side} | {e['tps']:.1f} | missing: {e['missing']} | | | | | | {' → '.join(e['thermal'])} |")
             continue
         f = lambda v, p: "–" if v is None else f"{v:.{p}f}"  # noqa: E731
-        L.append(f"| {side} | {e['tps']:.1f}{mark(e['thermal'])} | {f(e['W'], 2)} | {f(e['idle_W'], 2)} | "
-                 f"{f(e['J_per_token'], 3)} | {f(e['J_per_token_above_idle'], 3)} | {f(e['brightness'], 0)}% | "
+        L.append(f"| {side} | {e['tps']:.1f}{mark(e['thermal'])} | {f(e.get('pct_per_1k_tokens'), 3)} | {f(e.get('W'), 2)} | "
+                 f"{f(e.get('idle_W'), 2)} | {f(e.get('J_per_token'), 3)} | {f(e.get('J_per_token_above_idle'), 3)} | "
+                 f"{f(e['brightness'], 0)}% | "
                  f"{' → '.join(e['thermal'])} |")
     L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone.", ""]
     if any("*" in l for l in L[4:]):
@@ -620,7 +635,8 @@ def memory(dev, out, apple10):
             continue
         n = nonce()
         env = {"WHITTLE_PROTOCOL": "vismem", "WHITTLE_NONCE": n, "WHITTLE_VISMEM_CTX": str(ctx),
-               "WHITTLE_VISMEM_VISION": "0" if tower is None else "1", **({"WHITTLE_VISION_PRECISION": tower} if tower else {})}
+               "WHITTLE_VISMEM_VISION": "0" if tower is None else "1", **({"WHITTLE_VISION_PRECISION": tower} if tower else {}),
+               "WHITTLE_KV": KV_DEFAULT}  # the cache the app ships with: its size is part of the memory measured
         log(f"memory {label}")
         launch(dev, env)
         t = wait_file(dev, "out/vismem.json", n, 900)
@@ -648,7 +664,8 @@ def memory(dev, out, apple10):
 def memory_table(mem):
     first = next((r for r in mem.values() if "launch_left" in r), None)
     L = [f"App memory against iOS's limit, GB (at launch the app may take {first['launch_left'] / 1e9:.2f}). In use is the "
-         "physical footprint, what iOS counts; the mapped model files are not in it. Left is os_proc_available_memory.", "",
+         "physical footprint, what iOS counts; the mapped model files are not in it. Left is os_proc_available_memory. "
+         "The KV cache is 8-bit, the engine's default.", "",
          "| Vision tower, context | Peak in use | Left at peak | In use after the turn | Left after the turn |",
          "|---|---|---|---|---|"] if first else []
     for label, r in mem.items():
@@ -675,7 +692,7 @@ def summary(res):
     if b:
         # every TTFT the results hold, not ttft_p(): a later step run with --short (the profile) rewrites this
         tp = [P for P in TTFT_P if f"ttft{P}" in b]
-        L += ["## Bench (tg_cli --time, greedy, random-token prompts, one rep each)", "",
+        L += ["## Bench (tg_cli --time, greedy, random-token prompts, one rep each, 16-bit KV cache)", "",
               "| tg128 | pp512 | " + " | ".join(f"TTFT {P}" for P in tp) + " | Decode at 4k |",
               "|---" * (3 + len(tp)) + "|",
               f"| {b['tg128']['tps']:.1f}{mark(b['tg128']['thermal'])} | {b['pp512']['tps']:.0f}{mark(b['pp512']['thermal'])} | "
@@ -686,7 +703,13 @@ def summary(res):
         deep = [d for d in DEPTHS_FULL if f"depth{d}" in b]
         if deep:
             L += ["Decode at " + ", ".join(f"{d // 1024}k {b[f'depth{d}']['tps']:.1f}{mark(b[f'depth{d}']['thermal'])}"
-                                           for d in deep) + " tok/s.", ""]
+                                           for d in deep) + " tok/s (16-bit KV cache).", ""]
+        q8 = [d for d in (4096, *DEPTHS_FULL) if f"depth{d}_q8" in b]
+        if q8:  # the engine's default cache, beside the table's 16-bit
+            L += ["With the 8-bit KV cache, the default: decode at "
+                  + ", ".join(f"{d // 1024}k {b[f'depth{d}_q8']['tps']:.1f}{mark(b[f'depth{d}_q8']['thermal'])} "
+                              f"({b[f'depth{d}_q8']['tps'] / b[f'depth{d}']['tps'] - 1:+.0%} on 16-bit)"
+                              for d in q8 if f"depth{d}" in b) + " tok/s.", ""]
         mem = [f"{name} {b[k]['footprint']['peak'] / 1e9:.2f} GB" for k, name in (("tg128", "new chat"), ("depth4096", "4k"))
                if (b.get(k) or {}).get("footprint")]
         if mem:
@@ -793,8 +816,6 @@ def main():
         sys.exit("--settle is nominal or idle:SECONDS")
     if "memory" in a.only.split(",") and not a.vision:
         sys.exit("memory needs --vision: the Mac's copy of the vision whittlebin on the phone (or pushed with --push-model)")
-    if "energy" in a.only.split(",") and not a.battery_wh:
-        sys.exit("energy needs --battery-wh: the phone's battery capacity in Wh (no default: it differs by model and age)")
     dev = a.device or find_iphone()
     model = Path(a.model).expanduser()
     if a.build:

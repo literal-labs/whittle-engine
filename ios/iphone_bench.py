@@ -3,18 +3,21 @@
 
     python3 ios/iphone_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin
     python3 ios/iphone_bench.py --model ... --smoke                 # parity only, ~5 min, battery fine
-    python3 ios/iphone_bench.py --model ... --battery-wh 16.56      # also energy a token (phone unplugged)
+    python3 ios/iphone_bench.py --model ... --battery-wh 16.56      # the battery's capacity, for joules a token
 
 It finds the one iPhone plugged in (or on the same Wi-Fi once paired), builds and installs the
 WhittleBench app with your Apple developer team, copies the model(s) to the phone if they are not
 there already, then runs, every timed job from iOS's nominal thermal state:
   1. parity: Whittle's output on this phone against the reference Mac's, bit for bit
-  2. Whittle's own bench (decode, prefill, time to first token, decode at 4k) and chat prompts
-     with MTP 0/1/2
-  3. the per-stage decode profile
+  2. Whittle's own bench (decode, prefill, time to first token; decode at 4k, 16k and 32k with the
+     16-bit KV cache and the 8-bit one, the default) and chat prompts with MTP 0/1/2
+  3. the per-stage decode profile, and with a vision model in ~/whittle-bench/models: the app's
+     memory against iOS's limit with the vision tower, at 8k and 32k context
   4. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
      ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
-  5. with --battery-wh and the phone unplugged: energy a token (whole phone, Instruments), both ways
+  5. energy a token (whole phone, Instruments), both ways: when the rest is done it asks you to unplug the
+     phone and press Enter. Battery percent per 1,000 tokens always; joules too with the battery's capacity
+     (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it.
 Everything lands in iphone_bench_<phone>_<date>/ in this repo; send that folder back.
 
 It drives ios/ios_bench.py, which has every option for doing these steps by hand.
@@ -29,6 +32,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Battery capacity in Wh by product, from regulatory filings: joules need it; without it, energy is battery percent.
+BATTERY_WH = {"iPhone18,1": 16.56}  # iPhone 17 Pro
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -109,7 +115,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default=str(next(iter(sorted(ROOT.glob("models/*.whittlebin"))), ROOT / "models/whittle-9b.whittlebin")))
     ap.add_argument("--smoke", action="store_true", help="parity only (about 5 min; battery is fine)")
-    ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for energy (phone unplugged)")
+    ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for joules a token (default: "
+                                                     "known for the iPhone 17 Pro; otherwise battery percent only)")
+    ap.add_argument("--no-energy", action="store_true", help="skip the energy step (it needs the phone unplugged)")
     ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
     ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
@@ -120,6 +128,10 @@ def main():
     ap.add_argument("--gguf-model-id", help="the GGUF's model column in the CSVs, when it isn't Whittle, Qwen3.5-9B or "
                                             "Ternary Bonsai 2 9B (those are read from the file)")
     ap.add_argument("--no-llama", action="store_true", help="skip llama.cpp even if it is set up")
+    ap.add_argument("--quick", action="store_true", help="decode at 4k only, not 16k and 32k (saves about 10 minutes)")
+    ap.add_argument("--vision", default=str(next(iter(sorted(ROOT.glob("models/*vision*.whittlebin"))), "")),
+                    help="the vision model, for the memory step (default: the one in ~/whittle-bench/models, if any)")
+    ap.add_argument("--no-vision", action="store_true", help="skip the memory step even with a vision model")
     a = ap.parse_args()
 
     model = Path(a.model).expanduser()
@@ -149,7 +161,10 @@ def main():
         except SystemExit as e:
             sys.exit(f"{e}\nIf it says the device is not ready: enable Developer Mode on the iPhone (Settings > Privacy & "
                      "Security > Developer Mode), restart it, then run this again.")
-    for local, name in [(model, "model.whittlebin")] + ([(gguf, ib.LLAMA_GGUF)] if use_llama else []):
+    vision = Path(a.vision).expanduser() if a.vision and not a.no_vision and not a.smoke else None
+    vision = vision if vision and vision.exists() else None
+    for local, name in ([(model, "model.whittlebin")] + ([(gguf, ib.LLAMA_GGUF)] if use_llama else [])
+                        + ([(vision, "vision/vision.whittlebin")] if vision else [])):
         if on_phone(ib, dev, local, name):
             print(f"   {local.name} is already on the phone")
             continue
@@ -166,15 +181,26 @@ def main():
     if step("parity (bit for bit against the reference Mac)", [*common, "--only", "parity"], env) and a.smoke:
         sys.exit(1)
     if not a.smoke:
-        step("Whittle's bench", [*common, "--only", "bench"], env)
+        step("Whittle's bench", [*common, "--only", "bench", *([] if a.quick else ["--full"])], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
+        if vision:
+            step("app memory with the vision tower (8k and 32k context)", [*common, "--only", "memory", "--vision", str(vision)], env)
         g = (["--gguf", str(gguf)] + (["--gguf-model-id", a.gguf_model_id] if a.gguf_model_id else [])) if use_llama else []
         if use_llama:
             step(f"the same model on llama.cpp ({gguf.name}, whittle-llama.cpp's llama-bench)", [*common, "--only", "llama", *g], env)
-        if a.battery_wh:
-            step("energy a token (the phone must be unplugged)",
-                 [*common, "--only", "energy", "--battery-wh", str(a.battery_wh), *g], env)
+        wh = a.battery_wh or BATTERY_WH.get(info.get("product") or "")
+        if a.no_energy:
+            print("\n== energy: skipped (--no-energy). Please run it later: it is part of the results we need.")
+        elif not sys.stdin.isatty():
+            print("\n== energy: skipped (no one to unplug the phone). Run again with the phone unplugged to measure it.")
+        else:
+            print("\n== energy a token: UNPLUG THE PHONE NOW (leave it unlocked, the app open, on the same Wi-Fi as "
+                  "the Mac), then press Enter. Type s and Enter to skip.", flush=True)
+            if input().strip().lower() != "s":
+                step("energy a token (the phone unplugged)",
+                     [*common, "--only", "energy", *(["--battery-wh", str(wh)] if wh else []), *g], env)
+                print("   You can plug the phone back in.")
     print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result; "
           f"{out / 'csv'} has every number as a CSV row, and the phone's spec in device.csv)")
 

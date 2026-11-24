@@ -236,6 +236,50 @@ The model files are mapped and do not count toward the limit; the context's cach
 do. On the iPhone 17 Pro the app may take 3.53 GB: with the bf16 tower it used at most 1.06 GB at an 8k
 context and 1.97 GB at 32k, and the float32 tower 1.03 GB at 8k.
 
+## Testing: what to run and send back
+
+Every run checks the engine against the reference Mac first, then measures, and every measuring run
+includes energy per token: on a Mac the chip's, from `macmon` (the benches stop without it; `setup.sh`
+installs it), and on an iPhone the whole phone's, from Instruments with the phone unplugged. Send back the
+whole results folder; its `summary.md` is the readable part and `csv/` has every number.
+
+**On a Mac** (any Apple-silicon Mac; M1–M4 Macs take a different prefill path from the M5, so they are the
+most useful): set up once with `tools/device_bench/setup.sh` (see [Mac bench](#mac-bench)), then
+
+1. `python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity`: two minutes,
+   battery is fine. Look for `parity: PASS`. If it says FAIL, send the folder anyway.
+2. `python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --lookup 8`: on mains, Low Power Mode
+   off, the Mac left alone. Served chat with MTP off, 1 and 2 drafts, each with and without prompt lookup; the
+   standard bench with the 16-bit KV cache and decode at depth with the 8-bit one too; energy per token over a
+   1,024-token decode and over each served reply.
+3. With 16 GB of memory or more, also run step 2 with `--full`: 64k of context, first token at 16k and 32k,
+   and the whole bench with the 8-bit cache. It takes about twice as long.
+
+**On an iPhone** (set up once as in [iPhone](#iphone)):
+
+1. `python3 ios/iphone_bench.py --smoke`: parity, about 5 minutes. Look for `parity: PASS`.
+2. `python3 ios/iphone_bench.py`: the bench (decode at 4k, 16k and 32k with both KV caches), chat prompts with
+   MTP 0, 1 and 2, the per-stage decode profile, and, with the vision model in `~/whittle-bench/models/`, the
+   app's memory with the vision tower. About an hour; `--quick` stops decode at 4k.
+3. Energy comes last in step 2: it asks you to **unplug the phone** (leave it unlocked, on the same Wi-Fi as the
+   Mac) and press Enter. iOS reports no battery drain on a cable, so it can't be measured plugged in. It gives
+   battery percent per 1,000 tokens, and joules per token when it knows the battery's capacity (the iPhone 17
+   Pro's is built in; for another phone pass `--battery-wh` with its capacity in Wh, if you know it).
+4. Optional: the same model on llama.cpp on the same phone (`ios/iphone_setup.sh --with-llama-cpp`, and the
+   GGUF in `~/whittle-bench/models/`); step 2 then measures it too, energy included.
+
+**The KV cache.** The engine's default is the 8-bit cache (`WHITTLE_KV=f16` keeps 16-bit; see
+[Settings](#settings)). The benches set it themselves, so leave `WHITTLE_KV` unset:
+
+- parity runs with each cache, against the reference's run with the same cache;
+- tg128, pp512, time to first token and energy use the 16-bit cache, as llama.cpp and MLX keep theirs, so the
+  numbers compare;
+- decode at depth runs with each cache, since that is where they differ;
+- chat prompts (served on the Mac, generated on the iPhone) and the iPhone's memory step use the 8-bit default.
+
+Every result row names its cache. For llama.cpp, see
+[whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `scripts/whittle-bench.py`.
+
 ## iPhone
 
 `ios/` is WhittleBench, an app that runs the engine's benches on an iPhone plugged into the Mac, driven
@@ -259,10 +303,13 @@ untested.
 3. **Check it works (about 5 minutes):** `python3 ios/iphone_bench.py --smoke`. The first time, iOS
    refuses to open the app until you trust it (**Settings > General > VPN & Device Management**, your
    Apple ID, **Trust**); then run it again. Look for `parity: PASS`.
-4. **Measure (30–60 minutes):** `python3 ios/iphone_bench.py`. Leave the phone unlocked, still and
-   cool. Each timed job waits for iOS to report the thermal state as nominal. Add
-   `--battery-wh WH` with the phone unplugged to measure energy per token (the iPhone 17 Pro's
-   battery is 16.56 Wh in regulatory filings).
+4. **Measure (about an hour):** `python3 ios/iphone_bench.py`. Leave the phone unlocked, still and
+   cool, and be there at the end to unplug it for energy. Each timed job waits for iOS to report the thermal
+   state as nominal. Decode at depth runs to 32k
+   with both KV caches (`--quick`: 4k only), and with a vision model in `~/whittle-bench/models/` the app's
+   memory is measured with the vision tower beside the model (`--no-vision` skips it). Last, it asks you
+   to unplug the phone for energy per token (`--no-energy` skips it; `--battery-wh WH` gives the
+   battery's capacity for joules: the iPhone 17 Pro's, 16.56 Wh in regulatory filings, is built in).
 
 **The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
 also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
@@ -297,8 +344,9 @@ token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `b
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the
 GPU takes to cool below 50 C before each measurement (13 minutes on an idle M5 MacBook Pro, about 3 hours
-on a MacBook Air, which has no fan); `--full` adds
-the 8-bit KV cache and longer contexts. `--lookup 8` also serves each MTP setting with prompt lookup on
+on a MacBook Air, which has no fan). The bench measures with the 16-bit KV cache, then decode at depth again
+with the 8-bit one, the default; served chat uses the default. `--full` adds 64k of context, first token at
+16k and 32k, the MLPerf pairs and the whole bench with the 8-bit cache. `--lookup 8` also serves each MTP setting with prompt lookup on
 (`tg_server --lookup 8`, `--lookup-draft K` to change its draft length), beside the plain arms, with each
 prompt's rate (lookup pays on the copy prompt) and lookup's own accepted drafts, and parity then checks that
 MTP 2 with lookup keeps MTP off's tokens. `--smoke --allow-battery` runs every step briefly, to check the tool

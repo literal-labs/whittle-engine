@@ -286,6 +286,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
     envs = ";".join(f"{k}={v}" for k, v in env.items())
     suf = f", {envs}" if envs else ""
     engine = f"Whittle tg_cli in the WhittleBench app, Metal, whittle-engine {eng}" + (f", {envs}" if envs else ", f16 KV cache")
+    engine_q8 = f"Whittle tg_cli in the WhittleBench app, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)"
     nominal = res.get("settle", "nominal") == "nominal"
     where = (f"ios/ios_bench.py (whittle-engine {eng}) on the {dev} ({spec}), WhittleBench app driven from the Mac, "
              + ("each timed job started at thermal state nominal" if nominal else f"--settle {res.get('settle')}"))
@@ -307,11 +308,13 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
     if "pp512" in b:
         t.append({**base(), "phase": "prefill", "setting": "pp512" + suf, "decoding": "", "sampler": "", "engine": engine,
                   "basis": "", "value": b["pp512"]["tps"], "source": f"{where}: tg_cli --time prompt:512{th(b['pp512'])}{par}"})
-    for k in sorted((k for k in b if k.startswith("depth")), key=lambda k: int(k[5:])):  # 4k; 16k and 32k with --full
-        d = int(k[5:])
-        t.append({**base(), "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + suf, "decoding": "plain",
-                  "sampler": "", "engine": engine, "basis": "", "value": b[k]["tps"],
-                  "source": f"{where}: tg_cli --time decode:{d}:128{th(b[k])}{par}"})
+    for k in sorted((k for k in b if k.startswith("depth")), key=lambda k: (int(k[5:].split("_")[0]), k)):
+        d = int(k[5:].split("_")[0])  # 4k; 16k and 32k with --full; "_q8" with the 8-bit KV cache
+        q8 = b[k].get("kv") == "q8" and not envs
+        t.append({**base(), "phase": "decode", "setting": DEPTH_NAME.get(str(d), str(d)) + (", 8-bit KV cache" if q8 else suf),
+                  "decoding": "plain", "sampler": "", "engine": engine_q8 if q8 else engine, "basis": "",
+                  "value": b[k]["tps"], "source": f"{where}: tg_cli --time decode:{d}:128" + (" (WHITTLE_KV=q8)" if q8 else "")
+                  + f"{th(b[k])}{par}"})
     for k, x in b.items():
         if k.startswith("ttft"):
             p = int(k[4:])
@@ -326,15 +329,16 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                    + (f", {drafts(k)}" if k else "") + suf)
         dec = "speculative" if k else "plain"
         hot = sum(r["thermal"][0] != "nominal" for r in a["runs"])
+        eng_g = engine_q8 if a.get("kv") == "q8" and not envs else engine  # gen runs with the default 8-bit cache
         t.append({**base(), "phase": "decode", "setting": setting, "decoding": dec,
-                  "sampler": "greedy" if samplers == ["greedy"] else "", "engine": engine + (f", {drafts(k)}" if k else ""),
+                  "sampler": "greedy" if samplers == ["greedy"] else "", "engine": eng_g + (f", {drafts(k)}" if k else ""),
                   "basis": "", "value": a["tps_weighted"],
                   "source": f"{where}: tg_cli --chat, {', '.join(prompts)} x {'/'.join(samplers)}, up to 512 new tokens, "
                             f"tokens over decode seconds summed over {len(a['runs'])} runs"
                             + (f", {a['accepted']} drafts accepted" if k else "")
                             + (f", {hot} run(s) started above nominal" if hot else "") + par})
     en = (res.get("energy") or {}).get("whittle")
-    if en and "missing" not in en:
+    if en and "J_per_token" in en:  # joules need the battery's capacity (--battery-wh); summary.md has the battery %
         e = res["energy"]
         rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode" + suf, "decoding": "plain",
                                "sampler": "", "engine": engine, "basis": "", "value": en["J_per_token"],
@@ -392,7 +396,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                                    "source": f"llama-bench {how} in the WhittleBench app, task_info "
                                              f"ledger_phys_footprint_peak {fp['peak']:,} bytes, on the {dev} ({spec})"})
     el = (res.get("energy") or {}).get("llama")
-    if lb and el and "missing" not in el:
+    if lb and el and "J_per_token" in el:
         e = res["energy"]
         rows["energy"].append({**base(), "model": lmodel, "engine": leng, "setting": f"New chat, {e['tokens']:,}-token decode" + lsuf + suf,
                                "decoding": "plain", "sampler": "", "basis": "", "value": el["J_per_token"],
