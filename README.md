@@ -51,9 +51,11 @@ then check them:
 | `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `26c6af1b273b8b2dcbc241bd581a9d9aebfdc67dc7c25922ff2f9e3c950dcfc6` |
 | `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional, [Images](#images)): Qwen3.5-9B's vision tower, bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
 | `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `4d80dc58ea29d601d6bf22805bbc95d6b28beabaa5b7f801df5812f871627821` |
-| `mmproj-whittle-9b-bf16.gguf` | 0.92 GB | images on whittle-llama.cpp (optional): the same tower, `--mmproj`, with the served image-size limits | `40b39dabccd1879c0fa7436cff9712010657d7b4f9d063e47da3225fa2dc1d2c` |
-| `mmproj-whittle-9b-q8_0.gguf` | 0.62 GB | the same at 8 bits (optional; the same A-OKVQA score) | `557481efac3cad6885bf2ff7a4739e005c88b73d056d28310772d39c23ae3455` |
 | `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `198ee42ba57d2b55f7c2fe149f822b5231743ac9376509f6ef1a56dce6f949ae` |
+
+The folder also has the vision tower as `mmproj` GGUFs, for images on whittle-llama.cpp (`--mmproj`) and for
+`tools/vision_bench.py`'s llama-server comparison; this engine doesn't use them. They are listed, with their
+checksums, in [whittle-llama.cpp's README](https://github.com/literal-labs/whittle-llama.cpp#the-model).
 
 ```sh
 cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS    # SHA256SUMS is in the same folder; skips the optional files you left out
