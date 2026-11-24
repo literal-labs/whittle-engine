@@ -2507,20 +2507,25 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
         ctx->queue = [ctx->device newCommandQueue];
 
         NSError *nserr = nil;
-        /* WHITTLE_KV=q8: an 8-bit KV cache (llama.cpp's q8_0), on the ternary-grouped
-         * Qwen path only, whose writer, decode attention and prefill flash attention
-         * all read it; every other path keeps f16. */
-        int kv_q8 = 0;
+        /* The KV cache is 8-bit by default (llama.cpp's q8_0), on the ternary-grouped Qwen
+         * path, whose writer, decode attention and prefill flash attention all read it; every
+         * other path keeps f16. WHITTLE_KV=f16 keeps a 16-bit cache. On the release weights
+         * the 8-bit cache moves the next-token distribution by a mean KL of 0.0004-0.0016
+         * nats at 8k-64k of context (top-1 the same 97-99.6% of the time), and decodes 1%
+         * slower at a new chat but faster from 4k on (M5 Max: +10% at 32k, +15% at 128k,
+         * +19% at 256k), at half the cache's memory. */
+        int kv_q8 = cfg->head_dim % 32 == 0;
         {
             const char *kv = getenv("WHITTLE_KV");
-            if (kv && !strcmp(kv, "q8")) {
-                if (cfg->head_dim % 32 == 0)
-                    kv_q8 = 1;
-                else
+            if (kv && !strcmp(kv, "f16")) {
+                kv_q8 = 0;
+            } else if (kv && !strcmp(kv, "q8")) {
+                if (!kv_q8)
                     fprintf(stderr, "[whittle-metal] WHITTLE_KV=q8 needs head_dim %% 32 == 0; "
                                     "KV stays f16\n");
-            } else if (kv && strcmp(kv, "f16")) {
-                fprintf(stderr, "[whittle-metal] WHITTLE_KV=%s: unknown (q8 | f16); KV stays f16\n", kv);
+            } else if (kv) {
+                fprintf(stderr, "[whittle-metal] WHITTLE_KV=%s: unknown (q8 | f16); KV stays %s\n", kv,
+                        kv_q8 ? "q8" : "f16");
             }
         }
         ctx->kv_q8 = kv_q8;

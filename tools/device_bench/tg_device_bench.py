@@ -597,7 +597,7 @@ def main(families=("whittle",), prog=None):
             cmd = [sys.executable, str(TOOLS / "tg_bench_std.py"), "--rounds", "1", "--out", str(bdir)]
             for name, fam, p, kind, *_ in arms:
                 binp = bin_dir / "tg_cli"
-                extra = ":WHITTLE_KV=q8" if name == "whittle_q8" else ""
+                extra = ":WHITTLE_KV=q8" if name == "whittle_q8" else ":WHITTLE_KV=f16"  # each arm names its cache: the default is 8-bit
                 cmd += ["--arm", f"{name}={kind}:{binp}:{p}{extra}"]
             if a.smoke:
                 cmd += ["--quick", "--skip", "idle,mlperf,qcom,depth,energy"]
