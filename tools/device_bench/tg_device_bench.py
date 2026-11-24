@@ -4,15 +4,16 @@ served chat requests and the standard on-device bench. Writes one JSON file and 
 
   make tg                                                              # once
   tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 15-30 min on an M5, on mains, Mac left alone
-  tools/device_bench/tg_device_bench.py --model ... --only parity      # under a minute, battery is fine
+  tools/device_bench/tg_device_bench.py --model ... --only parity      # two minutes, battery is fine
   tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
 
 What it runs, in order (--only picks a subset):
 
 - parity: greedy generations of three prompts (short, thinking on, a ~3k-token prompt) with MTP off
-  and with 2 drafts, and every position's logits over a fixed text (tg_cli --dump). Against the
-  reference in refs/<model sha256[:12]>.json, on both prefill paths (the M5's and the M1-M4's): the
+  and with 2 drafts, and every position's logits over a fixed text (tg_cli --dump), with the 8-bit
+  KV cache and again with the 16-bit one. Against the reference's runs with the same cache in
+  refs/<model sha256[:12]>.json, on both prefill paths (the M5's and the M1-M4's): the
   dump's sha256 (equal = bit-identical logits), argmax agreement, and each generation token for
   token. Within this Mac, MTP 2 must give the same tokens as MTP off.
 - served (the headline): tg_server with MTP off, 1 and 2 drafts, 4 prompts x 3 samplers x 512
@@ -21,8 +22,12 @@ What it runs, in order (--only picks a subset):
   --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
   parity then also checks that MTP 2 with lookup gives MTP off's tokens.
 - bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
-  energy over a 1,024-token decode (--full adds the MLPerf pairs, 64k, 16k/32k TTFT and an
-  8-bit KV cache).
+  energy over a 1,024-token decode, with the 16-bit KV cache (WHITTLE_KV=f16, as llama.cpp and MLX
+  keep theirs); then tg128, pp512 and decode at depth 0-32k again with the 8-bit cache, the
+  engine's default, which changes decode as the context grows (--full adds the MLPerf pairs, 64k,
+  16k/32k TTFT, and the whole set with the 8-bit cache).
+Served chat runs with the 8-bit cache, the default (its prompts are short, so the cache hardly
+matters there), and each arm's engine text names it.
 
 Served and bench refuse to start on battery or in Low Power Mode (it caps the GPU's clock); an
 idle-power check before each served arm, each bench arm and each energy run flags the result BUSY
@@ -319,11 +324,15 @@ LABEL = {"whittle": "Whittle ternary 9B"}
 def bench_arms(ctx):
     """name, family, model file, tg_bench_std kind, setting suffix, engine text, TTFT setting."""
     eng = ctx["engine"]
-    arms = [("whittle", "whittle", ctx["model"], "whittle", "", f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache", eng)]
-    if ctx["full"] and ctx["model"]:
-        arms.append(("whittle_q8", "whittle", ctx["model"], "whittle", ", 8-bit KV cache",
-                     f"Whittle tg_cli, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)", f"{eng}, 8-bit KV cache"))
+    # The 16-bit cache for the headline measures (as llama.cpp and MLX keep theirs, and as every earlier row was), and
+    # the 8-bit default beside it: decode at depth, where the two differ (the whole set with --full).
+    arms = [("whittle", "whittle", ctx["model"], "whittle", "", f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache", eng),
+            ("whittle_q8", "whittle", ctx["model"], "whittle", ", 8-bit KV cache",
+             f"Whittle tg_cli, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)", f"{eng}, 8-bit KV cache")]
     return [x for x in arms if x[1] in ctx["families"] and x[2]]
+
+
+SERVED_KV = "q8"  # served chat runs with the engine's default cache, named in each arm's engine text
 
 
 def served_arms(ctx):
@@ -338,7 +347,8 @@ def served_arms(ctx):
             if not ctx["model"]:
                 break
             name = f"whittle_{'mtp%d' % k if k else 'plain'}" + (f"_lookup{look[0]}" if look else "")
-            text = (f"Whittle tg_server, Metal, whittle-engine {eng}" + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
+            text = (f"Whittle tg_server, Metal, whittle-engine {eng}, 8-bit KV cache"
+                    + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
                     + ((" + " if k else ", ") + f"prompt {lookup_name(look)}" if look else ""))
             arms.append((name, "whittle", ctx["model"],
                          [tg, m, "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k), *lookup_args(look)],
@@ -451,7 +461,8 @@ def served(arms, out, power, budget):
             log(f"served {name}: {'; '.join(why)}; measuring anyway, flagged BUSY")
         port = free_port()
         logf = open(out / f"server_{name}.log", "w")
-        srv = subprocess.Popen([*cmd, "--port", str(port)], stdout=logf, stderr=subprocess.STDOUT)
+        srv = subprocess.Popen([*cmd, "--port", str(port)], stdout=logf, stderr=subprocess.STDOUT,
+                               env={**os.environ, "WHITTLE_KV": SERVED_KV})
         url = f"http://127.0.0.1:{port}"
         try:
             for _ in range(600):
@@ -632,20 +643,26 @@ def main(families=("whittle",), prog=None):
                 continue
             arms.append(arm)
         if arms:
-            bdir = out / f"bench_std_{'_'.join(sorted(families))}"
-            cmd = [sys.executable, str(TOOLS / "tg_bench_std.py"), "--rounds", "1", "--out", str(bdir)]
-            for name, fam, p, kind, *_ in arms:
-                binp = bin_dir / "tg_cli"
-                extra = ":WHITTLE_KV=q8" if name == "whittle_q8" else ":WHITTLE_KV=f16"  # each arm names its cache: the default is 8-bit
-                cmd += ["--arm", f"{name}={kind}:{binp}:{p}{extra}"]
-            if a.smoke:
-                cmd += ["--quick", "--skip", "idle,mlperf,qcom,depth,energy"]
-            elif not a.full:
-                cmd += ["--quick", "--skip", "mlperf"]
-            subprocess.run(cmd, check=True)
-            raw = json.loads((bdir / "bench_std.json").read_text())
+            skip = "idle,mlperf,qcom,depth,energy" if a.smoke else "mlperf" if not a.full else ""
+            # without --full the 8-bit arm measures only what the cache changes: decode at depth (and tg128, pp512)
+            groups = ([arms] if a.full or a.smoke else
+                      [[x for x in arms if x[0] != "whittle_q8"], [x for x in arms if x[0] == "whittle_q8"]])
+            raw = {}
+            for i, group in enumerate(g for g in groups if g):
+                extra_skip = ",qcom,energy" if group[0][0] == "whittle_q8" and not (a.full or a.smoke) else ""
+                bdir = out / f"bench_std_{'_'.join(sorted(families))}" / f"part{i}"
+                cmd = [sys.executable, str(TOOLS / "tg_bench_std.py"), "--rounds", "1", "--out", str(bdir)]
+                for name, fam, p, kind, *_ in group:
+                    kv = "q8" if name == "whittle_q8" else "f16"  # each arm names its cache: the default is 8-bit
+                    cmd += ["--arm", f"{name}={kind}:{bin_dir / 'tg_cli'}:{p}:WHITTLE_KV={kv}"]
+                if a.smoke or not a.full:
+                    cmd += ["--quick"]
+                if skip or extra_skip:
+                    cmd += ["--skip", (skip + extra_skip).strip(",")]
+                subprocess.run(cmd, check=True)
+                raw.update(json.loads((bdir / "bench_std.json").read_text())["rounds"][0])
             for name, fam, p, kind, suf, engine, ttft_set in arms:
-                b["arms"][name] = raw["rounds"][0][name]
+                b["arms"][name] = raw[name]
                 b["meta"][name] = [fam, str(p), kind, suf, engine, ttft_set]
                 b["when"][name] = run["when"]
                 b["skipped"].pop(name, None)
