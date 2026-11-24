@@ -61,6 +61,11 @@ typedef struct {
     int32_t n_context;      /* searched as well: a reply copies from the whole conversation, not only the new part */
 } whittle_lookup;
 
+/* The greedy token of a logits row: the largest value, ties to the lowest id (torch.argmax's
+ * choice), NEON-vectorised (about 60 us over 248k logits on an M5 Max, against about 0.3 ms
+ * for a scalar loop). The generator's greedy step uses it; benches timing decode should too. */
+int32_t whittle_argmax(const float *logits, int n);
+
 /* Called per emitted token; return non-zero to stop. */
 typedef int (*whittle_token_cb)(int32_t token, void *user);
 

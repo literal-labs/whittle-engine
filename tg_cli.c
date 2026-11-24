@@ -126,14 +126,12 @@ int main(int argc, char **argv) {
             if (!strcmp(kind, "decode")) {
                 if (a1 > 0 && whittle_session_eval(ts, rnd, a1, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
                 int32_t tok = 1000;
-                if (a1 > 0) { int b = 0; for (int j = 1; j < V; j++) if (lg[j] > lg[b]) b = j; tok = b; }
+                if (a1 > 0) tok = whittle_argmax(lg, V);
                 struct timespec t0, t1;
                 clock_gettime(CLOCK_MONOTONIC, &t0);
                 for (int i = 0; i < a2; i++) {
                     if (whittle_session_eval(ts, &tok, 1, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
-                    int b = 0;
-                    for (int j = 1; j < V; j++) if (lg[j] > lg[b]) b = j;
-                    tok = b;
+                    tok = whittle_argmax(lg, V);
                 }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 const double t = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
@@ -152,9 +150,7 @@ int main(int argc, char **argv) {
                         clock_gettime(CLOCK_MONOTONIC, &t0);
                         for (int i = 0; i < lens[li]; i++) {
                             if (whittle_session_eval(ts, &tok, 1, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
-                            int b = 0;
-                            for (int j = 1; j < V; j++) if (lg[j] > lg[b]) b = j;
-                            tok = b;
+                            tok = whittle_argmax(lg, V);
                         }
                         clock_gettime(CLOCK_MONOTONIC, &t1);
                         tt[li] = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
@@ -179,8 +175,7 @@ int main(int argc, char **argv) {
                 struct timespec t0, t1;
                 clock_gettime(CLOCK_MONOTONIC, &t0);
                 if (whittle_session_eval(ts, rnd, a1, lg)) { fprintf(stderr, "eval failed\n"); return 1; }
-                int b = 0;
-                for (int j = 1; j < V; j++) if (lg[j] > lg[b]) b = j;
+                const int32_t b = whittle_argmax(lg, V);
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 const double t = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
                 if (t < best) best = t;
