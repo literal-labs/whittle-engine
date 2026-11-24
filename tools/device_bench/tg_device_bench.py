@@ -3,7 +3,7 @@
 served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
 
   make tg                                                              # once
-  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 15-30 min on an M5, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 25-35 min on an M5, on mains, Mac left alone
   tools/device_bench/tg_device_bench.py --model ... --only parity      # two minutes, battery is fine
   tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
@@ -680,7 +680,7 @@ def main(families=("whittle",), prog=None):
     text = summary(res)
     if not res.get("bench", {}).get("arms") and not res.get("served"):
         text += ("\n**No measurements yet: this was the parity check only.** For the speed, memory and energy "
-                 "numbers, plug the Mac in and run the same command without `--only` (15-30 min on an M5 with a "
+                 "numbers, plug the Mac in and run the same command without `--only` (25-35 min on an M5 with a "
                  "fan; about 3 hours on a MacBook Air, which cools slowly before each measurement).\n")
     (out / "summary.md").write_text(text)
     print(text)
