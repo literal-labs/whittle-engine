@@ -71,7 +71,7 @@ You need a Whittle model file (`.whittlebin`; see [Model files](#model-files)).
 ```sh
 ./tg_cli model.whittlebin --metal --chat -p "Explain why the sky is blue." -n 256
 ./tg_cli model.whittlebin --metal --chat --mtp 2 -p "Write a haiku about rivers."
-WHITTLE_KV=q8 ./tg_cli model.whittlebin --metal --chat -p "..."   # 8-bit KV cache, for long contexts
+WHITTLE_KV=f16 ./tg_cli model.whittlebin --metal --chat -p "..."   # 16-bit KV cache (8-bit is the default)
 ```
 
 `tg_cli` with no arguments lists its options: sampling (`--temp`, `--top-p`, `--top-k`, `--seed`),
@@ -350,7 +350,7 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 
 | Variable | Effect |
 |---|---|
-| `WHITTLE_KV=q8` | 8-bit KV cache (llama.cpp's q8_0 layout): less memory, faster decode at long context |
+| `WHITTLE_KV=f16` | 16-bit KV cache. The default is 8-bit (llama.cpp's q8_0 layout): half the cache's memory, faster decode from 4k of context, next-token KL under 0.002 nats against 16-bit |
 | `WHITTLE_TG_MM=0` | prefill on the bit-plane GEMM instead of the matrix units (the M1–M4 path) |
 | `WHITTLE_FA_MM=0` | prefill attention on the simdgroup flash attention instead of the matrix units |
 | `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage (`=2` also times the FFN's coders, the norm and SiLU·up, on their own) |
