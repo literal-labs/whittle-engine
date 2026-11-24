@@ -301,6 +301,10 @@ static int lookup_draft(const int32_t *h, int n, int m, int k, int32_t *out) {
     return 0;
 }
 
+int32_t whittle_argmax(const float *logits, int n) {
+    return n > 0 ? argmax_id(logits, n, NULL) : -1;
+}
+
 int whittle_generate(whittle_session *s, const int32_t *prompt, int n_prompt,
                      const whittle_sampler *smp_in, int mtp_drafts, int max_new,
                      whittle_token_cb cb, void *user, whittle_gen_stats *stats) {
