@@ -11,8 +11,9 @@ What it measures (every figure is greedy, no sampling, random token prompts):
   MLPerf's own prompts (OpenOrca, GovReport) are not used; lengths only.
 - Qualcomm AI Hub: prefill tok/s and the TTFT range, 128 tokens to a full 4096-token context.
 - Long context: decode tok/s at depths 0, 4k, 16k, 32k, 64k (OSL 128 after a depth-D prefill).
-- Energy: macmon's all_power (CPU + GPU + ANE + DRAM, IOReport; not the display,
-  the charger or the rest of the board) during a sustained 1,024-token decode, as mWh per
+- Energy: macmon's all_power (CPU + GPU + ANE, IOReport; not DRAM, which macmon reports apart as
+  ram_power and is recorded beside it, nor the display, the charger or the rest of the board)
+  during a sustained 1,024-token decode, as mWh per
   generated token, two ways: total (all_power / tok/s) and net (minus an idle baseline). The idle
   baseline is taken per arm, right before its run, after the GPU has cooled, as the median over
   IDLE_S seconds; its spread is recorded, since background work on the Mac moves it. Total is
@@ -146,7 +147,8 @@ def _tps(arm, D, N):
 
 
 class Power:
-    """macmon pipe sampler: all_power = CPU + GPU + ANE + DRAM (W)."""
+    """macmon pipe sampler (W): each sample (time, all_power, gpu_power, GPU temp, GPU MHz, cpu_power, ram_power).
+    macmon's all_power is CPU + GPU + ANE; DRAM is ram_power, apart."""
 
     def __init__(self, interval_ms=200):
         self.p = subprocess.Popen(["macmon", "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
@@ -160,7 +162,7 @@ class Power:
             try:
                 d = json.loads(line)
                 self.samples.append((time.time(), d["all_power"], d["gpu_power"], d["temp"]["gpu_temp_avg"],
-                                     d["gpu_freq_mhz"], d["cpu_power"]))
+                                     d["gpu_freq_mhz"], d["cpu_power"], d.get("ram_power", 0.0)))
             except (ValueError, KeyError):
                 pass
 
@@ -246,7 +248,9 @@ def energy(arm, power, N=1024):
     # the decode is the last N/rate seconds of the run; the rest is model load and warm-up
     dec = [x for x in s if x[0] >= t1 - N / rate]
     w = statistics.mean(x[1] for x in dec) if dec else float("nan")
-    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w,
+    ram = statistics.mean(x[6] for x in dec) if dec else float("nan")
+    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w, "ram_w": ram,
+            "mwh_per_tok_with_dram": (w + ram) / rate / 3.6,
             "mwh_per_tok_total": w / rate / 3.6, "mwh_per_tok_net": (w - idle_w) / rate / 3.6,
             "mwh_per_tok": (w - idle_w) / rate / 3.6,  # = net; the key earlier result files use
             "power_source": power_source(),

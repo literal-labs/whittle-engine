@@ -208,8 +208,10 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             if en and en["idle_w"] <= IDLE_MAX_W:
                 rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                        "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"] * 3.6,
-                                       "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, "
-                                                       f"not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
+                                       "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE; DRAM, "
+                                                       f"which macmon reports apart, not included"
+                                                       + (f": {en['ram_w']:.2f} W more" if en.get("ram_w") is not None else "")
+                                                       + f"; not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                        f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
             if name == "whittle" and not busy:
                 gb = model_gb(res, folder)
@@ -248,6 +250,43 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             rows["energy"].append({**base(), "setting": setting, "decoding": dec, "sampler": "", "engine": engine,
                                    "basis": "", "value": a["mwh_per_tok"] * 3.6,
                                    "source": src + f"; macmon all_power {a['all_w']:.2f} W over each reply's decode"})
+    set_name = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
+    for name, a in (res.get("workloads") or {}).items():
+        if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")):
+            continue
+        used.add(a.get("when"))
+        k, lk = a["mtp"], a.get("lookup")
+        lk_text = (f"lookup {lk[0]}" + (f", drafts up to {lk[1]}" if lk[1] else "")) if lk else ""
+        suffix = (f", {drafts(k)}" if k else "") + ((" + " if k else ", ") + lk_text if lk else "")
+        dec = "speculative" if k or lk else "plain"
+        for sname, x in (a.get("sets") or {}).items():
+            src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server, the {x['prompts']} {set_name[sname]} "
+                   f"prompts of tools/device_bench/workloads.json, each through the chat template with thinking off, "
+                   f"greedy, {x['tokens'] // max(x['prompts'], 1)} tokens with end of sequence ignored; the set's pooled "
+                   f"tokens ({x['tokens']}) over its pooled decode seconds ({x['decode_s']:.2f} s, the server's timings); "
+                   f"{name}" + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "") + par)
+            rows["throughput"].append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts{suffix}",
+                                       "decoding": dec, "sampler": "greedy", "engine": a["engine"], "basis": "",
+                                       "value": x["tps"], "source": src})
+    for name, a in (res.get("request") or {}).items():
+        if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")) or "j_cpu_gpu" not in a:
+            continue
+        used.add(a.get("when"))
+        k = a["mtp"]
+        dec = "speculative" if k else "plain"
+        setting = f"{a['prompt_tokens']}-token prompt, {a['tokens']}-token decode" + (f", {drafts(k)}" if k else "")
+        src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server /v1/completions, a {a['prompt_tokens']}-token "
+               f"prompt and {a['tokens']} generated tokens (end of sequence ignored, greedy), the model warm; energy over "
+               f"the whole request from macmon, median of {len(a['reps'])} requests at {a['tps']:.1f} tok/s; {name}" + par)
+        for basis, key, net, what in (("CPU and GPU only", "j_cpu_gpu", "j_cpu_gpu_net", "macmon cpu_power + gpu_power"),
+                                      ("with DRAM", "j_dram", "j_dram_net",
+                                       "macmon all_power + ram_power (CPU + GPU + ANE + DRAM)")):
+            if key not in a:
+                continue
+            rows["energy"].append({**base(), "setting": f"{setting}, {basis}", "decoding": dec,
+                                   "sampler": "greedy", "engine": a["engine"], "basis": "",
+                                   "value": a[key], "source": src + f"; {what}, no idle subtracted"
+                                   + (f" (net of idle: {a[net]:.3f} J)" if net in a else "")})
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
                            "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "), "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"),
@@ -337,6 +376,21 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                             f"tokens over decode seconds summed over {len(a['runs'])} runs"
                             + (f", {a['accepted']} drafts accepted" if k else "")
                             + (f", {hot} run(s) started above nominal" if hot else "") + par})
+    set_name = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
+    for key, sets in (res.get("workloads") or {}).items():
+        k = int(key[3:])
+        for sname, x in sets.items():
+            hot = sum(r["thermal"][0] != "nominal" for r in x["runs"])
+            eng_w = (engine_q8 if x.get("kv") == "q8" and not envs else engine) + (f", {drafts(k)}" if k else "")
+            t.append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts" + (f", {drafts(k)}" if k else "")
+                      + suf, "decoding": "speculative" if k else "plain", "sampler": "greedy", "engine": eng_w, "basis": "",
+                      "value": x["tps"],
+                      "source": f"{where}: tg_cli --chat --no-think --ignore-eos, the {x['prompts']} {set_name[sname]} prompts "
+                                f"of tools/device_bench/workloads.json, greedy, {x['tokens'] // max(x['prompts'], 1)} tokens "
+                                f"each, MTP off/1/2 rotated prompt by prompt; the set's pooled tokens ({x['tokens']}) over "
+                                f"its pooled decode seconds ({x['decode_s']:.2f} s)"
+                                + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "")
+                                + (f", {hot} run(s) started above nominal" if hot else "") + par})
     en = (res.get("energy") or {}).get("whittle")
     if en and "J_per_token" in en:  # joules need the battery's capacity (--battery-wh); summary.md has the battery %
         e = res["energy"]
@@ -468,7 +522,7 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
             rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                    "sampler": "", "basis": "", "value": en["j_per_tok"],
                                    "source": f"{src}: 1-token prompt, 1,024-token decode, macmon all_power "
-                                             f"{en['all_w']:.2f} W (CPU + GPU + ANE + DRAM, not wall power; no idle "
+                                             f"{en['all_w']:.2f} W (CPU + GPU + ANE, without DRAM; not wall power; no idle "
                                              f"subtracted, idle {en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, "
                                              f"GPU {en['gpu_mhz']:.0f} MHz"})
         mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []

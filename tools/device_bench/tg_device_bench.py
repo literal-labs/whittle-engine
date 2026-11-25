@@ -3,7 +3,7 @@
 served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
 
   make tg                                                              # once
-  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 25-35 min on an M5, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 40-55 min on an M5, on mains, Mac left alone
   tools/device_bench/tg_device_bench.py --model ... --only parity      # two minutes, battery is fine
   tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
@@ -21,6 +21,17 @@ What it runs, in order (--only picks a subset):
   (tokens per joule). With --lookup M, the same three again with prompt lookup on (tg_server
   --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
   parity then also checks that MTP 2 with lookup gives MTP off's tokens.
+- workloads: tg_server with MTP off, 1 and 2 drafts (and with --lookup, each with prompt lookup) on three
+  prompt sets in workloads.json: 12 copy-heavy prompts (edit or test a module and return it), 24 everyday
+  ones (8 categories x 3) and 22 coding-agent turns whose answers copy what the context holds. Each prompt
+  through the chat template with thinking off, greedy, 256 tokens with end of sequence ignored; a set's
+  rate is its pooled tokens over its pooled decode seconds (the server's own timings), with the pooled
+  draft acceptance. The sets the speculative-decoding comparisons use.
+- request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
+  prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
+  whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
+  macmon's DRAM power added, each total and net of the idle draw measured before the arm. MTP off and
+  2 drafts. (macmon's all_power, which the other steps report, is CPU + GPU + ANE: DRAM is apart.)
 - bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
   energy over a 1,024-token decode, with the 16-bit KV cache (WHITTLE_KV=f16, as llama.cpp and MLX
   keep theirs); then tg128, pp512 and decode at depth 0-32k again with the 8-bit cache, the
@@ -440,39 +451,79 @@ def request(url, prompt, think, samp, power):
     return out
 
 
-def served(arms, out, power, budget):
-    res = {}
-    for name, fam, path, cmd, k, engine, look in arms:
-        ok, need = fits(path, budget)
-        if not ok:
-            res[name] = {"family": fam, "skipped": f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use "
-                                                  f"{budget / 2**30:.1f} GB"}
-            log(f"served {name}: {res[name]['skipped']}")
-            continue
-        bs.cool()
-        t = bs.recent_gpu_temp(power)
-        hot = t is not None and t >= bs.COOL_C
-        base = bs.idle(power)
-        busy = base["w"] > IDLE_MAX_W
-        if busy or hot:
-            why = ([f"something else is drawing power (idle {base['w']:.2f} W, above {IDLE_MAX_W:.0f} W)"] if busy else []) + \
-                  ([f"the GPU is still above {bs.COOL_C:.0f} C from the last run"
-                    + (" (a smoke check skips the cool-down)" if bs.COOL_MAX_S == 0 else "")] if hot else [])
-            log(f"served {name}: {'; '.join(why)}; measuring anyway, flagged BUSY")
+def ready(step, name, path, power, budget):
+    """Before an arm: whether it fits (else the skip reason), then a cool GPU and an idle check. Returns
+    (skip reason or None, idle baseline, busy)."""
+    ok, need = fits(path, budget)
+    if not ok:
+        why = f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use {budget / 2**30:.1f} GB"
+        log(f"{step} {name}: {why}")
+        return why, None, False
+    bs.cool()
+    t = bs.recent_gpu_temp(power)
+    hot = t is not None and t >= bs.COOL_C
+    base = bs.idle(power)
+    busy = base["w"] > IDLE_MAX_W
+    if busy or hot:
+        why = ([f"something else is drawing power (idle {base['w']:.2f} W, above {IDLE_MAX_W:.0f} W)"] if busy else []) + \
+              ([f"the GPU is still above {bs.COOL_C:.0f} C from the last run"
+                + (" (a smoke check skips the cool-down)" if bs.COOL_MAX_S == 0 else "")] if hot else [])
+        log(f"{step} {name}: {'; '.join(why)}; measuring anyway, flagged BUSY")
+    return None, base, busy or hot
+
+
+class Server:
+    """tg_server on a free port with the served cache, up once /health answers; stopped on exit."""
+
+    def __init__(self, cmd, out, name):
+        self.cmd, self.logpath = cmd, out / f"server_{name}.log"
+
+    def __enter__(self):
         port = free_port()
-        logf = open(out / f"server_{name}.log", "w")
-        srv = subprocess.Popen([*cmd, "--port", str(port)], stdout=logf, stderr=subprocess.STDOUT,
-                               env={**os.environ, "WHITTLE_KV": SERVED_KV})
-        url = f"http://127.0.0.1:{port}"
+        self.logf = open(self.logpath, "w")
+        self.srv = subprocess.Popen([*self.cmd, "--port", str(port)], stdout=self.logf, stderr=subprocess.STDOUT,
+                                    env={**os.environ, "WHITTLE_KV": SERVED_KV})
+        self.url = f"http://127.0.0.1:{port}"
         try:
             for _ in range(600):
                 try:
-                    urllib.request.urlopen(url + "/health", timeout=2)
-                    break
+                    urllib.request.urlopen(self.url + "/health", timeout=2)
+                    return self
                 except OSError:
-                    if srv.poll() is not None:
-                        raise RuntimeError(f"{Path(cmd[0]).name} exited; see {out / f'server_{name}.log'}")
+                    if self.srv.poll() is not None:
+                        raise RuntimeError(f"{Path(self.cmd[0]).name} exited; see {self.logpath}")
                     time.sleep(1)
+            raise RuntimeError(f"{Path(self.cmd[0]).name} did not come up; see {self.logpath}")
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_):
+        self.srv.terminate()
+        self.srv.wait()
+        self.logf.close()
+
+
+def post(url, path, body):
+    req = urllib.request.Request(url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        return json.loads(r.read())
+
+
+# tg_server's demo behaviour off, as request() sends it
+PLAIN = dict(builtin_tools=[], no_tools_system="", system_prompt="", loop_restarts=0, loop_line_repeats=0,
+             answer_repeat_window=0, penalty_protect=0)
+
+
+def served(arms, out, power, budget):
+    res = {}
+    for name, fam, path, cmd, k, engine, look in arms:
+        skip, base, busy = ready("served", name, path, power, budget)
+        if skip:
+            res[name] = {"family": fam, "skipped": skip}
+            continue
+        with Server(cmd, out, name) as s:
+            url = s.url
             request(url, PROMPTS[0][1], True, SAMPLERS[0][1], None)  # warm-up
             runs = []
             for pname, prompt, think in PROMPTS:
@@ -483,7 +534,7 @@ def served(arms, out, power, budget):
                     pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok'] * 3.6:.3f} J/tok" if "all_w" in r else ""
                     log(f"served {name} {pname} {sname}: {r['tps']:.1f} tok/s, ttft {r['ttft']:.3f}s{pw}")
             a = res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
-                             "runs": runs, "idle": base, "busy": busy or hot,
+                             "runs": runs, "idle": base, "busy": busy,
                              "tps": statistics.mean(r["tps"] for r in runs),
                              "ttft_s": statistics.median(r["ttft"] for r in runs)}
             e = [r for r in runs if "all_w" in r]
@@ -498,10 +549,145 @@ def served(arms, out, power, budget):
                                         f"{sum(r.get('lookup_steps') or 0 for r in runs)} steps")
                 a["by_prompt"] = {p: statistics.mean(r["tps"] for r in runs if r["prompt"] == p)
                                   for p in dict.fromkeys(r["prompt"] for r in runs)}
-        finally:
-            srv.terminate()
-            srv.wait()
-            logf.close()
+    return res
+
+
+# ------------------------------------------------------------------ workloads
+
+def load_workloads():
+    """The three prompt sets, in order: copy_heavy, everyday (its 8 categories flattened), agentic."""
+    w = json.loads((HERE / "workloads.json").read_text())
+    return {"copy_heavy": w["copy_heavy"], "everyday": [p for v in w["everyday"].values() for p in v],
+            "agentic": w["agentic"]}
+
+
+WORKLOADS = load_workloads()
+WORKLOAD_NAME = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
+WORKLOAD_TOKENS = 256
+
+
+def workloads(arms, out, power, budget):
+    """Each arm on every prompt of each set: chat template, thinking off, greedy, WORKLOAD_TOKENS with end of
+    sequence ignored. A set's rate is its pooled tokens over its pooled decode seconds (the server's timings)."""
+    res = {}
+    for name, fam, path, cmd, k, engine, look in arms:
+        skip, base, busy = ready("workloads", name, path, power, budget)
+        if skip:
+            res[name] = {"family": fam, "skipped": skip}
+            continue
+        with Server(cmd, out, name) as s:
+            def ask(prompt, n):
+                return post(s.url, "/v1/chat/completions",
+                            dict(model="m", messages=[{"role": "user", "content": prompt}], max_tokens=n,
+                                 ignore_eos=True, temperature=0.0, top_k=1, seed=0, stream=False,
+                                 chat_template_kwargs={"enable_thinking": False}, **PLAIN))
+            ask(WORKLOADS["everyday"][0], 16)  # warm-up
+            sets = {}
+            for wname, prompts in WORKLOADS.items():
+                per = []
+                for i, prompt in enumerate(prompts):
+                    t = ask(prompt, WORKLOAD_TOKENS)["timings"]
+                    per.append({"prompt": i, "prompt_n": t.get("prompt_n"), "n": t["predicted_n"],
+                                "ms": t["predicted_ms"], "drafts": t.get("draft_n") or 0,
+                                "accepted": t.get("draft_n_accepted") or 0})
+                n, ms = sum(p["n"] for p in per), sum(p["ms"] for p in per)
+                d, acc = sum(p["drafts"] for p in per), sum(p["accepted"] for p in per)
+                sets[wname] = {"prompts": len(per), "tokens": n, "decode_s": ms / 1e3, "tps": n / (ms / 1e3),
+                               "drafts": d, "accepted": acc, "per_prompt": per}
+                short = [p["prompt"] for p in per if p["n"] != WORKLOAD_TOKENS]
+                if short:
+                    sets[wname]["short"] = short
+                log(f"workloads {name} {wname}: {n / (ms / 1e3):.1f} tok/s over {len(per)} prompts"
+                    + (f", {acc} of {d} drafts accepted" if d else "")
+                    + (f"; {len(short)} replies under {WORKLOAD_TOKENS} tokens" if short else ""))
+        res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
+                     "idle": base, "busy": busy, "sets": sets}
+    return res
+
+
+# ------------------------------------------------------------------ request energy
+
+REQUEST_PROMPT_TOKENS = 64
+REQUEST_TOKENS = 512
+REQUEST_REPS = 5
+REQUEST_TEXT = ("The lighthouse stood at the end of a long stone pier, and every evening the keeper climbed its "
+                "spiral stairs to light the lamp. Ships far out at sea watched for its beam, which swept across "
+                "the dark water in a slow and steady circle. On stormy nights the waves broke over the pier and "
+                "the keeper stayed awake until dawn, listening to the wind and writing in his logbook.")
+
+
+def request_prompt(url):
+    """A raw-text prompt of exactly REQUEST_PROMPT_TOKENS tokens: the longest prefix of REQUEST_TEXT, by words,
+    that the server reads as that many (its timings' prompt_n)."""
+    words = REQUEST_TEXT.split()
+
+    def count(m):
+        t = post(url, "/v1/completions", dict(model="m", prompt=" ".join(words[:m]), max_tokens=1, temperature=0.0,
+                                              stream=False, **PLAIN))["timings"]
+        return t["prompt_n"]
+
+    lo, hi = 1, len(words)
+    while lo < hi:  # the largest m with count(m) <= target
+        mid = (lo + hi + 1) // 2
+        if count(mid) <= REQUEST_PROMPT_TOKENS:
+            lo = mid
+        else:
+            hi = mid - 1
+    text = " ".join(words[:lo])
+    return text, count(lo)
+
+
+def window_w(power, t0, t1):
+    """Mean CPU + GPU, and CPU + GPU + ANE + DRAM (all_power plus ram_power), in W over [t0, t1]."""
+    s = power.window(t0, t1)
+    if not s:
+        return None, None
+    return statistics.mean(x[5] + x[2] for x in s), statistics.mean(x[1] + x[6] for x in s)
+
+
+def request_energy(arms, out, power, budget):
+    """Joules per generated token of one request (REQUEST_PROMPT_TOKENS in, REQUEST_TOKENS out, warm), over the
+    whole request, REQUEST_REPS times; CPU + GPU, and with DRAM, each total and net of the arm's idle draw."""
+    res = {}
+    for name, fam, path, cmd, k, engine, look in arms:
+        skip, base, busy = ready("request", name, path, power, budget)
+        if skip:
+            res[name] = {"family": fam, "skipped": skip}
+            continue
+        t_idle = time.time()
+        time.sleep(bs.IDLE_S)
+        idle_cg, idle_all = window_w(power, t_idle, time.time())
+        with Server(cmd, out, name) as s:
+            text, n_prompt = request_prompt(s.url)
+            body = dict(model="m", prompt=text, max_tokens=REQUEST_TOKENS, ignore_eos=True, temperature=0.0, top_k=1,
+                        seed=0, stream=False, **PLAIN)
+            post(s.url, "/v1/completions", body)  # warm
+            reps = []
+            for _ in range(REQUEST_REPS):
+                time.sleep(1)
+                t0 = time.time()
+                t = post(s.url, "/v1/completions", body)["timings"]
+                t1 = time.time()
+                cg, al = window_w(power, t0, t1)
+                n = t["predicted_n"]
+                r = {"s": t1 - t0, "n": n, "prompt_n": t.get("prompt_n"), "tps": n / (t["predicted_ms"] / 1e3),
+                     "drafts": t.get("draft_n") or 0, "accepted": t.get("draft_n_accepted") or 0}
+                if cg is not None:
+                    r.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
+                    if idle_cg is not None:
+                        r.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
+                reps.append(r)
+                log(f"request {name}: {r['s']:.2f} s, {r['tps']:.1f} tok/s"
+                    + (f", CPU+GPU {cg:.2f} W, {r['j_cpu_gpu']:.3f} J/token" if cg is not None else ""))
+        a = res[name] = {"family": fam, "mtp": k, "engine": engine, "idle": base, "busy": busy, "prompt": text,
+                         "prompt_tokens": n_prompt, "tokens": REQUEST_TOKENS, "reps": reps,
+                         "idle_cpu_gpu_w": idle_cg, "idle_with_dram_w": idle_all}
+        for key in ("tps", "j_cpu_gpu", "j_dram", "j_cpu_gpu_net", "j_dram_net", "cpu_gpu_w", "dram_w"):
+            v = [r[key] for r in reps if key in r]
+            if v:
+                a[key] = statistics.median(v)
+        if k:
+            a["accepted"] = f"{sum(r['accepted'] for r in reps)} of {sum(r['drafts'] for r in reps)}"
     return res
 
 
@@ -524,7 +710,7 @@ def main(families=("whittle",), prog=None):
         ap.add_argument("--make-ref", action="store_true", help="write this Mac's parity as the reference")
     ap.add_argument("--bin-dir", default=str(REPO), help="where tg_cli and tg_server are (default: repo root)")
     ap.add_argument("--out", help="result directory (default: device_bench_<Mac>_<date>, with --smoke ..._smoke; an existing one is added to)")
-    steps = "parity,served,bench" if "whittle" in families else "served,bench"
+    steps = "parity,served,workloads,request,bench" if "whittle" in families else "served,bench"
     ap.add_argument("--only", default=steps, help=f"comma list of {steps}")
     ap.add_argument("--full", action="store_true", help="bench with the MLPerf pairs, 64k depth, 16k/32k TTFT "
                                                         "(and Whittle with an 8-bit KV cache); several hours")
@@ -540,8 +726,10 @@ def main(families=("whittle",), prog=None):
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
     if a.smoke:
-        global PROMPTS, SAMPLERS, N_SERVED
+        global PROMPTS, SAMPLERS, N_SERVED, WORKLOAD_TOKENS, REQUEST_TOKENS, REQUEST_REPS
         PROMPTS, SAMPLERS, N_SERVED = PROMPTS[:1], SAMPLERS[:1], 64
+        WORKLOADS.update({k: v[:1] for k, v in WORKLOADS.items()})
+        WORKLOAD_TOKENS, REQUEST_TOKENS, REQUEST_REPS = 32, 32, 1
         bs.COOL_MAX_S, bs.IDLE_S = 0, 2
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("needs an Apple-silicon Mac")
@@ -552,7 +740,7 @@ def main(families=("whittle",), prog=None):
         for b in ("tg_cli", "tg_server"):
             if not (bin_dir / b).exists():
                 sys.exit(f"{bin_dir / b} not found: run make tg in {REPO}")
-    if only & {"bench", "served"}:
+    if only & {"bench", "served", "workloads", "request"}:
         if not shutil.which("macmon"):
             sys.exit("macmon not found: brew install macmon")
         if not on_mains() and not a.allow_battery:
@@ -629,6 +817,19 @@ def main(families=("whittle",), prog=None):
         finally:
             power.close()
         save()
+    for step, fn, pick in (("workloads", workloads, lambda x: True),
+                           ("request", request_energy, lambda x: x[4] in (0, 2) and not x[6])):
+        if step not in only:
+            continue
+        power = bs.POWER = bs.Power()
+        try:
+            arms = fn([x for x in served_arms(ctx) if pick(x)], out, power, budget)
+            for x in arms.values():
+                x["when"] = run["when"]
+            res.setdefault(step, {}).update(arms)
+        finally:
+            power.close()
+        save()
     if "bench" in only:
         b = res.setdefault("bench", {})
         for k in ("arms", "meta", "skipped", "when"):
@@ -675,10 +876,10 @@ def main(families=("whittle",), prog=None):
     save()
     clean = all(r["power"].startswith("AC Power") and r.get("power_after", "AC Power").startswith("AC Power")
                 and not r.get("smoke") and not r.get("low_power") for r in res["runs"])
-    if only & {"bench", "served"} and not clean:
+    if only & {"bench", "served", "workloads", "request"} and not clean:
         log("a run was on battery, in Low Power Mode or a smoke run: treat these numbers as a check only")
     text = summary(res)
-    if not res.get("bench", {}).get("arms") and not res.get("served"):
+    if not res.get("bench", {}).get("arms") and not res.get("served") and not res.get("workloads"):
         text += ("\n**No measurements yet: this was the parity check only.** For the speed, memory and energy "
                  "numbers, plug the Mac in and run the same command without `--only` (25-35 min on an M5 with a "
                  "fan; about 3 hours on a MacBook Air, which cools slowly before each measurement).\n")
@@ -769,6 +970,40 @@ def summary(res):
                                             for p in pnames if any(r["prompt"] == p for r in a["runs"])}
                 L.append(f"| {name} | " + " | ".join(f"{bp[p]:.1f}" if p in bp else "-" for p in pnames) + " |")
             L.append("")
+        L.append("")
+    w = res.get("workloads") or {}
+    if w:
+        names = list(WORKLOAD_NAME)
+        L += [f"## Prompt sets (thinking off, greedy, {WORKLOAD_TOKENS} tokens; pooled decode tok/s, drafts accepted)", "",
+              "| Arm | " + " | ".join(f"{WORKLOAD_NAME[n]} ({len(WORKLOADS[n])})" for n in names) + " |",
+              "|---|" + "---|" * len(names)]
+        for name, a in w.items():
+            if a.get("skipped"):
+                L.append(f"| {name} | {a['skipped']} |" + " |" * (len(names) - 1))
+                continue
+            cells = []
+            for n in names:
+                x = (a.get("sets") or {}).get(n)
+                cells.append(f"{x['tps']:.1f}" + (f" ({x['accepted'] / x['drafts']:.0%})" if x and x["drafts"] else "")
+                             if x else "-")
+            L.append(f"| {name}{' (BUSY: re-run)' if a.get('busy') else ''} | " + " | ".join(cells) + " |")
+        L.append("")
+    q = res.get("request") or {}
+    if q:
+        L += [f"## One request's energy ({REQUEST_PROMPT_TOKENS}-token prompt, {REQUEST_TOKENS} generated, warm; "
+              f"median of {REQUEST_REPS})", "",
+              "CPU + GPU is what powermetrics-based figures measure; with DRAM adds macmon's ram_power (and the ANE, "
+              "idle here). Net subtracts the idle draw measured before the arm.", "",
+              "| Arm | Prompt tokens | Decode tok/s | CPU + GPU W | J/token, CPU + GPU (net) | J/token, with DRAM (net) |",
+              "|---|---|---|---|---|---|"]
+        for name, a in q.items():
+            if a.get("skipped"):
+                L.append(f"| {name} | {a['skipped']} | | | | |")
+                continue
+            f = lambda key: f"{a[key]:.3f}" if key in a else "-"  # noqa: E731
+            L.append(f"| {name}{' (BUSY: re-run)' if a.get('busy') else ''} | {a['prompt_tokens']} | {a['tps']:.1f} | "
+                     f"{a.get('cpu_gpu_w', float('nan')):.2f} | {f('j_cpu_gpu')} ({f('j_cpu_gpu_net')}) | "
+                     f"{f('j_dram')} ({f('j_dram_net')}) |")
         L.append("")
     b = res.get("bench") or {}
     if b.get("arms") or b.get("skipped"):

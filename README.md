@@ -347,6 +347,8 @@ untested.
    battery's capacity for joules: the iPhone 17 Pro's, 16.56 Wh in regulatory filings, is built in; other
    phones' capacities differ by region, so pass yours). A run that skipped energy says so in `summary.md`:
    measure it later with `python3 ios/iphone_bench.py --energy-only --out <the run's folder>`, unplugged.
+   `--workloads` adds the Mac bench's copy-heavy and everyday prompt sets with MTP off, 1 and 2 drafts
+   (about 45 minutes more).
 
 **The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
 also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
@@ -366,7 +368,7 @@ Mac account's full name).
 ```sh
 tools/device_bench/setup.sh                                                            # once: macmon, tg_cli, tg_server
 python3 tools/device_bench/tg_device_bench.py --model model.whittlebin --only parity   # 1. check: two minutes, battery is fine
-python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 25–35 min on an M5 with a fan, on mains
+python3 tools/device_bench/tg_device_bench.py --model model.whittlebin                  # 2. measure: 40–55 min on an M5 with a fan, on mains
 ```
 
 Step 1 only checks the engine against the reference Mac and gives no numbers. It runs with the 8-bit KV cache
@@ -393,11 +395,14 @@ source (`AC Power; 100%; charged; Automatic`) in `device_bench.json`, `summary.m
 On the command line, `sudo pmset -a powermode 0` (or `2`) sets it on a Mac with the three-way setting.
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
-1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
+1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`: 12 copy-heavy prompts, 24
+everyday ones and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
+settings, measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
+512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the
-GPU takes to cool below 50 C before each measurement (about 25–35 minutes on an idle M5 MacBook Pro with `--lookup 8`, 4–5 hours on a MacBook Air, which
+GPU takes to cool below 50 C before each measurement (about 40–55 minutes on an idle M5 MacBook Pro with `--lookup 8`, 4–5 hours on a MacBook Air, which
 has no fan). The bench measures with the 16-bit KV cache, then decode at depth again
 with the 8-bit one, the default; served chat uses the default. `--full` adds 64k of context, first token at
 16k and 32k, the MLPerf pairs and the whole bench with the 8-bit cache. `--lookup 8` also serves each MTP setting with prompt lookup on

@@ -158,6 +158,8 @@ def main():
     ap.add_argument("--vision", default=str(next(iter(sorted(ROOT.glob("models/*vision*.whittlebin"))), "")),
                     help="the vision model, for the memory step (default: the one in ~/whittle-bench/models, if any)")
     ap.add_argument("--no-vision", action="store_true", help="skip the memory step even with a vision model")
+    ap.add_argument("--workloads", action="store_true", help="also the copy-heavy and everyday prompt sets with MTP 0 / 1 / 2 "
+                                                             "(about 45 minutes more)")
     a = ap.parse_args()
 
     model = Path(a.model).expanduser()
@@ -215,6 +217,8 @@ def main():
         step("Whittle's bench", [*common, "--only", "bench", *([] if a.quick else ["--full"])], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
+        if a.workloads:
+            step("copy-heavy and everyday prompt sets with MTP 0 / 1 / 2", [*common, "--only", "workloads"], env)
         if vision:
             step("app memory with the vision tower (8k and 32k context)", [*common, "--only", "memory", "--vision", str(vision)], env)
         if use_llama:

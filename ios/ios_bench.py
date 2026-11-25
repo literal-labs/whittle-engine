@@ -26,6 +26,11 @@ Steps (--only picks a subset):
   the 8-bit KV cache, the default (short prompts: the cache hardly matters here).
   tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
   comparable but the setting is "tg_cli generate", not "served".
+- workloads (not in the default list: about 45 minutes): the Mac bench's prompt sets
+  (tools/device_bench/workloads.json; --workload-sets picks them, copy-heavy and everyday by default), each
+  prompt through the chat template with thinking off, greedy, 256 tokens past end of sequence
+  (tg_cli --ignore-eos), MTP off, 1 and 2 drafts rotated prompt by prompt; a set's rate is its pooled
+  tokens over its pooled decode seconds, with the pooled draft acceptance.
 - llama (with --gguf, and an app built with --llama-ios): the bench's measures (tg128, pp512, time to
   first token, decode at 4k) and peak memory, for the same model as a GGUF through whittle-llama.cpp's
   llama-bench, linked into the same app.
@@ -438,6 +443,33 @@ def gen(ph, samplers):
     return g
 
 
+def workloads(ph, sets):
+    """Each prompt of each set with MTP off, 1 and 2 drafts, the three rotated prompt by prompt so drift
+    lands on each alike; pooled per set and MTP setting."""
+    res = {}
+    for wname in sets:
+        prompts = db.WORKLOADS[wname]
+        per = {k: [] for k in (0, 1, 2)}
+        for i, prompt in enumerate(prompts):
+            order = (0, 1, 2) if i % 2 == 0 else (2, 1, 0)
+            for k in order:
+                args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
+                        "--mtp", str(k), "--ctx", "8192", "--temp", "0"]
+                _, e, info = ph.run(f"workload_{wname}_{i}_mtp{k}", args, env={"WHITTLE_KV": KV_DEFAULT})
+                r = {"prompt": i, **tg_stats(e), "thermal": [info["thermal_start"], info["thermal_end"]]}
+                per[k].append(r)
+                log(f"workloads {wname} {i} mtp {k}: {r['tps']:.1f} tok/s over {r['n_gen']} "
+                    f"(thermal {info['thermal_start']} -> {info['thermal_end']})")
+        for k, runs in per.items():
+            n = sum(r["n_gen"] for r in runs)
+            s = sum(r["n_gen"] / r["tps"] for r in runs)
+            d, acc = sum(r["drafts"] for r in runs), sum(r["accepted"] for r in runs)
+            res.setdefault(f"mtp{k}", {})[wname] = {"prompts": len(runs), "tokens": n, "decode_s": s, "tps": n / s,
+                                                    "drafts": d, "accepted": acc, "kv": KV_DEFAULT, "runs": runs}
+            log(f"workloads {wname} mtp {k}: {n / s:.1f} tok/s pooled" + (f", {acc} of {d} drafts accepted" if d else ""))
+    return res
+
+
 SWEEP_JOBS = {  # name: (tg_cli args, how to read tok/s)
     "decode": (["--time", "decode:0:256", "--reps", "1", "--ctx", "300"], "time:256"),
     "decode4k": (["--time", "decode:4096:128", "--reps", "1", "--ctx", "4300"], "time:128"),
@@ -734,6 +766,21 @@ def summary(res):
             L.append(f"| {k[3:]} | {a['tps_mean']:.1f}{hot} | {a['tps_weighted']:.1f}{hot} | {a['ttft_median_s']:.2f} s | "
                      f"{a['accepted'] if k != 'mtp0' else ''} |")
         L.append("")
+    w = res.get("workloads")
+    if w:
+        sets = list(dict.fromkeys(s for a in w.values() for s in a))
+        L += [f"## Prompt sets (thinking off, greedy, {db.WORKLOAD_TOKENS} tokens; pooled decode tok/s, drafts accepted)", "",
+              "| MTP | " + " | ".join(f"{db.WORKLOAD_NAME[s]} ({len(db.WORKLOADS[s])})" for s in sets) + " |",
+              "|---|" + "---|" * len(sets)]
+        for k, a in w.items():
+            cells = []
+            for s in sets:
+                x = a.get(s)
+                hot = "*" if x and any(mark(r["thermal"]) for r in x["runs"]) else ""
+                cells.append(f"{x['tps']:.1f}{hot}" + (f" ({x['accepted'] / x['drafts']:.0%})" if x["drafts"] else "")
+                             if x else "-")
+            L.append(f"| {k[3:]} | " + " | ".join(cells) + " |")
+        L.append("")
     pr = res.get("profile")
     if pr:
         L += ["## Decode, GPU ms per stage (WHITTLE_TG_PROFILE=1, a command buffer per stage)", ""]
@@ -803,6 +850,8 @@ def main():
     ap.add_argument("--full", action="store_true", help="bench: decode at 16k and 32k too")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
     ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
+    ap.add_argument("--workload-sets", default="copy_heavy,everyday",
+                    help=f"workloads: comma list of {','.join(db.WORKLOADS)}")
     ap.add_argument("--greedy-only", action="store_true", help="gen with the greedy sampler only (a third of the time)")
     ap.add_argument("--env", default="", help="WHITTLE_* variables for every job, ';'-separated, e.g. WHITTLE_TG_MM=0;WHITTLE_KV=q8")
     ap.add_argument("--sweep", action="append", default=[], metavar="ENV",
@@ -873,6 +922,11 @@ def main():
         save()
     if "gen" in only:
         res["gen"] = gen(ph, db.SAMPLERS[:1] if a.greedy_only else db.SAMPLERS)
+        save()
+    if "workloads" in only:
+        res.setdefault("workloads", {})
+        for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w]).items():
+            res["workloads"].setdefault(k, {}).update(sets)
         save()
     if "profile" in only:
         res["profile"] = profile(ph, depths=(0, 4096) if LONG else (0,))

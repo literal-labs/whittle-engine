@@ -42,13 +42,15 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.whittlebin> [-p prompt | --ids a,b,c] [-n N] [--metal] [--mtp K]\n"
                         "       [--temp T] [--top-p P] [--top-k K] [--seed S] [--chat] [--no-think]\n"
-                        "       [--dump file.f32] [--greedy-ids] [--threads N] [--ctx N] [--lookup M] [--lookup-draft K]\n", argv[0]);
+                        "       [--dump file.f32] [--greedy-ids] [--threads N] [--ctx N] [--lookup M] [--lookup-draft K]\n"
+                        "       [--ignore-eos]\n", argv[0]);
         return 2;
     }
     const char *path = argv[1], *prompt = NULL, *ids_s = NULL, *dump = NULL;
     unsigned long long seed0 = 1;
     const char *time_spec = NULL;
     int draws = 0, reps = 3, n_new = 32, metal = 0, mtp = 0, chat = 0, think = 1, greedy_ids = 0, threads = 0, ctx = 8192;
+    int ignore_eos = 0; /* generate all -n tokens past end of sequence, for fixed-length benchmarks */
     whittle_lookup lookup = {.min_match = 0, .max_draft = 6};
     whittle_sampler smp;
     whittle_sampler_greedy(&smp);
@@ -71,6 +73,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-think")) think = 0;
         else if (!strcmp(a, "--dump") && v) { dump = v; i++; }
         else if (!strcmp(a, "--greedy-ids")) greedy_ids = 1;
+        else if (!strcmp(a, "--ignore-eos")) ignore_eos = 1;
         else if (!strcmp(a, "--threads") && v) { threads = atoi(v); i++; }
         else if (!strcmp(a, "--ctx") && v) { ctx = atoi(v); i++; }
         else if (!strcmp(a, "--draws") && v) { draws = atoi(v); i++; }
@@ -79,6 +82,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--seed0") && v) { seed0 = strtoull(v, NULL, 10); i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
+    smp.ignore_eos = ignore_eos;
     char err[512];
     whittle_engine_options opts;
     whittle_engine_options_init(&opts);
