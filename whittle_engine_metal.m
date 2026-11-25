@@ -12,6 +12,10 @@
 #import <Metal/Metal.h>
 
 #include <mach/vm_page_size.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <string.h>
 
 #include "whittle_engine_metal.h"
@@ -2962,28 +2966,61 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
          * timed step */
         if (ctx->dense_on) {
             const double t0 = wm_now();
-            ctx->dense_bufs = [NSMutableDictionary new];
-            __block NSUInteger bytes = 0;
+            __block NSUInteger bytes = 0, need = 0;
+            __block int sizing = 1;
             void (^repack)(const wm_lin *) = ^(const wm_lin *lin) {
                 if (!ctx->dense_on || lin->out_f <= 0 || lin->in_f % 128) return;
+                if (sizing) {
+                    need += (NSUInteger)lin->out_f * (NSUInteger)(lin->in_f / 128) * 26;
+                    return;
+                }
                 id<MTLBuffer> d = wm_dense_buf(ctx, lin);
                 if (!d) ctx->dense_on = 0;
                 bytes += d.length;
             };
-            for (int l = 0; l < cfg->n_layer + (cfg->has_mtp ? 1 : 0); l++) {
-                const wm_block *b = &ctx->blocks[l];
-                const wm_lin *ls[10] = {&b->attn_q, &b->attn_k, &b->attn_v, &b->attn_output, &b->ffn_gate,
-                                        &b->ffn_up, &b->ffn_down, &b->la_in_qkv, &b->la_in_z, &b->la_out};
-                for (int i = 0; i < 10; i++) repack(ls[i]);
+            void (^every)(void) = ^{
+                for (int l = 0; l < cfg->n_layer + (cfg->has_mtp ? 1 : 0); l++) {
+                    const wm_block *b = &ctx->blocks[l];
+                    const wm_lin *ls[10] = {&b->attn_q, &b->attn_k, &b->attn_v, &b->attn_output,
+                                            &b->ffn_gate, &b->ffn_up, &b->ffn_down, &b->la_in_qkv,
+                                            &b->la_in_z, &b->la_out};
+                    for (int i = 0; i < 10; i++) repack(ls[i]);
+                }
+                repack(&ctx->cfg.lm_head_lin);
+                repack(&ctx->cfg.plane_lin);
+                repack(&ctx->cfg.mtp_fc);
+            };
+            every();
+#if TARGET_OS_IPHONE
+            /* The repacked copy is allocated memory, which iOS counts against the app's limit
+             * (the mapped file is not): repack only with room left for the KV cache, the vision
+             * tower and a long context beside it, or an app near its limit is killed. */
+            {
+                const size_t avail = os_proc_available_memory();
+                /* 2 GB by default: the app's measured peak with the vision tower and a 32k
+                 * context. WHITTLE_DENSE_HEADROOM_GB lowers it for a short-context benchmark. */
+                const char *hv = getenv("WHITTLE_DENSE_HEADROOM_GB");
+                const size_t headroom = (size_t)((hv ? atof(hv) : 2.0) * 1e9);
+                if (avail < need + headroom) {
+                    fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: the repack needs %.2f GB and "
+                                    "%.2f GB is available (keeping %.1f GB free), ignored\n",
+                            (double)need / 1e9, (double)avail / 1e9, (double)headroom / 1e9);
+                    ctx->dense_on = 0;
+                }
             }
-            repack(&ctx->cfg.lm_head_lin);
-            repack(&ctx->cfg.plane_lin);
-            repack(&ctx->cfg.mtp_fc);
+#else
+            (void)need; /* the mapped file and the copy share the Mac's memory */
+#endif
+            sizing = 0;
+            if (ctx->dense_on) {
+                ctx->dense_bufs = [NSMutableDictionary new];
+                every();
+            }
             if (ctx->dense_on)
                 fprintf(stderr, "[whittle-metal] WHITTLE_DENSE=%d: %lu linears repacked to dense trits "
                                 "(%.2f GB more) in %.1f s\n", ctx->dense_on,
                         (unsigned long)ctx->dense_bufs.count, (double)bytes / 1e9, wm_now() - t0);
-            else {
+            else if (ctx->dense_bufs) {
                 fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: out of memory for the repack, ignored\n");
                 ctx->dense_bufs = nil;
             }
