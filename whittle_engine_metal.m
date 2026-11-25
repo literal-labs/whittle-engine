@@ -12,6 +12,10 @@
 #import <Metal/Metal.h>
 
 #include <mach/vm_page_size.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <string.h>
 
 #include "whittle_engine_metal.h"
@@ -1658,6 +1662,19 @@ typedef struct {
     wm_bindcache bc; /* valid for the encoder being built (single-threaded) */
     int kv_q8; /* WHITTLE_KV=q8: the KV cache as q8_0 blocks */
     int tg_r1, tg_ch1, tg_rv, tg_chv; /* tg_gemv's rows x chunks per lane: one activation row; several */
+    /* WHITTLE_DENSE (1: the one-row GEMVs, 2: every GEMV pass): tg_gemv_dense on a dense-trit
+     * copy of each ternary linear, made at load (wm_dense_buf), keyed by the linear's bits_off.
+     * The masks stay for the prefill GEMMs, so both copies are in memory. 0 = off. */
+    int dense_on;
+    id<MTLComputePipelineState> p_tg_dense[10]; /* tg_gemv_dense: the 4 gemv, 4 plane, 2 draft */
+    NSMutableDictionary<NSNumber *, id<MTLBuffer>> *dense_bufs;
+    /* A trit_pack file: the matrix-unit GEMM reads the dense trits in place (p_tg_mm_t). The
+     * other GEMMs read masks: eng_tg_trits_unpack turns one linear's trits back into masks in
+     * trit_scratch before its GEMM, the scratch made at first use, trit_scratch_max bytes (the
+     * largest linear a GEMM reads). */
+    id<MTLComputePipelineState> p_tg_unpack, p_tg_mm_t;
+    id<MTLBuffer> trit_scratch;
+    NSUInteger trit_scratch_max;
 } wm_ctx;
 
 /* tg_gemv's shape: rows per simdgroup x consecutive 32-input chunks per lane per step, for one
@@ -1942,6 +1959,12 @@ using namespace metal;
 
 #define TG_BLOCK 512
 #define TG_UNROLL _Pragma("clang loop unroll(full)")
+/* TG_XA (the host sets it on a trit_pack file): the planes after the sign are A_i = S ^ M_i, the
+ * words tg_gemv_dense's dot takes, rather than the magnitude bits M_i; only the dense GEMVs
+ * read planes on such a file. */
+#ifndef TG_XA
+#define TG_XA 0
+#endif
 
 static inline ushort tg_tobf(float f) {
     uint u = as_type<uint>(f);
@@ -2027,7 +2050,8 @@ static void tg_code(device ushort *xs, int k, device uchar *q, device const floa
         const uint mag = (uint)abs(qv);
         uint word[8];
         word[0] = (uint)(ulong)simd_ballot(qv < 0);
-        for (int b = 0; b < 7; b++) word[1 + b] = (uint)(ulong)simd_ballot(((mag >> b) & 1u) != 0u);
+        for (int b = 0; b < 7; b++)
+            word[1 + b] = (uint)(ulong)simd_ballot((((mag >> b) & 1u) != 0u) != (TG_XA && qv < 0));
         if (ln < 8u) pl[(ulong)(i / 32) * 8 + ln] = word[ln];
     }
     if (t == 0) *(device float *)q = s;
@@ -2250,6 +2274,188 @@ TG_GEMV(eng_tg_plane_m4, 4, 1)
 TG_GEMV(eng_tg_plane_m8, 8, 1)
 TG_GEMV(eng_tg_draft_head, 1, 2)
 TG_GEMV(eng_tg_draft_plane, 1, 3)
+
+/* tg_gemv on dense trits (a trit_pack file, or WHITTLE_DENSE's wm_dense_buf): a 128-input group
+ * is 26 bytes, byte j holding trits 5j..5j+4 base 3 (digit 1 = +1, 2 = -1), its level in the same
+ * levels array. 1.6875 bits a weight against the masks' 2.0625: 18% fewer bytes to stream.
+ *
+ * A lane takes a whole group of R weight rows. tg_trit_lut turns a byte into its 5 nonzero bits
+ * D and 5 minus bits N (D | N << 16); the pieces land in eight 16-bit halves holding D low and N
+ * high, so one shift and one or place both, and the halves pair up into each chunk's D and N
+ * words. The dot is tg_chunk_sel's, d = -127 pc(N ^ (D & S)) + sum_i 2^i pc(N ^ (D & A_i)),
+ * with each plane's popcounts summed over the group's 4 chunks before its weight, which saves a
+ * shift and an add a plane a chunk. Same integers as tg_gemv, so y is its bit for bit.
+ *
+ * A verify (several activation rows) is bound by this arithmetic, not by the bytes. On an M5,
+ * 3 rows: a 256-entry table in threadgroup memory instead of constant memory cost 7%, A_i = S ^ M_i
+ * computed here instead of by the coder (TG_XA) 4%, and one row a simdgroup instead of 2 13%. */
+#define TG_TL(i, k) ((((i) / (k)) % 3u) != 0u ? 1u : 0u)
+#define TG_TM(i, k) ((((i) / (k)) % 3u) == 2u ? 1u : 0u)
+#define TG_T(i)                                                                            \
+    (TG_TL(i, 1u) | TG_TL(i, 3u) << 1 | TG_TL(i, 9u) << 2 | TG_TL(i, 27u) << 3 |          \
+     TG_TL(i, 81u) << 4 | (TG_TM(i, 1u) | TG_TM(i, 3u) << 1 | TG_TM(i, 9u) << 2 |          \
+                           TG_TM(i, 27u) << 3 | TG_TM(i, 81u) << 4) << 16)
+#define TG_T4(i) TG_T(i), TG_T(i + 1u), TG_T(i + 2u), TG_T(i + 3u)
+#define TG_T16(i) TG_T4(i), TG_T4(i + 4u), TG_T4(i + 8u), TG_T4(i + 12u)
+#define TG_T64(i) TG_T16(i), TG_T16(i + 16u), TG_T16(i + 32u), TG_T16(i + 48u)
+/* bytes 243-255 never occur */
+constant uint tg_trit_lut[256] = {TG_T64(0u), TG_T64(64u), TG_T64(128u), TG_T64(192u)};
+
+/* One group's 26 bytes to its 4 chunks' D (nonzero) and N (minus) masks. */
+static inline void tg_trits_group(device const uchar *src, thread uint *D, thread uint *N) {
+    device const ushort *s16 = (device const ushort *)src;
+    uint u[13];
+    TG_UNROLL
+    for (int i = 0; i < 13; i++) u[i] = s16[i];
+    uint H[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    TG_UNROLL
+    for (int j = 0; j < 26; j++) {
+        const uint e = tg_trit_lut[(u[j >> 1] >> (8 * (j & 1))) & 255u];
+        const int b = 5 * j, h = b >> 4, off = b & 15;
+        if (off <= 11) {
+            H[h] |= e << off;
+        } else { /* the piece spills into the next half: D's top bits and N's bottom ones move */
+            const uint spill = (1u << (off - 11)) - 1u;
+            H[h] |= (e << off) & ~(spill << 16);
+            if (h + 1 < 8) H[h + 1] |= (e >> (16 - off)) & ~(((1u << (16 - off)) - 1u) << off);
+        }
+    }
+    TG_UNROLL
+    for (int c = 0; c < 4; c++) {
+        D[c] = (H[2 * c] & 0xffffu) | (H[2 * c + 1] << 16);
+        N[c] = (H[2 * c] >> 16) | (H[2 * c + 1] & 0xffff0000u);
+    }
+}
+
+/* R weight rows a simdgroup: 2 (each activation load shared by two rows), 1 at 8 activation
+ * rows (registers). */
+#define TG_DENSE_R_FOR(MR) ((MR) == 8 ? 1 : 2)
+template <int MR, int MODE>
+static void tg_gemv_dense(device const uchar *xq, device const uchar *dt, device const uchar *levels,
+                          device float *y, constant TgArgs &a, device const float *wscale,
+                          device const float *rows, uint tgp, uint sg, uint lane) {
+    constexpr int R = TG_DENSE_R_FOR(MR);
+    const int n0 = (int)(tgp * TG_NSG + sg) * R;
+    if (n0 >= a.out_f) return;
+    const int groups = a.in_f / 128;
+    int acc[R][MR], nr[R];
+    TG_UNROLL
+    for (int r = 0; r < R; r++) {
+        nr[r] = min(n0 + r, a.out_f - 1);
+        if (MODE == 2) nr[r] = (int)rows[nr[r]];
+        TG_UNROLL
+        for (int m = 0; m < MR; m++) acc[r][m] = 0;
+    }
+    for (int g = (int)lane; g < groups; g += 32) {
+        uint D[R][4], N[R][4];
+        int L[R];
+        TG_UNROLL
+        for (int r = 0; r < R; r++) {
+            const ulong gi = (ulong)nr[r] * (ulong)groups + (ulong)g;
+            tg_trits_group(dt + gi * 26, D[r], N[r]);
+            L[r] = (int)levels[gi];
+        }
+        TG_UNROLL
+        for (int m = 0; m < MR; m++) {
+            if (MR > 1 && m >= a.m) break;
+            device const uint4 *pl = (device const uint4 *)(xq + (ulong)m * a.q_stride + 16) + g * 8;
+            int s[R][8];
+            TG_UNROLL
+            for (int r = 0; r < R; r++)
+                TG_UNROLL
+                for (int i = 0; i < 8; i++) s[r][i] = 0;
+            TG_UNROLL
+            for (int c = 0; c < 4; c++) {
+                const uint4 p0 = pl[c * 2], p1 = pl[c * 2 + 1];
+#if TG_XA
+                const uint W[8] = {p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p0.x};
+#else
+                const uint S = p0.x;
+                const uint W[8] = {S ^ p0.y, S ^ p0.z, S ^ p0.w, S ^ p1.x, S ^ p1.y, S ^ p1.z, S ^ p1.w, S};
+#endif
+                TG_UNROLL
+                for (int r = 0; r < R; r++)
+                    TG_UNROLL
+                    for (int i = 0; i < 8; i++) s[r][i] += (int)popcount(N[r][c] ^ (D[r][c] & W[i]));
+            }
+            TG_UNROLL
+            for (int r = 0; r < R; r++) {
+                int d = -127 * s[r][7];
+                TG_UNROLL
+                for (int i = 0; i < 7; i++) d += s[r][i] << i;
+                acc[r][m] += L[r] * d;
+            }
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        const int n = n0 + r;
+        for (int m = 0; m < MR; m++) {
+            if (m >= a.m) break;
+            const int tot = simd_sum(acc[r][m]);
+            if (lane == 0 && n < a.out_f) {
+                const float s = *(device const float *)(xq + (ulong)m * a.q_stride);
+                const float v = tg_rbf((float)tot * s * wscale[MODE == 2 ? nr[r] : n]);
+                device float *yr = y + (ulong)m * a.y_stride;
+                if (MODE == 1) {
+                    const int row = (int)rows[n];
+                    yr[row] = tg_rbf(yr[row] + v);
+                } else if (MODE == 3) {
+                    yr[n] = tg_rbf(yr[n] + v);
+                } else {
+                    yr[n] = a.accumulate ? yr[n] + v : v;
+                }
+            }
+        }
+    }
+}
+
+#define TG_GEMV_DENSE(NAME, MR, MODE)                                                        \
+    kernel void NAME(device const uchar *xq [[buffer(0)]], device const uchar *dt [[buffer(1)]], \
+                     device const uchar *levels [[buffer(2)]], device float *y [[buffer(3)]],    \
+                     constant TgArgs &a [[buffer(4)]], device const float *wscale [[buffer(5)]], \
+                     device const float *rows [[buffer(8)]],                                     \
+                     uint tgp [[threadgroup_position_in_grid]],                                  \
+                     uint sg [[simdgroup_index_in_threadgroup]],                                 \
+                     uint lane [[thread_index_in_simdgroup]]) {                                  \
+        tg_gemv_dense<MR, MODE>(xq, dt, levels, y, a, wscale, rows, tgp, sg, lane);              \
+    }
+TG_GEMV_DENSE(eng_tg_dense_m1, 1, 0)
+TG_GEMV_DENSE(eng_tg_dense_m2, 2, 0)
+TG_GEMV_DENSE(eng_tg_dense_m4, 4, 0)
+TG_GEMV_DENSE(eng_tg_dense_m8, 8, 0)
+TG_GEMV_DENSE(eng_tg_dense_plane_m1, 1, 1)
+TG_GEMV_DENSE(eng_tg_dense_plane_m2, 2, 1)
+TG_GEMV_DENSE(eng_tg_dense_plane_m4, 4, 1)
+TG_GEMV_DENSE(eng_tg_dense_plane_m8, 8, 1)
+TG_GEMV_DENSE(eng_tg_dense_draft_head, 1, 2)
+TG_GEMV_DENSE(eng_tg_dense_draft_plane, 1, 3)
+
+/* Dense trits back to (P, N) masks, for the prefill GEMMs on a trit_pack file: one thread a
+ * 128-input group (group gi = row * groups + g), its 26 bytes to the 4 mask pairs at gi * 4,
+ * the layout tg_gemv and the GEMMs read. */
+kernel void eng_tg_trits_unpack(device const uchar *dt [[buffer(0)]], device uint2 *pn [[buffer(1)]],
+                                constant uint &n_groups [[buffer(2)]],
+                                uint gi [[thread_position_in_grid]]) {
+    if (gi >= n_groups) return;
+    device const uchar *src = dt + (ulong)gi * 26;
+    uint P[4] = {0, 0, 0, 0}, N[4] = {0, 0, 0, 0};
+    TG_UNROLL
+    for (int j = 0; j < 26; j++) {
+        uint v = src[j];
+        TG_UNROLL
+        for (int k = 0; k < 5; k++, v /= 3) {
+            const int i = 5 * j + k;
+            if (i < 128) {
+                const uint d = v % 3;
+                P[i >> 5] |= (d == 1u ? 1u : 0u) << (i & 31);
+                N[i >> 5] |= (d == 2u ? 1u : 0u) << (i & 31);
+            }
+        }
+    }
+    device uint2 *o = pn + (ulong)gi * 4;
+    TG_UNROLL
+    for (int c = 0; c < 4; c++) o[c] = uint2(P[c], N[c]);
+}
 
 /* The prefill GEMM on the matrix units, exact. Tiling after llama.cpp's kernel_mul_mm
  * (ggml-metal mul_mm.metal, MIT): 64 output rows x 32 activation rows per threadgroup, K
@@ -2489,6 +2695,39 @@ kernel void eng_embed_img(device const float *src [[buffer(0)]], device float *x
 }
 )MSL";
 
+/* A ternary linear's (P, N) masks as dense trits for tg_gemv_dense, made once (cached by
+ * bits_off): per 128-input group, byte j = sum_k 3^k t(5j + k), t = 0, 1 (+1) or 2 (-1), the
+ * last byte's two missing trits 0. Lossless: tg_gemv_dense rebuilds the same masks. */
+static id<MTLBuffer> wm_dense_buf(wm_ctx *ctx, const wm_lin *lin) {
+    NSNumber *key = @(lin->bits_off);
+    id<MTLBuffer> b = ctx->dense_bufs[key];
+    if (b) return b;
+    const int groups = lin->in_f / 128, kc = lin->in_f / 32;
+    b = [ctx->device newBufferWithLength:(NSUInteger)lin->out_f * (NSUInteger)groups * 26
+                                 options:MTLResourceStorageModeShared];
+    if (!b) return nil;
+    const uint32_t *pn = (const uint32_t *)((const uint8_t *)ctx->weights.contents + lin->bits_off);
+    uint8_t *dt = b.contents;
+    dispatch_apply((size_t)lin->out_f, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t row) {
+        uint8_t t[130];
+        for (int g = 0; g < groups; g++) {
+            const uint32_t *w = pn + ((size_t)row * (size_t)kc + (size_t)g * 4) * 2;
+            for (int i = 0; i < 128; i++) {
+                const uint32_t P = w[(i >> 5) * 2], N = w[(i >> 5) * 2 + 1];
+                t[i] = (uint8_t)(((P >> (i & 31)) & 1u) | (((N >> (i & 31)) & 1u) << 1));
+            }
+            t[128] = t[129] = 0;
+            uint8_t *o = dt + ((size_t)row * (size_t)groups + (size_t)g) * 26;
+            for (int j = 0; j < 26; j++) {
+                const uint8_t *e = t + 5 * j;
+                o[j] = (uint8_t)(e[0] + 3 * (e[1] + 3 * (e[2] + 3 * (e[3] + 3 * e[4]))));
+            }
+        }
+    });
+    ctx->dense_bufs[key] = b;
+    return b;
+}
+
 void *whittle_metal_create(const void *map_base, size_t map_size,
                         const wm_config *cfg, const wm_block *blocks,
                         char *err, size_t err_len) {
@@ -2653,7 +2892,8 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
             }
             wm_tg_shape(ctx);
             o.preprocessorMacros = @{@"TG_R1": @(ctx->tg_r1), @"TG_CH1": @(ctx->tg_ch1),
-                                     @"TG_RV": @(ctx->tg_rv), @"TG_CHV": @(ctx->tg_chv)};
+                                     @"TG_RV": @(ctx->tg_rv), @"TG_CHV": @(ctx->tg_chv),
+                                     @"TG_XA": @(cfg->trit_pack ? 1 : 0)};
             id<MTLLibrary> tl = ok ? [ctx->device newLibraryWithSource:kWhittleTgMSL options:o
                                                                   error:&nserr]
                                    : nil;
@@ -2702,6 +2942,65 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
                                            : "ternary-grouped: model shape not supported on Metal");
                 free(ctx);
                 return NULL;
+            }
+            /* WHITTLE_DENSE: tg_gemv_dense's pipelines; the weights are repacked at the end. A
+             * trit_pack file needs them, and the unpack, and has nothing to repack. */
+            const char *dv = getenv("WHITTLE_DENSE");
+            ctx->dense_on = dv && atoi(dv) > 0 ? (atoi(dv) > 1 ? 2 : 1) : 0;
+            if (cfg->trit_pack) {
+                if (ctx->dense_on)
+                    fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: the file is dense trits already, "
+                                    "ignored\n");
+                ctx->dense_on = 0;
+                NSString *dn[11] = {@"eng_tg_dense_m1", @"eng_tg_dense_m2", @"eng_tg_dense_m4",
+                                    @"eng_tg_dense_m8", @"eng_tg_dense_plane_m1", @"eng_tg_dense_plane_m2",
+                                    @"eng_tg_dense_plane_m4", @"eng_tg_dense_plane_m8",
+                                    @"eng_tg_dense_draft_head", @"eng_tg_dense_draft_plane",
+                                    @"eng_tg_trits_unpack"};
+                for (int i = 0; i < 11; i++) {
+                    id<MTLFunction> fn = [tl newFunctionWithName:dn[i]];
+                    id<MTLComputePipelineState> p =
+                        fn ? [ctx->device newComputePipelineStateWithFunction:fn error:&nserr] : nil;
+                    if (!p) {
+                        wm_err(err, err_len, nserr ? nserr.localizedDescription.UTF8String
+                                                   : "dense-trit kernels unavailable");
+                        free(ctx);
+                        return NULL;
+                    }
+                    if (i < 10) ctx->p_tg_dense[i] = p;
+                    else ctx->p_tg_unpack = p;
+                }
+                /* The scratch for the prefill GEMMs: the largest trunk or MTP-head linear. The
+                 * head and its plane reach the GEMM only past 20 rows, which neither a prefill
+                 * (its last row) nor a verify (16 at most) gives; wm_tg_gemm keeps any linear
+                 * larger than the scratch on the GEMV. */
+                NSUInteger most = (NSUInteger)cfg->mtp_fc.out_f * (NSUInteger)cfg->mtp_fc.in_f / 4;
+                for (int l = 0; l < cfg->n_layer + (cfg->has_mtp ? 1 : 0); l++) {
+                    const wm_block *b = &blocks[l];
+                    const wm_lin *ls[10] = {&b->attn_q, &b->attn_k, &b->attn_v, &b->attn_output,
+                                            &b->ffn_gate, &b->ffn_up, &b->ffn_down, &b->la_in_qkv,
+                                            &b->la_in_z, &b->la_out};
+                    for (int i = 0; i < 10; i++) {
+                        const NSUInteger n = (NSUInteger)ls[i]->out_f * (NSUInteger)ls[i]->in_f / 4;
+                        if (n > most) most = n;
+                    }
+                }
+                ctx->trit_scratch_max = most;
+            }
+            if (ctx->dense_on) {
+                NSString *dn[10] = {@"eng_tg_dense_m1", @"eng_tg_dense_m2", @"eng_tg_dense_m4",
+                                    @"eng_tg_dense_m8", @"eng_tg_dense_plane_m1", @"eng_tg_dense_plane_m2",
+                                    @"eng_tg_dense_plane_m4", @"eng_tg_dense_plane_m8",
+                                    @"eng_tg_dense_draft_head", @"eng_tg_dense_draft_plane"};
+                for (int i = 0; i < 10 && ctx->dense_on; i++) {
+                    id<MTLFunction> fn = [tl newFunctionWithName:dn[i]];
+                    ctx->p_tg_dense[i] = fn ? [ctx->device newComputePipelineStateWithFunction:fn error:&nserr]
+                                            : nil;
+                    if (!ctx->p_tg_dense[i]) ctx->dense_on = 0;
+                }
+                if (!ctx->dense_on)
+                    fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: dense-trit GEMV unavailable (%s), "
+                                    "ignored\n", nserr ? nserr.localizedDescription.UTF8String : "no function");
             }
             /* The prefill's flash attention (wm_tg_fa); optional: without it the prefill
              * attends one query at a time. */
@@ -2757,6 +3056,11 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
                     id<MTLFunction> fn = [ml newFunctionWithName:@"eng_tg_mm_64_128_128_8"];
                     ctx->p_tg_mm = fn ? [ctx->device newComputePipelineStateWithFunction:fn error:&me] : nil;
                     if (ctx->p_tg_mm && ctx->p_tg_mm.maxTotalThreadsPerThreadgroup < 256) ctx->p_tg_mm = nil;
+                    if (ctx->p_tg_mm && cfg->trit_pack) { /* without it, the masks one on the scratch */
+                        id<MTLFunction> ft = [ml newFunctionWithName:@"eng_tg_mm_t_64_128_128_8"];
+                        ctx->p_tg_mm_t = ft ? [ctx->device newComputePipelineStateWithFunction:ft error:&me] : nil;
+                        if (ctx->p_tg_mm_t && ctx->p_tg_mm_t.maxTotalThreadsPerThreadgroup < 256) ctx->p_tg_mm_t = nil;
+                    }
                     if (!ctx->p_tg_mm)
                         fprintf(stderr, "[whittle-metal] matrix-unit prefill GEMM unavailable (%s)\n",
                                 me ? me.localizedDescription.UTF8String : "cannot launch 256 threads");
@@ -2781,6 +3085,69 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
                 }
             }
         }
+        /* WHITTLE_DENSE: every ternary linear a GEMV may read, repacked now rather than in a
+         * timed step */
+        if (ctx->dense_on) {
+            const double t0 = wm_now();
+            __block NSUInteger bytes = 0, need = 0;
+            __block int sizing = 1;
+            void (^repack)(const wm_lin *) = ^(const wm_lin *lin) {
+                if (!ctx->dense_on || lin->out_f <= 0 || lin->in_f % 128) return;
+                if (sizing) {
+                    need += (NSUInteger)lin->out_f * (NSUInteger)(lin->in_f / 128) * 26;
+                    return;
+                }
+                id<MTLBuffer> d = wm_dense_buf(ctx, lin);
+                if (!d) ctx->dense_on = 0;
+                bytes += d.length;
+            };
+            void (^every)(void) = ^{
+                for (int l = 0; l < cfg->n_layer + (cfg->has_mtp ? 1 : 0); l++) {
+                    const wm_block *b = &ctx->blocks[l];
+                    const wm_lin *ls[10] = {&b->attn_q, &b->attn_k, &b->attn_v, &b->attn_output,
+                                            &b->ffn_gate, &b->ffn_up, &b->ffn_down, &b->la_in_qkv,
+                                            &b->la_in_z, &b->la_out};
+                    for (int i = 0; i < 10; i++) repack(ls[i]);
+                }
+                repack(&ctx->cfg.lm_head_lin);
+                repack(&ctx->cfg.plane_lin);
+                repack(&ctx->cfg.mtp_fc);
+            };
+            every();
+#if TARGET_OS_IPHONE
+            /* The repacked copy is allocated memory, which iOS counts against the app's limit
+             * (the mapped file is not): repack only with room left for the KV cache, the vision
+             * tower and a long context beside it, or an app near its limit is killed. */
+            {
+                const size_t avail = os_proc_available_memory();
+                /* 2 GB by default: the app's measured peak with the vision tower and a 32k
+                 * context. WHITTLE_DENSE_HEADROOM_GB lowers it for a short-context benchmark. */
+                const char *hv = getenv("WHITTLE_DENSE_HEADROOM_GB");
+                const size_t headroom = (size_t)((hv ? atof(hv) : 2.0) * 1e9);
+                if (avail < need + headroom) {
+                    fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: the repack needs %.2f GB and "
+                                    "%.2f GB is available (keeping %.1f GB free), ignored\n",
+                            (double)need / 1e9, (double)avail / 1e9, (double)headroom / 1e9);
+                    ctx->dense_on = 0;
+                }
+            }
+#else
+            (void)need; /* the mapped file and the copy share the Mac's memory */
+#endif
+            sizing = 0;
+            if (ctx->dense_on) {
+                ctx->dense_bufs = [NSMutableDictionary new];
+                every();
+            }
+            if (ctx->dense_on)
+                fprintf(stderr, "[whittle-metal] WHITTLE_DENSE=%d: %lu linears repacked to dense trits "
+                                "(%.2f GB more) in %.1f s\n", ctx->dense_on,
+                        (unsigned long)ctx->dense_bufs.count, (double)bytes / 1e9, wm_now() - t0);
+            else if (ctx->dense_bufs) {
+                fprintf(stderr, "[whittle-metal] WHITTLE_DENSE: out of memory for the repack, ignored\n");
+                ctx->dense_bufs = nil;
+            }
+        }
         return ctx;
     }
 }
@@ -2795,6 +3162,10 @@ void whittle_metal_destroy(void *ctx_) {
         ctx->device = nil;
         ctx->p_tg_mm = nil;
         ctx->p_fa_mm = ctx->p_fa_qpack = nil;
+        ctx->dense_bufs = nil;
+        for (int i = 0; i < 10; i++) ctx->p_tg_dense[i] = nil;
+        ctx->p_tg_unpack = ctx->p_tg_mm_t = nil;
+        ctx->trit_scratch = nil;
     }
     free(ctx->blocks);
     free(ctx);
@@ -3016,13 +3387,40 @@ static void wm_tg_gemm(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, const wm_l
     /* Past 20 rows the matrix units' 32-row tile beats 8-row GEMV passes (all the trunk's
      * linears on an M2 Pro: 131 ms per tile against 134 ms for 24 rows). Same integers
      * either way, so the same result; a verify (at most 16 rows) stays on the GEMV. */
-    if (m > 20 && !plane) {
+    /* A trit_pack file: the matrix-unit GEMM decodes the dense trits as it stages them
+     * (p_tg_mm_t). The other GEMMs read masks, so the linear's trits are unpacked into
+     * trit_scratch first, behind a barrier (the previous GEMM may still read the scratch) and
+     * ahead of one (the GEMM reads what the unpack wrote); a linear larger than the scratch, or
+     * no memory for it, stays on the GEMV passes below. */
+    const int direct = ctx->cfg.trit_pack && ctx->tg_mm_on && ctx->p_tg_mm && ctx->p_tg_mm_t;
+    const NSUInteger pn_bytes = (NSUInteger)lin->out_f * (NSUInteger)lin->in_f / 4;
+    if (m > 20 && !plane && ctx->cfg.trit_pack && !direct && !ctx->trit_scratch &&
+        pn_bytes <= ctx->trit_scratch_max)
+        ctx->trit_scratch = [ctx->device newBufferWithLength:ctx->trit_scratch_max
+                                                     options:MTLResourceStorageModePrivate];
+    if (m > 20 && !plane &&
+        (!ctx->cfg.trit_pack || direct || (ctx->trit_scratch && pn_bytes <= ctx->trit_scratch.length))) {
         const struct { int32_t in_f, out_f, m, accumulate; uint32_t q_stride, y_stride; } a = {
             lin->in_f, lin->out_f, m, accumulate, (uint32_t)q_stride, (uint32_t)y_stride};
+        id<MTLBuffer> wb = ctx->weights;
+        NSUInteger wo = lin->bits_off;
+        if (ctx->cfg.trit_pack && !direct) {
+            const uint32_t ng = (uint32_t)((NSUInteger)lin->out_f * (NSUInteger)(lin->in_f / 128));
+            if (ctx->cfg.concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:ctx->p_tg_unpack];
+            wm_bind(ctx, enc, ctx->weights, lin->bits_off, 0);
+            wm_bind(ctx, enc, ctx->trit_scratch, 0, 1);
+            [enc setBytes:&ng length:sizeof ng atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ng + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (ctx->cfg.concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            wb = ctx->trit_scratch;
+            wo = 0;
+        }
         if (ctx->tg_mm_on && ctx->p_tg_mm) {
-            [enc setComputePipelineState:ctx->p_tg_mm];
+            [enc setComputePipelineState:direct ? ctx->p_tg_mm_t : ctx->p_tg_mm];
             wm_bind(ctx, enc, q, q_off, 0);
-            wm_bind(ctx, enc, ctx->weights, lin->bits_off, 1);
+            wm_bind(ctx, enc, wb, wo, 1);
             wm_bind(ctx, enc, ctx->weights, lin->alpha_off, 2);
             wm_bind(ctx, enc, y, y_off, 3);
             [enc setBytes:&a length:sizeof a atIndex:4];
@@ -3036,7 +3434,7 @@ static void wm_tg_gemm(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, const wm_l
             [enc setComputePipelineState:ctx->p_tg_gemm_fast];
             [enc setThreadgroupMemoryLength:(64 + 64) * 32 * 2 atIndex:0];
             wm_bind(ctx, enc, q, q_off, 0);
-            wm_bind(ctx, enc, ctx->weights, lin->bits_off, 1);
+            wm_bind(ctx, enc, wb, wo, 1);
             wm_bind(ctx, enc, ctx->weights, lin->alpha_off, 2);
             wm_bind(ctx, enc, y, y_off, 3);
             [enc setBytes:&a length:sizeof a atIndex:4];
@@ -3049,7 +3447,7 @@ static void wm_tg_gemm(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, const wm_l
         [enc setComputePipelineState:ctx->p_tg_gemm];
         [enc setThreadgroupMemoryLength:(64 + 32) * 32 * 2 atIndex:0]; /* sa + sb, halves */
         wm_bind(ctx, enc, q, q_off, 0);
-        wm_bind(ctx, enc, ctx->weights, lin->bits_off, 1);
+        wm_bind(ctx, enc, wb, wo, 1);
         wm_bind(ctx, enc, ctx->weights, lin->alpha_off, 2);
         wm_bind(ctx, enc, y, y_off, 3);
         [enc setBytes:&a length:sizeof a atIndex:4];
@@ -3067,17 +3465,34 @@ static void wm_tg_gemm(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, const wm_l
         const int mi = mm <= 1 ? 0 : mm <= 2 ? 1 : mm <= 4 ? 2 : 3;
         const struct { int32_t in_f, out_f, m, accumulate; uint32_t q_stride, y_stride; } a = {
             lin->in_f, out_f, mm, accumulate, (uint32_t)q_stride, (uint32_t)y_stride};
-        [enc setComputePipelineState:mode >= 2 ? ctx->p_tg_draft[mode - 2]
-                                     : plane   ? ctx->p_tg_plane[mi]
-                                               : ctx->p_tg_gemv[mi]];
+        /* WHITTLE_DENSE=1: the one-row passes (a decode step, the MTP head's block and the head
+         * plane) on dense trits. The drafter's heads read rows scattered over the head, and a
+         * verify's several rows are bound by arithmetic, so those stay on the masks unless
+         * WHITTLE_DENSE=2. A trit_pack file has only the dense trits, read in place by every
+         * pass. */
+        id<MTLBuffer> dense = ctx->cfg.trit_pack ? ctx->weights
+                              : ctx->dense_on && lin->in_f % 128 == 0 &&
+                                      ((mm == 1 && mode <= 1) || ctx->dense_on > 1)
+                                  ? ctx->dense_bufs[@(lin->bits_off)]
+                                  : nil;
+        const NSUInteger dense_off = ctx->cfg.trit_pack ? lin->bits_off : 0;
+        if (dense)
+            [enc setComputePipelineState:mode >= 2 ? ctx->p_tg_dense[8 + mode - 2]
+                                                   : ctx->p_tg_dense[(plane ? 4 : 0) + mi]];
+        else
+            [enc setComputePipelineState:mode >= 2 ? ctx->p_tg_draft[mode - 2]
+                                         : plane   ? ctx->p_tg_plane[mi]
+                                                   : ctx->p_tg_gemv[mi]];
         wm_bind(ctx, enc, q, q_off + (NSUInteger)r0 * q_stride, 0);
-        wm_bind(ctx, enc, ctx->weights, lin->bits_off, 1);
+        if (dense) wm_bind(ctx, enc, dense, dense_off, 1);
+        else wm_bind(ctx, enc, ctx->weights, lin->bits_off, 1);
         wm_bind(ctx, enc, ctx->weights, lin->alpha_off, 2);
         wm_bind(ctx, enc, y, y_off + (NSUInteger)r0 * y_stride * 4, 3);
         [enc setBytes:&a length:sizeof a atIndex:4];
         wm_bind(ctx, enc, ctx->weights, lin->wscale_off, 5);
         wm_bind(ctx, enc, ctx->weights, plane ? ctx->cfg.plane_rows_off : lin->wscale_off, 8);
-        const NSUInteger per_tg = 8 * (NSUInteger)(mm <= 1 ? ctx->tg_r1 : ctx->tg_rv); /* TG_NSG x TG_R_FOR(MR) */
+        const NSUInteger per_tg = 8 * (NSUInteger)(dense ? (mi == 3 ? 1 : 2)        /* TG_DENSE_R_FOR(MR) */
+                                                         : mm <= 1 ? ctx->tg_r1 : ctx->tg_rv); /* TG_R_FOR(MR) */
         [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_f + per_tg - 1) / per_tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -3777,16 +4192,48 @@ struct TgArgs {
 
 static inline uint tgm_spread(uint nib) { return (nib * 0x00204081u) & 0x01010101u; }
 
+/* A trit_pack file's dense trits (TRITS): kWhittleTgMSL's tg_trit_lut, a byte's 5 nonzero bits
+ * and 5 minus bits (D | N << 16). */
+#define TG_TL(i, k) ((((i) / (k)) % 3u) != 0u ? 1u : 0u)
+#define TG_TM(i, k) ((((i) / (k)) % 3u) == 2u ? 1u : 0u)
+#define TG_T(i)                                                                            \
+    (TG_TL(i, 1u) | TG_TL(i, 3u) << 1 | TG_TL(i, 9u) << 2 | TG_TL(i, 27u) << 3 |          \
+     TG_TL(i, 81u) << 4 | (TG_TM(i, 1u) | TG_TM(i, 3u) << 1 | TG_TM(i, 9u) << 2 |          \
+                           TG_TM(i, 27u) << 3 | TG_TM(i, 81u) << 4) << 16)
+#define TG_T4(i) TG_T(i), TG_T(i + 1u), TG_T(i + 2u), TG_T(i + 3u)
+#define TG_T16(i) TG_T4(i), TG_T4(i + 4u), TG_T4(i + 8u), TG_T4(i + 12u)
+#define TG_T64(i) TG_T16(i), TG_T16(i + 16u), TG_T16(i + 32u), TG_T16(i + 48u)
+constant uint tg_trit_lut[256] = {TG_T64(0u), TG_T64(64u), TG_T64(128u), TG_T64(192u)};
+
+/* Chunk c (32 inputs) of a dense-trit group from the group's bytes 6c..6c+7 (u, four ushorts):
+ * byte 6c + i holds the chunk's trits from 5i - 2c on. Its (P, N) masks, as `.pn` holds them. */
+static inline uint2 tgm_trits_chunk(thread const uint *u, int c) {
+    uint d = 0, n = 0;
+    TG_UNROLL
+    for (int i = 0; i < 8; i++) {
+        const uint e = tg_trit_lut[(u[i >> 1] >> (8 * (i & 1))) & 255u], d5 = e & 31u, n5 = e >> 16;
+        const int sh = 5 * i - 2 * c;
+        if (sh >= 32) continue;
+        d |= sh >= 0 ? d5 << sh : d5 >> -sh;
+        n |= sh >= 0 ? n5 << sh : n5 >> -sh;
+    }
+    return uint2(d ^ n, n);
+}
+
 #define TGM_ARGS                                                                               \
-    device const uchar *xq [[buffer(0)]], device const uint2 *pn [[buffer(1)]],                    \
+    device const uchar *xq [[buffer(0)]], device const uchar *wts [[buffer(1)]],                   \
         device const uchar *levels [[buffer(2)]], device float *y [[buffer(3)]],                   \
         constant TgArgs &a [[buffer(4)]], device const float *wscale [[buffer(5)]],                \
         uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]
 
-template <int TN, int TM, int KS, int NSG>
+/* TRITS: the weights are a trit_pack file's dense trits, decoded per chunk as they are staged
+ * (K steps of one 128-input group), in place of the masks: no unpacked copy. */
+template <int TN, int TM, int KS, int NSG, int TRITS>
 kernel void eng_tg_mm(TGM_ARGS) {
     constexpr int NT = 32 * NSG, CPR = KS / 32, CPT = TN * CPR / NT;
     static_assert(TN * CPR % NT == 0, "whole chunks per thread");
+    static_assert(!TRITS || KS == 128, "a K step is one group");
+    device const uint2 *pn = (device const uint2 *)wts;
     threadgroup uint A[TN * KS / 4];
     const int row0 = (int)tgp.y * TN, t0 = (int)tgp.x * TM;
     const int kc = a.in_f / 32, groups = a.in_f / 128;
@@ -3806,23 +4253,35 @@ kernel void eng_tg_mm(TGM_ARGS) {
 
     /* This thread's chunks: j = tid + p NT -> row j / CPR, chunk j % CPR of the step. */
     device const uint2 *wp[CPT];
+    device const ushort *tp[CPT]; /* TRITS: the chunk's bytes 6c.. of the row's first group */
     device const uchar *lp[CPT];
     TG_UNROLL
     for (int p = 0; p < CPT; p++) {
         const int j = (int)tid + p * NT, r = j / CPR, c = j % CPR;
         const int row = min(row0 + r, a.out_f - 1);
         wp[p] = pn + (ulong)row * (ulong)kc + (ulong)c;
+        tp[p] = (device const ushort *)(wts + (ulong)row * (ulong)groups * 26 + (ulong)(6 * c));
         lp[p] = levels + (ulong)row * (ulong)groups + (ulong)(c / 4);
     }
     uint2 w[CPT];
+    uint tb[CPT][4];
     uint L[CPT];
     TG_UNROLL
-    for (int p = 0; p < CPT; p++) { w[p] = wp[p][0]; L[p] = lp[p][0]; }
+    for (int p = 0; p < CPT; p++) {
+        if (TRITS) {
+            TG_UNROLL
+            for (int i = 0; i < 4; i++) tb[p][i] = tp[p][i];
+        } else {
+            w[p] = wp[p][0];
+        }
+        L[p] = lp[p][0];
+    }
 
     for (int k0 = 0; k0 < a.in_f; k0 += KS) {
         TG_UNROLL
         for (int p = 0; p < CPT; p++) {
             const int j = (int)tid + p * NT;
+            if (TRITS) w[p] = tgm_trits_chunk(tb[p], j % CPR);
             const uint lv = L[p], nl = (256u - lv) & 255u;
             threadgroup uint4 *dst = (threadgroup uint4 *)(A + j * 8);
             uint o[8];
@@ -3836,7 +4295,12 @@ kernel void eng_tg_mm(TGM_ARGS) {
         if (k0 + KS < a.in_f) {
             TG_UNROLL
             for (int p = 0; p < CPT; p++) {
-                w[p] = wp[p][(k0 + KS) / 32];
+                if (TRITS) {
+                    TG_UNROLL
+                    for (int i = 0; i < 4; i++) tb[p][i] = tp[p][(k0 + KS) / 128 * 13 + i];
+                } else {
+                    w[p] = wp[p][(k0 + KS) / 32];
+                }
                 L[p] = lp[p][(k0 + KS) / 128];
             }
         }
@@ -3862,7 +4326,9 @@ kernel void eng_tg_mm(TGM_ARGS) {
 
 #define TGM_INST(TN, TM, KS, NSG)                                                              \
     template [[host_name("eng_tg_mm_" #TN "_" #TM "_" #KS "_" #NSG)]] kernel void              \
-    eng_tg_mm<TN, TM, KS, NSG>(TGM_ARGS);
+    eng_tg_mm<TN, TM, KS, NSG, 0>(TGM_ARGS);                                                    \
+    template [[host_name("eng_tg_mm_t_" #TN "_" #TM "_" #KS "_" #NSG)]] kernel void            \
+    eng_tg_mm<TN, TM, KS, NSG, 1>(TGM_ARGS);
 
 /* 64 weight rows x 128 tokens, K steps of 128, 8 simdgroups: on an M5, 4096 x 12288 at
  * 512 tokens in 2.03 ms (12.7 TMAC/s) against eng_tg_gemm's 13.2 ms; 128 x 64 tiles,
