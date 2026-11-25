@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 typedef struct {
-    uint64_t bits_off; /* the (P, N) masks (`.pn`) */
+    uint64_t bits_off; /* the (P, N) masks (`.pn`), or on a trit_pack file the dense trits (`.trits`) */
     int32_t in_f, out_f;
     /* the u8 level per 128-input group (`.levels`) */
     uint64_t alpha_off;
@@ -60,6 +60,10 @@ typedef struct {
     int32_t lin_layers; /* count of WM_LINEAR_ATTN blocks (0 ⇒ no recurrent state) */
     int32_t lin_n_k_heads, lin_n_v_heads, lin_k_dim, lin_v_dim, lin_conv;
     int32_t concurrent; /* 1 = concurrent dispatch + explicit barriers */
+    /* 1 = a version 2 file (config.trit_pack "base3x5"): every wm_lin's bits_off is dense trits,
+     * 26 bytes per 128-input group, which the GEMVs read in place and the prefill GEMMs unpack
+     * a linear at a time into a scratch of masks. The embedding stays masks. */
+    int32_t trit_pack;
     float rms_eps, rope_theta;
     uint64_t output_norm_off;
     wm_lin lm_head_lin; /* the head, `output` */

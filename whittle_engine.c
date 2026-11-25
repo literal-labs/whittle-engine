@@ -147,6 +147,9 @@ typedef struct {
     int n_eos;
     enum bb_tok_kind tok_kind;
     enum bb_pretok pretok;
+    /* config.trit_pack "base3x5" (a version 2 file, tools/whittlebin_dense.py): every ternary
+     * linear is `<name>.trits`, dense trits, in place of `<name>.pn` */
+    int trit_pack;
 } bb_config;
 
 enum { BB_FULL_ATTN = 0, BB_LINEAR_ATTN = 1 };
@@ -156,8 +159,11 @@ typedef struct {
     const uint8_t *bits;
     int group_size, n_groups;
     int in_f, out_f;
-    /* `bits` holds the (P, N) uint32 mask pairs, one per 32 rotated inputs; `levels`
-     * (out, n_groups) u8 and `wscale` (out) f32. */
+    /* `bits` holds the (P, N) uint32 mask pairs, one per 32 rotated inputs, or with `trits` set
+     * the dense trits, 26 bytes per 128-input group (byte j: trits 5j..5j+4 base 3, least
+     * significant first, digit 1 = +1, 2 = -1); `levels` (out, n_groups) u8 and `wscale` (out)
+     * f32. */
+    int trits;
     const uint8_t *levels;
     const float *wscale;
 } wl_lin;
@@ -222,6 +228,7 @@ struct whittle_engine {
 static void embed_row(const whittle_engine *eng, int32_t token, float *out);
 static void lm_head_gemv(const whittle_engine *eng, const float *h, float *logits);
 static void tg_set_rotation(const float *signs, float c);
+static void tg_trit_lut_init(void);
 
 static void set_err(char *err, size_t err_len, const char *msg) {
     if (err && err_len) snprintf(err, err_len, "%s", msg);
@@ -391,6 +398,13 @@ static int parse_config(js *j, bb_config *cfg, char *err, size_t err_len) {
                 }
                 seen_arch = 1;
             }
+        } else if (strcmp(key, "trit_pack") == 0) {
+            if (js_string(j, sval, sizeof sval)) return -1;
+            if (strcmp(sval, "base3x5") != 0) {
+                set_err(err, err_len, "unknown config.trit_pack");
+                return -1;
+            }
+            cfg->trit_pack = 1;
         } else if (strcmp(key, "tokenizer_kind") == 0) {
             if (js_string(j, sval, sizeof sval)) return -1;
             if (strcmp(sval, "none") == 0) cfg->tok_kind = BB_TOK_NONE;
@@ -527,14 +541,17 @@ static int parse_header(whittle_engine *eng, const char *json, size_t len,
     js j = {json, json + len};
     double num;
     char key[64];
+    int version = 0;
     if (js_expect(&j, '{')) goto fail;
     while (js_peek(&j) != '}') {
         if (js_string(&j, key, sizeof key) || js_expect(&j, ':')) goto fail;
         if (strcmp(key, "version") == 0) {
-            if (js_number(&j, &num) || (int)num != 1) {
+            /* 1: the linears as (P, N) masks; 2: as dense trits (config.trit_pack) */
+            if (js_number(&j, &num) || ((int)num != 1 && (int)num != 2)) {
                 set_err(err, err_len, "unsupported whittle_bin version");
                 return -1;
             }
+            version = (int)num;
         } else if (strcmp(key, "config") == 0) {
             if (parse_config(&j, &eng->cfg, err, err_len)) {
                 if (err && !err[0]) set_err(err, err_len, "bad config block");
@@ -561,6 +578,11 @@ static int parse_header(whittle_engine *eng, const char *json, size_t len,
         } else {
             goto fail;
         }
+    }
+    if ((version == 2) != (eng->cfg.trit_pack != 0)) {
+        set_err(err, err_len, version == 2 ? "whittle_bin version 2 without config.trit_pack"
+                                           : "config.trit_pack needs whittle_bin version 2");
+        return -1;
     }
     return 0;
 fail:
@@ -597,16 +619,19 @@ static const void *find_sized(const whittle_engine *eng, const char *name,
     return t && t->nbytes == nbytes ? (const uint8_t *)eng->map + t->offset : NULL;
 }
 
-/* Ternary-grouped linear: `.pn` (P, N) masks, 2 bits per weight; `.levels` u8 per
- * 128-input group; `.wscale` f32 per row. */
+/* Ternary-grouped linear: `.pn` (P, N) masks, 2 bits per weight, or on a trit_pack file
+ * `.trits`, 26 bytes per 128-input group; `.levels` u8 per 128-input group; `.wscale` f32 per
+ * row. */
 static int find_tg_lin(whittle_engine *eng, const char *prefix, int in_f, int out_f,
                        wl_lin *out) {
     char name[BB_NAME_MAX];
     memset(out, 0, sizeof *out);
     if (in_f <= 0 || out_f <= 0 || in_f % 512) return -1;
     const uint64_t rows = (uint64_t)out_f;
-    snprintf(name, sizeof name, "%s.pn", prefix);
-    out->bits = find_sized(eng, name, BB_U8, rows * (uint64_t)in_f / 4);
+    out->trits = eng->cfg.trit_pack;
+    snprintf(name, sizeof name, out->trits ? "%s.trits" : "%s.pn", prefix);
+    out->bits = find_sized(eng, name, BB_U8,
+                           out->trits ? rows * (uint64_t)(in_f / 128) * 26 : rows * (uint64_t)in_f / 4);
     snprintf(name, sizeof name, "%s.levels", prefix);
     out->levels = find_sized(eng, name, BB_U8, rows * (uint64_t)(in_f / 128));
     snprintf(name, sizeof name, "%s.wscale", prefix);
@@ -769,8 +794,9 @@ whittle_engine *whittle_engine_open_ex(const char *path,
         }
     }
 
+    if (c->trit_pack) tg_trit_lut_init();
     if (find_tg_lin(eng, "output", c->n_embd, c->n_vocab, &eng->lm_head_lin)) {
-        set_err(err, err_len, "the head (output.pn, .levels, .wscale) is missing or mis-sized");
+        set_err(err, err_len, "the head (output.pn or .trits, .levels, .wscale) is missing or mis-sized");
         goto fail;
     }
     {
@@ -823,7 +849,7 @@ whittle_engine *whittle_engine_open_ex(const char *path,
         }
     }
 
-    if (find_entry(eng, "mtp.fc.pn", BB_U8)) {
+    if (find_entry(eng, c->trit_pack ? "mtp.fc.trits" : "mtp.fc.pn", BB_U8)) {
         eng->mtp_norm_e = find_tensor(eng, "mtp.pre_fc_norm_embedding.weight", BB_F32);
         eng->mtp_norm_h = find_tensor(eng, "mtp.pre_fc_norm_hidden.weight", BB_F32);
         eng->mtp_norm = find_tensor(eng, "mtp.norm.weight", BB_F32);
@@ -903,6 +929,7 @@ whittle_engine *whittle_engine_open_ex(const char *path,
             .lin_v_dim = c->lin_v_dim,
             .lin_conv = c->lin_conv,
             .concurrent = eng->opts.metal_concurrent,
+            .trit_pack = c->trit_pack,
             .rms_eps = c->rms_norm_eps,
             .rope_theta = c->rope_theta,
             .output_norm_off = (uint64_t)((const uint8_t *)eng->output_norm - base),
@@ -1152,12 +1179,51 @@ typedef struct {
     float *y; /* (m, out_f) */
 } tg_job;
 
+/* A dense-trit byte's five trits as 5 P bits and 5 N bits (P | N << 5), filled at load. */
+static uint16_t g_trit_lut[243];
+
+static void tg_trit_lut_init(void) {
+    for (int b = 0; b < 243; b++) {
+        int v = b, p = 0, n = 0;
+        for (int k = 0; k < 5; k++, v /= 3) {
+            p |= (v % 3 == 1) << k;
+            n |= (v % 3 == 2) << k;
+        }
+        g_trit_lut[b] = (uint16_t)(p | n << 5);
+    }
+}
+
+/* A dense-trit row (wl_lin.trits) back to its (P, N) masks: kc = in_f / 32 pairs. */
+static void tg_trits_row(const uint8_t *dt, int kc, uint32_t *w) {
+    memset(w, 0, (size_t)kc * 2 * sizeof *w);
+    for (int g = 0; g < kc / 4; g++) {
+        uint32_t *wg = w + (size_t)g * 8;
+        for (int jb = 0; jb < 26; jb++) {
+            const uint32_t e = g_trit_lut[dt[(size_t)g * 26 + (size_t)jb]], p5 = e & 31u, n5 = e >> 5;
+            const int bit = 5 * jb, c = bit >> 5, sh = bit & 31;
+            if (c < 4) {
+                wg[2 * c] |= p5 << sh;
+                wg[2 * c + 1] |= n5 << sh;
+            }
+            if (sh > 27 && c + 1 < 4) {
+                wg[2 * c + 2] |= p5 >> (32 - sh);
+                wg[2 * c + 3] |= n5 >> (32 - sh);
+            }
+        }
+    }
+}
+
 static void tg_job_run(const void *job_, int row0, int row1) {
     const tg_job *j = job_;
     const wl_lin *lin = j->lin;
     const int kc = lin->in_f / 32;
+    uint32_t wd[lin->trits ? kc * 2 : 1]; /* a row's masks, a few KB */
     for (int n = row0; n < row1; n++) {
         const uint32_t *w = (const uint32_t *)lin->bits + (size_t)n * (size_t)kc * 2;
+        if (lin->trits) {
+            tg_trits_row(lin->bits + (size_t)n * (size_t)lin->n_groups * 26, kc, wd);
+            w = wd;
+        }
         const uint8_t *lv = lin->levels + (size_t)n * (size_t)lin->n_groups;
         for (int r = 0; r < j->m; r++) {
             const uint32_t *pl = j->pl + (size_t)r * (size_t)kc * 8;

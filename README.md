@@ -62,6 +62,13 @@ cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS    # S
 cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS      # the MLX folder has its own
 ```
 
+A dense-trit file (experimental, version 2): `python tools/whittlebin_dense.py whittle-9b.whittlebin
+whittle-9b-dense.whittlebin` repacks every ternary linear losslessly to dense trits, 5 a byte (2.08 GB for the 9B).
+The engine reads it in place, mapped like any other file, and gives the same tokens bit for bit as the masks file.
+The decode steps read 18% fewer bytes; each prefill GEMM first unpacks its linear to bit masks in a small scratch
+(13 MB for the 9B). On an M5: plain decode about 11% faster, a prefill about 8% slower and MTP 2 about 16% slower
+(a verify's GEMV over several rows is short of arithmetic already, and unpacking the trits adds to it).
+
 The benches' parity references are for exactly these files (and the first release's): another file reports "no reference".
 The GGUF and the MLX folder carry the model's sampling defaults (temperature 1.0, top-p 0.95, top-k 20); `mlx-lm`
 still samples greedily unless given them, as the folder's README shows.
@@ -424,7 +431,7 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage (`=2` also times the FFN's coders, the norm and SiLU·up, on their own) |
 | `WHITTLE_TG_TIMING=1` | each decode step's wall time against the GPU's own time, and the host's time between steps, averaged every 64 steps |
 | `WHITTLE_TG_GEMV=R1xCH1,RVxCHV` | the decode GEMV's shape (default `1x4,2x1`); on an M5 Max `1x4,1x1` makes MTP 2 to 4% faster for 4 to 7% more energy a token |
-| `WHITTLE_DENSE=1` | experimental: the one-row decode GEMVs read the weights as dense trits (5 a byte, 18% fewer bytes), repacked at load; the same output bit for bit, about 10% faster plain decode on an M5, but 1.7 GB more memory, since the prefill GEMMs and the multi-row verify still read the bit masks. `=2` uses dense trits for every GEMV pass (slower MTP). On iOS, where that memory counts against the app's limit, the repack runs only if 2 GB stays free beside it (`WHITTLE_DENSE_HEADROOM_GB` lowers this for a short-context benchmark) |
+| `WHITTLE_DENSE=1` | experimental: the one-row decode GEMVs read the weights as dense trits (5 a byte, 18% fewer bytes), repacked at load; the same output bit for bit, about 10% faster plain decode on an M5, but 1.7 GB more memory, since the prefill GEMMs and the multi-row verify still read the bit masks. `=2` uses dense trits for every GEMV pass (slower MTP). On iOS, where that memory counts against the app's limit, the repack runs only if 2 GB stays free beside it (`WHITTLE_DENSE_HEADROOM_GB` lowers this for a short-context benchmark). A dense-trit file ([Model files](#model-files)) needs no repack and ignores it |
 | `WHITTLE_DELTANET_SNAP_CAP=N` | rollback depth of a session made with `whittle_session_new` (default 32) |
 
 ## Layout
