@@ -61,8 +61,9 @@ typedef struct {
     int32_t lin_n_k_heads, lin_n_v_heads, lin_k_dim, lin_v_dim, lin_conv;
     int32_t concurrent; /* 1 = concurrent dispatch + explicit barriers */
     /* 1 = a version 2 file (config.trit_pack "base3x5"): every wm_lin's bits_off is dense trits,
-     * 26 bytes per 128-input group, which the GEMVs read in place and the prefill GEMMs unpack
-     * a linear at a time into a scratch of masks. The embedding stays masks. */
+     * 26 bytes per 128-input group, which the GEMVs and the matrix-unit prefill GEMM read in
+     * place (the other GEMMs unpack a linear at a time into a scratch of masks). The embedding
+     * stays masks. */
     int32_t trit_pack;
     float rms_eps, rope_theta;
     uint64_t output_norm_off;
