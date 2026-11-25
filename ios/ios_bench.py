@@ -560,6 +560,16 @@ def energy(ph, out, wh, tokens, gguf=False):
     return res
 
 
+def energy_missing(res):
+    """The summary's energy section when the step did not run: why (iphone_bench.py records it), and how to
+    measure it on its own into the same folder, so a missing number is never silent."""
+    why = res.get("energy_skipped") or "the energy step did not run"
+    return "\n".join(["## Energy per token", "",
+                      f"**Not measured: {why}.** It is part of the results: measure it on its own, into this folder, "
+                      "with the phone unplugged: `python3 ios/iphone_bench.py --energy-only --out <this folder>` "
+                      "(add `--battery-wh WH` for joules on a phone other than the iPhone 17 Pro).", ""])
+
+
 def energy_table(en):
     wh = f"battery {en['battery_wh']} Wh" if en.get("battery_wh") else "battery capacity not given: no watts"
     L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; {wh})", "",
@@ -767,6 +777,8 @@ def summary(res):
         L += [footnote(), ""]
     if res.get("energy"):
         L += [energy_table(res["energy"])]
+    elif res.get("bench") or res.get("gen"):
+        L += [energy_missing(res)]
     if res.get("memory"):
         L += [memory_table(res["memory"]["jobs"])]
     L += ["Qwen3.5-9B BF16 (17.9 GB) does not fit on an iPhone.", ""]
@@ -885,6 +897,7 @@ def main():
             sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
                      "battery drain then, so unplug it first")
         res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf))
+        res.pop("energy_skipped", None)
         missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama") if k in res["energy"])
         save()
     if "memory" in only:

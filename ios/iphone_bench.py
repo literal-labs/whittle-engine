@@ -17,8 +17,10 @@ there already, then runs, every timed job from iOS's nominal thermal state:
      ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
   5. energy a token (whole phone, Instruments), both ways: when the rest is done it asks you to unplug the
      phone and press Enter. Battery percent per 1,000 tokens always; joules too with the battery's capacity
-     (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it.
-Everything lands in iphone_bench_<phone>_<date>/ in this repo; send that folder back.
+     (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it. A run without energy says so in
+     summary.md; measure it on its own later, into the same folder, with the phone unplugged:
+       python3 ios/iphone_bench.py --energy-only --out iphone_bench_<phone>_<date>
+Everything lands in iphone_bench_<phone>_<date>/ in this repo (or --out); send that folder back.
 
 It drives ios/ios_bench.py, which has every option for doing these steps by hand.
 """
@@ -103,6 +105,27 @@ def on_phone(ib, dev, local, name):
         return ib.pull(dev, f"Documents/{name}.sha256", got) and got.exists() and got.read_text().strip() == file_sha(local)
 
 
+def has_energy(out):
+    p = out / "ios_bench.json"
+    return p.exists() and bool(json.loads(p.read_text()).get("energy"))
+
+
+def skipped(ib, out, why):
+    """Say why energy was not measured, on the console and in the folder: ios_bench.json's energy_skipped, and
+    summary.md's energy section, which then says how to measure it on its own."""
+    print(f"\n== energy: NOT MEASURED ({why}). It is part of the results we need: run "
+          f"`python3 ios/iphone_bench.py --energy-only --out {out}` with the phone unplugged.", flush=True)
+    p = out / "ios_bench.json"
+    if not p.exists():
+        return
+    res = json.loads(p.read_text())
+    if res.get("energy"):  # measured before, into this folder: keep it
+        return
+    res["energy_skipped"] = why
+    p.write_text(json.dumps(res, indent=1))
+    (out / "summary.md").write_text(ib.summary(res))
+
+
 def step(title, args, env):
     print(f"\n== {title}", flush=True)
     r = subprocess.run([sys.executable, str(HERE / "ios_bench.py"), *args], env=env)
@@ -118,6 +141,9 @@ def main():
     ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for joules a token (default: "
                                                      "known for the iPhone 17 Pro; otherwise battery percent only)")
     ap.add_argument("--no-energy", action="store_true", help="skip the energy step (it needs the phone unplugged)")
+    ap.add_argument("--energy-only", action="store_true",
+                    help="only the energy step, the phone unplugged, added to an earlier run's folder (--out)")
+    ap.add_argument("--out", help="the result folder (default iphone_bench_<phone>_<date>/; an existing one is added to)")
     ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
     ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
@@ -174,32 +200,51 @@ def main():
             (Path(t) / "sum").write_text(file_sha(local))
             ib.push(dev, Path(t) / "sum", f"Documents/{name}.sha256")
 
-    out = REPO / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
+    out = Path(a.out).expanduser().resolve() if a.out else \
+        REPO / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
+    if a.energy_only and a.no_energy:
+        sys.exit("--energy-only and --no-energy ask for opposite things")
     common = ["--model", str(model), "--device", dev, "--out", str(out)] + (["--by", a.by] if a.by else [])
     print(f"\nResults go to {out}. Keep the phone unlocked, still, and away from heat; "
           "don't use it until this finishes.", flush=True)
-    if step("parity (bit for bit against the reference Mac)", [*common, "--only", "parity"], env) and a.smoke:
-        sys.exit(1)
-    if not a.smoke:
+    if not a.energy_only:
+        if step("parity (bit for bit against the reference Mac)", [*common, "--only", "parity"], env) and a.smoke:
+            sys.exit(1)
+    g = (["--gguf", str(gguf)] + (["--gguf-model-id", a.gguf_model_id] if a.gguf_model_id else [])) if use_llama else []
+    if not a.smoke and not a.energy_only:
         step("Whittle's bench", [*common, "--only", "bench", *([] if a.quick else ["--full"])], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
         if vision:
             step("app memory with the vision tower (8k and 32k context)", [*common, "--only", "memory", "--vision", str(vision)], env)
-        g = (["--gguf", str(gguf)] + (["--gguf-model-id", a.gguf_model_id] if a.gguf_model_id else [])) if use_llama else []
         if use_llama:
             step(f"the same model on llama.cpp ({gguf.name}, whittle-llama.cpp's llama-bench)", [*common, "--only", "llama", *g], env)
+    if not a.smoke:
         wh = a.battery_wh or BATTERY_WH.get(info.get("product") or "")
+        if not wh:
+            print(f"   no battery capacity known for the {info['device']} ({info['product']}): energy comes out as battery "
+                  "percent only; pass --battery-wh WH (its regulatory filing) for joules a token", flush=True)
         if a.no_energy:
-            print("\n== energy: skipped (--no-energy). Please run it later: it is part of the results we need.")
+            skipped(ib, out, "the run was started with --no-energy")
         elif not sys.stdin.isatty():
-            print("\n== energy: skipped (no one to unplug the phone). Run again with the phone unplugged to measure it.")
+            skipped(ib, out, "the run had no terminal, so no one could be asked to unplug the phone")
         else:
             print("\n== energy a token: UNPLUG THE PHONE NOW (leave it unlocked, the app open, on the same Wi-Fi as "
                   "the Mac), then press Enter. Type s and Enter to skip.", flush=True)
-            if input().strip().lower() != "s":
-                step("energy a token (the phone unplugged)",
-                     [*common, "--only", "energy", *(["--battery-wh", str(wh)] if wh else []), *g], env)
+            try:
+                answer = input().strip().lower()
+            except EOFError:  # the terminal closed before anyone answered
+                answer = None
+            if answer is None:
+                skipped(ib, out, "no one answered the prompt to unplug the phone")
+            elif answer == "s":
+                skipped(ib, out, "it was skipped at the prompt to unplug the phone")
+            else:
+                code = step("energy a token (the phone unplugged)",
+                            [*common, "--only", "energy", *(["--battery-wh", str(wh)] if wh else []), *g], env)
+                if code and not has_energy(out):
+                    skipped(ib, out, f"the energy step failed (exit code {code}; most often the phone was still on "
+                                     "its charger, as iOS then reports no battery drain)")
                 print("   You can plug the phone back in.")
     print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result; "
           f"{out / 'csv'} has every number as a CSV row, and the phone's spec in device.csv)")

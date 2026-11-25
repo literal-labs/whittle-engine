@@ -283,7 +283,10 @@ prompts with MTP 0, 1 and 2, the per-stage decode profile, and the app's memory 
 (`--quick` stops decode at 4k; `--no-vision` skips memory). Stay nearby: at the end it asks you to **unplug
 the phone** and press Enter, because iOS reports no battery drain on a cable. Energy comes out as battery
 percent per 1,000 tokens, and as joules per token when the battery's capacity is known (the iPhone 17 Pro's
-is built in; for another phone pass `--battery-wh` if you know its capacity in Wh). With
+is built in; for another phone pass `--battery-wh` if you know its capacity in Wh). Energy is part of the
+results: if it was skipped (no one at the prompt, `--no-energy`, or the phone still on its charger), `summary.md`
+says so, and `python3 ios/iphone_bench.py --energy-only --out <the run's folder>` measures it on its own later,
+with the phone unplugged, into the same folder. With
 `ios/iphone_setup.sh --with-llama-cpp` done and the GGUF in `~/whittle-bench/models/`, step 2 also measures
 the same model on llama.cpp on the phone, energy included.
 
@@ -327,7 +330,9 @@ untested.
    with both KV caches (`--quick`: 4k only), and with a vision model in `~/whittle-bench/models/` the app's
    memory is measured with the vision tower beside the model (`--no-vision` skips it). Last, it asks you
    to unplug the phone for energy per token (`--no-energy` skips it; `--battery-wh WH` gives the
-   battery's capacity for joules: the iPhone 17 Pro's, 16.56 Wh in regulatory filings, is built in).
+   battery's capacity for joules: the iPhone 17 Pro's, 16.56 Wh in regulatory filings, is built in; other
+   phones' capacities differ by region, so pass yours). A run that skipped energy says so in `summary.md`:
+   measure it later with `python3 ios/iphone_bench.py --energy-only --out <the run's folder>`, unplugged.
 
 **The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
 also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
