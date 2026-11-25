@@ -208,11 +208,29 @@ def idle(power):
 
 
 def power_source():
-    """pmset's power source and battery line, e.g. "AC Power; 100%; charged"."""
+    """pmset's power source, battery line and energy mode, e.g. "AC Power; 100%; charged; Automatic"."""
     out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout.splitlines()
     src = out[0].split("'")[1] if out and "'" in out[0] else "?"
     batt = out[1].split("\t")[-1].split(" present")[0] if len(out) > 1 else "?"
-    return f"{src}; {batt}"
+    mode = energy_mode()
+    return f"{src}; {batt}" + (f"; {mode}" if mode else "")
+
+
+def energy_mode():
+    """System Settings > Battery's energy mode for the current power source: "Automatic", "Low Power Mode" or
+    "High Power Mode". A Mac that offers High Power Mode (some with a Pro or Max chip) has pmset's three-way
+    powermode (0, 1, 2); the others have lowpowermode alone. "" when pmset says
+    neither. The mode sets the GPU's clock, so it moves both speed and energy per token."""
+    keys = {}
+    for line in subprocess.run(["pmset", "-g"], capture_output=True, text=True).stdout.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0] in ("powermode", "lowpowermode"):
+            keys[f[0]] = f[1]
+    if "powermode" in keys:
+        return {"0": "Automatic", "1": "Low Power Mode", "2": "High Power Mode"}.get(keys["powermode"], "")
+    if "lowpowermode" in keys:
+        return "Low Power Mode" if keys["lowpowermode"] == "1" else "Automatic"
+    return ""
 
 
 def energy(arm, power, N=1024):

@@ -253,7 +253,11 @@ app on every run. Put the files from [Model files](#model-files) in `~/whittle-b
 `whittle-9b-WTG.gguf` for llama.cpp.
 
 **On a Mac** (any Apple-silicon Mac; M1–M4 Macs take a different prefill path from the M5, so they are the
-most useful). Plug in, turn Low Power Mode off, close other apps and leave the Mac alone while it measures.
+most useful). Plug in, close other apps and leave the Mac alone while it measures. Set the energy mode in
+**System Settings > Battery > Energy Mode** (Power Adapter): run step 2 in **Automatic**, and, on a Mac that
+also offers **High Power** (some Pro and Max Macs; `pmset -g` lists `powermode`), run it again in High Power. Never Low Power,
+which caps the GPU's clock: the bench refuses it. The mode moves both speed and energy per token (a higher
+GPU clock decodes faster at more joules a token), so it is recorded with each run (see [Energy mode](#energy-mode)).
 
 | | Command | About |
 |---|---|---|
@@ -360,6 +364,23 @@ Step 1 only checks the engine against the reference Mac and gives no numbers. It
 Step 2 gives the numbers and
 refuses to start on battery or in Low Power Mode, which caps the GPU's clock (turn it off in **System
 Settings > Battery**, or `sudo pmset -a lowpowermode 0`).
+
+#### Energy mode
+
+macOS has up to three energy modes on mains power, in **System Settings > Battery > Energy Mode**:
+
+| Mode | `pmset -g` | Which Macs | For the bench |
+|---|---|---|---|
+| Automatic | `powermode 0`, or `lowpowermode 0` | every Mac | run step 2 in it |
+| High Power | `powermode 2` | only Macs whose `pmset -g` lists `powermode`: some with a Pro or Max chip, such as the M5 Pro MacBook Pro (the base M5 MacBook Pro has none) | run step 2 again in it, where offered |
+| Low Power | `powermode 1`, or `lowpowermode 1` | every MacBook | refused: it caps the GPU's clock |
+
+The mode sets the GPU's clock, and the clock sets both speed and energy per token. On an M5 Pro MacBook Pro,
+v14247 decoded 58 tokens a second at 982 MHz and 0.25 J a token (19 Nov, as under Low Power Mode, before the
+bench refused it), and 89 at 1,596 MHz and 0.40 J in High Power Mode (25 Nov): power rises faster than the
+clock. To reproduce a published figure, use the mode its run names. The bench records the mode with the power
+source (`AC Power; 100%; charged; Automatic`) in `device_bench.json`, `summary.md` and every CSV row's source.
+On the command line, `sudo pmset -a powermode 0` (or `2`) sets it on a Mac with the three-way setting.
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
 1 and 2 drafts, and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
