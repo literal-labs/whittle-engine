@@ -13,9 +13,11 @@ there already, then runs, every timed job from iOS's nominal thermal state:
      16-bit KV cache and the 8-bit one, the default) and chat prompts with MTP 0/1/2
   3. the per-stage decode profile, and with a vision model in ~/whittle-bench/models: the app's
      memory against iOS's limit with the vision tower, at 8k and 32k context
-  4. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
+  4. with the dense-trit file (whittle-9b-dense.whittlebin) beside the model: its output against the model's
+     token for token, then the same bench and chat prompts on it (--no-dense skips it)
+  5. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
      ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
-  5. energy a token (whole phone, Instruments), both ways: when the rest is done it asks you to unplug the
+  6. energy a token (whole phone, Instruments; the dense-trit file's too), both ways: when the rest is done it asks you to unplug the
      phone and press Enter. Battery percent per 1,000 tokens always; joules too with the battery's capacity
      (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it. A run without energy says so in
      summary.md; measure it on its own later, into the same folder, with the phone unplugged:
@@ -41,6 +43,15 @@ BATTERY_WH = {"iPhone18,1": 16.56}  # iPhone 17 Pro
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 ROOT = Path(os.environ.get("WHITTLE_BENCH_DIR", Path.home() / "whittle-bench"))
+
+
+def default_file(name, pattern):
+    """~/whittle-bench/models/<name> if it is there, else the first file matching pattern that is not a dense-trit,
+    vision, Qwen or Bonsai file; None if neither."""
+    if (ROOT / "models" / name).exists():
+        return ROOT / "models" / name
+    skip = ("-dense", "vision", "mmproj", "qwen", "bonsai")
+    return next((p for p in sorted((ROOT / "models").glob(pattern)) if not any(k in p.name.lower() for k in skip)), None)
 
 
 def team_id():
@@ -136,7 +147,7 @@ def step(title, args, env):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default=str(next(iter(sorted(ROOT.glob("models/*.whittlebin"))), ROOT / "models/whittle-9b.whittlebin")))
+    ap.add_argument("--model", default=str(default_file("whittle-9b.whittlebin", "*.whittlebin") or ROOT / "models/whittle-9b.whittlebin"))
     ap.add_argument("--smoke", action="store_true", help="parity only (about 5 min; battery is fine)")
     ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for joules a token (default: "
                                                      "known for the iPhone 17 Pro; otherwise battery percent only)")
@@ -149,7 +160,7 @@ def main():
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--llama-cpp", default=str(ROOT / "whittle-llama.cpp"),
                     help="the whittle-llama.cpp checkout iphone_setup.sh --with-llama-cpp built for iOS")
-    ap.add_argument("--gguf", default=str(next(iter(sorted(ROOT.glob("models/*.gguf"))), "")),
+    ap.add_argument("--gguf", default=str(default_file("whittle-9b-WTG.gguf", "*WTG*.gguf") or ""),
                     help="the model as a GGUF, for the llama.cpp step (default: the one in ~/whittle-bench/models)")
     ap.add_argument("--gguf-model-id", help="the GGUF's model column in the CSVs, when it isn't Whittle, Qwen3.5-9B or "
                                             "Ternary Bonsai 2 9B (those are read from the file)")
@@ -158,6 +169,7 @@ def main():
     ap.add_argument("--vision", default=str(next(iter(sorted(ROOT.glob("models/*vision*.whittlebin"))), "")),
                     help="the vision model, for the memory step (default: the one in ~/whittle-bench/models, if any)")
     ap.add_argument("--no-vision", action="store_true", help="skip the memory step even with a vision model")
+    ap.add_argument("--no-dense", action="store_true", help="skip the dense-trit file even if it is beside the model")
     ap.add_argument("--workloads", action="store_true", help="also the copy-heavy and everyday prompt sets with MTP 0 / 1 / 2 "
                                                              "(about 45 minutes more)")
     a = ap.parse_args()
@@ -189,10 +201,13 @@ def main():
         except SystemExit as e:
             sys.exit(f"{e}\nIf it says the device is not ready: enable Developer Mode on the iPhone (Settings > Privacy & "
                      "Security > Developer Mode), restart it, then run this again.")
+    dense = model.parent / "whittle-9b-dense.whittlebin"
+    dense = dense if dense.exists() and not a.no_dense and not a.smoke else None
     vision = Path(a.vision).expanduser() if a.vision and not a.no_vision and not a.smoke else None
     vision = vision if vision and vision.exists() else None
     for local, name in ([(model, "model.whittlebin")] + ([(gguf, ib.LLAMA_GGUF)] if use_llama else [])
-                        + ([(vision, "vision/vision.whittlebin")] if vision else [])):
+                        + ([(vision, "vision/vision.whittlebin")] if vision else [])
+                        + ([(dense, "dense.whittlebin")] if dense else [])):
         if on_phone(ib, dev, local, name):
             print(f"   {local.name} is already on the phone")
             continue
@@ -217,12 +232,15 @@ def main():
         step("Whittle's bench", [*common, "--only", "bench", *([] if a.quick else ["--full"])], env)
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
+        if dense:
+            step(f"the dense-trit file ({dense.name}): parity against the model, bench and chat prompts",
+                 [*common, "--only", "dense", "--dense", str(dense), "--greedy-only"], env)
         if a.workloads:
             step("copy-heavy and everyday prompt sets with MTP 0 / 1 / 2", [*common, "--only", "workloads"], env)
         if vision:
             step("app memory with the vision tower (8k and 32k context)", [*common, "--only", "memory", "--vision", str(vision)], env)
         if use_llama:
-            step(f"the same model on llama.cpp ({gguf.name}, whittle-llama.cpp's llama-bench)", [*common, "--only", "llama", *g], env)
+            step(f"{gguf.name} on llama.cpp (llama-bench from {llama_ios.parent})", [*common, "--only", "llama", *g], env)
     if not a.smoke:
         wh = a.battery_wh or BATTERY_WH.get(info.get("product") or "")
         if not wh:
@@ -245,7 +263,8 @@ def main():
                 skipped(ib, out, "it was skipped at the prompt to unplug the phone")
             else:
                 code = step("energy a token (the phone unplugged)",
-                            [*common, "--only", "energy", *(["--battery-wh", str(wh)] if wh else []), *g], env)
+                            [*common, "--only", "energy", *(["--battery-wh", str(wh)] if wh else []), *g,
+                             *(["--dense", str(dense)] if dense else [])], env)
                 if code and not has_energy(out):
                     skipped(ib, out, f"the energy step failed (exit code {code}; most often the phone was still on "
                                      "its charger, as iOS then reports no battery drain)")

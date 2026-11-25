@@ -190,6 +190,10 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             # a busy Mac at the arm's start: its speed numbers are out, its energy run (own idle check) may stay
             busy = x.get("busy")
             src = f"{src0}: {name}" + (f" (run {b['when'][name]})" if (b.get("when") or {}).get(name) else "")
+            df = (res.get("files") or {}).get("whittle_dense") if name == "whittle_dense" else None
+            if df:  # the dense-trit file: which one, and whether it decoded the model's tokens
+                dp = (res.get("dense_parity") or {}).get("result")
+                src += f", {df['file']} (sha256 {df.get('sha256', '')[:12]})" + (f", parity against the model {dp}" if dp else "")
             t = rows["throughput"] if not busy else []
             if "tg128" in x:
                 t.append({**base(), "phase": "decode", "setting": "tg128" + suf, "decoding": "plain", "sampler": "",
@@ -391,6 +395,43 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                                 f"its pooled decode seconds ({x['decode_s']:.2f} s)"
                                 + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "")
                                 + (f", {hot} run(s) started above nominal" if hot else "") + par})
+    dn = res.get("dense") or {}
+    if dn.get("bench"):  # the dense-trit file (5 trits a byte): the same measures, ", dense trits" in the setting
+        db_, dsuf = dn["bench"], ", dense trits" + suf
+        deng = engine + ", dense-trit file"
+        dsrc = (f"{where}: {dn['file']} (sha256 {dn['sha256'][:12]}) as Documents/dense.whittlebin, parity against the "
+                f"model {dn['parity']['result']}")
+        for key, phase, setting, how, n in (("tg128", "decode", "tg128", "decode:0:128", None),
+                                            ("pp512", "prefill", "pp512", "prompt:512", None),
+                                            ("depth4096", "decode", "4k", "decode:4096:128", None)):
+            x = db_.get(key)
+            if x:
+                t.append({**base(), "phase": phase, "setting": setting + dsuf, "decoding": "plain" if phase == "decode" else "",
+                          "sampler": "", "engine": deng, "basis": "", "value": x["tps"],
+                          "source": f"{dsrc}; tg_cli --time {how}{th(x)}"})
+        for k, x in db_.items():
+            if k.startswith("ttft"):
+                rows["ttft"].append({**base(), "prompt": int(k[4:]), "setting": "dense trits" + suf, "engine": deng,
+                                     "value": x["s"] * 1000, "source": f"{dsrc}; tg_cli --time prompt:{k[4:]}{th(x)}"})
+        for key, a in (dn.get("gen") or {}).items():
+            k = int(key[3:])
+            samplers = sorted({r["sampler"] for r in a["runs"]})
+            t.append({**base(), "phase": "decode", "setting": f"chat, {len({r['prompt'] for r in a['runs']})} prompts x "
+                      f"{len(samplers)} sampler{'s' if len(samplers) > 1 else ''}" + (f", {drafts(k)}" if k else "") + dsuf,
+                      "decoding": "speculative" if k else "plain", "sampler": "greedy" if samplers == ["greedy"] else "",
+                      "engine": (engine_q8 if a.get("kv") == "q8" and not envs else engine) + ", dense-trit file"
+                      + (f", {drafts(k)}" if k else ""), "basis": "", "value": a["tps_weighted"],
+                      "source": f"{dsrc}; tg_cli --chat, tokens over decode seconds summed over {len(a['runs'])} runs"
+                                + (f", {a['accepted']} drafts accepted" if k else "")})
+    end = (res.get("energy") or {}).get("dense")
+    if end and "J_per_token" in end and dn:
+        e = res["energy"]
+        rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode, dense trits" + suf,
+                               "decoding": "plain", "sampler": "", "engine": engine + ", dense-trit file", "basis": "",
+                               "value": end["J_per_token"],
+                               "source": f"{where}: {dn['file']} (sha256 {dn['sha256'][:12]}); {e['method']}, {e['covers']}, "
+                                         f"battery {e['battery_wh']} Wh, unplugged; {end['W']:.2f} W over "
+                                         f"{end['tps']:.1f} tok/s, display at {end['brightness']:.0f}% brightness{th(end)}"})
     en = (res.get("energy") or {}).get("whittle")
     if en and "J_per_token" in en:  # joules need the battery's capacity (--battery-wh); summary.md has the battery %
         e = res["energy"]
@@ -423,7 +464,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
         if not lmodel:
             sys.exit(f"{ll['file']} ({ll.get('name') or 'no general.name'}): which model is it? Pass --gguf-model-id")
         lsuf = ", llama.cpp" if quant == "WTG" else ("" if quant == "BF16" else f", {quant}")
-        leng = (f"whittle-llama.cpp {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), {quant} GGUF, Metal, "
+        leng = (f"{ll.get('fork_name', 'whittle-llama.cpp')} {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), {quant} GGUF, Metal, "
                 "flash attention, f16 KV cache")
         lsrc = (f"{where}: {ll['file']} (sha256 {ll['sha256'][:12]}) through llama-bench -ngl 99 -fa 1 -r 1 in the same app")
         lbase = {**base(), "model": lmodel, "engine": leng}
@@ -491,6 +532,8 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         if b.get("busy"):
             continue
         suf, what = MLX_ARMS[arm]
+        if model_id != MODEL_ID:  # another model's own MLX release: stock mlx-lm is simply MLX for it
+            suf, what = ", MLX", "as published, on stock mlx-lm"
         engine = f"{res['mlx']}, {mod['file']} {what}, bf16 KV cache"
         src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: mlx-lm stream_generate in a fresh process "
                f"per measurement after a warm-up, greedy, random-token prompts, end of sequence suppressed, GPU below "
@@ -565,7 +608,7 @@ def write(folder, by=None, model_id=MODEL_ID, gguf_model_id=None):
         rows, clean = ios_rows(res, by, folder, model_id, gguf_model_id)
     elif (folder / "mlx_bench.json").exists():
         res = json.loads((folder / "mlx_bench.json").read_text())
-        rows, clean = mlx_rows(res, by, folder, model_id)
+        rows, clean = mlx_rows(res, by, folder, res.get("model_id") or model_id)
     else:
         sys.exit(f"{folder}: no device_bench.json, ios_bench.json or mlx_bench.json")
     d = folder / "csv"

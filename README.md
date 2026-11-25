@@ -225,7 +225,7 @@ A text-only deployment needs neither the file nor its memory.
 
   From the request to the first token (the image's decoding, the encoder and the prompt's prefill, about 375
   tokens), on the M5 MacBook Pro: 0.71 s and 14 J an image with bf16, 0.93 s and 18 J with float32 (median
-  of 40 A-OKVQA images, energy from macmon's CPU, GPU and memory power).
+  of 40 A-OKVQA images, energy from macmon's all_power: CPU, GPU and Neural Engine, without DRAM).
 - **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.7%
   with the bf16 encoder and 88.3% with float32, against 87.0% on the served path (vLLM); 300 items put about
   3.7 points either way on each, so all three agree.
@@ -272,13 +272,15 @@ GPU clock decodes faster at more joules a token), so it is recorded with each ru
 | | Command | About |
 |---|---|---|
 | 1 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin --only parity` | 2 min (battery is fine) |
-| 2 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin --lookup 8` | 25–35 min on an M5 with a fan; 40–60 min on an M1–M4 Pro or Max; 4–5 h on a MacBook Air, which waits to cool |
+| 2 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin --lookup 8` | 40–55 min on an M5 with a fan (more with the dense-trit file beside the model); 1–1.5 h on an M1–M4 Pro or Max; 5–6 h on a MacBook Air, which waits to cool |
 | 3 | with 16 GB of memory or more: step 2 again with `--full` | about twice step 2 |
 
 Step 1 should say `parity: PASS`; if it says FAIL, send the folder anyway. Step 2 serves chat with MTP off, 1
-and 2 drafts, each with and without prompt lookup; runs the standard bench with the 16-bit KV cache and decode
-at depth with the 8-bit one too; and measures energy per token over a 1,024-token decode and over each served
-reply. Step 3 adds 64k of context, first token at 16k and 32k, and the whole bench with the 8-bit cache.
+and 2 drafts, each with and without prompt lookup; decodes the copy-heavy, everyday and coding-agent prompt sets
+with the same settings; measures one request's energy (a 64-token prompt, 512 generated); runs the standard bench
+with the 16-bit KV cache and decode at depth with the 8-bit one too, with the dense-trit file as one more arm when
+it is beside the model; and measures energy per token over a 1,024-token decode and over each served reply. Each
+energy mode gets its own result folder (`..._automatic`, `..._high-power`), so run step 2 once in each. Step 3 adds 64k of context, first token at 16k and 32k, and the whole bench with the 8-bit cache.
 On the same Mac, the GGUF on llama.cpp is measured by
 [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `scripts/whittle-bench.py` (its README).
 
@@ -348,7 +350,9 @@ untested.
    phones' capacities differ by region, so pass yours). A run that skipped energy says so in `summary.md`:
    measure it later with `python3 ios/iphone_bench.py --energy-only --out <the run's folder>`, unplugged.
    `--workloads` adds the Mac bench's copy-heavy and everyday prompt sets with MTP off, 1 and 2 drafts
-   (about 45 minutes more).
+   (about 45 minutes more). With the dense-trit file (`whittle-9b-dense.whittlebin`) beside the model, the
+   run also checks it decodes the model's tokens exactly and measures it the same way, energy included
+   (about 30 minutes more; `--no-dense` skips it).
 
 **The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
 also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
@@ -398,7 +402,9 @@ It checks parity against the reference Mac, serves chat requests through `tg_ser
 1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`: 12 copy-heavy prompts, 24
 everyday ones and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
 settings, measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
-512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench (`tools/tg_bench_std.py`: tg128, pp512, time to first
+512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench, with the
+dense-trit file (`whittle-9b-dense.whittlebin`, if it is beside the model, or `--dense`) as one more arm after a
+check that its greedy output equals the model's token for token (`--no-dense` skips it) (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
 `device_bench_<Mac>_<date>/`: `summary.md` to read, `csv/` for the numbers. The time depends on how long the

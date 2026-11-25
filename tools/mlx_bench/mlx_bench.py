@@ -199,7 +199,8 @@ def parity(model, sha):
 
 def summary(res):
     m = res["machine"]
-    L = [f"# Whittle on MLX, {m['device']}", "",
+    who = "Whittle" if res.get("model_id", bench_csv.MODEL_ID) == bench_csv.MODEL_ID else res["model_id"]
+    L = [f"# {who} on MLX ({res['model']['file']}), {m['device']}", "",
          f"{m['chip']}, {bench_csv.cpu_cores(m.get('cpu_cores'))} CPU cores, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB "
          f"(GPU may use {m['gpu_budget_gb']:.1f} GB), macOS {m['os']}; {m['power']}. {res['mlx']}, whittle-engine "
          f"{res['engine']}, {res['date']}." + (" Smoke check: the numbers are only a check." if res["smoke"] else ""), "",
@@ -260,7 +261,10 @@ def main():
     ap.add_argument("--make-ref", metavar="ENGINE_SHA12", help="write refs/<sha>.json for --model, pointing at the engine's "
                                                                "tools/device_bench/refs/<ENGINE_SHA12>.json for the same weights")
     ap.add_argument("--by", default=bench_csv.default_by(), help="who ran it, for the CSVs' by column")
-    ap.add_argument("--out", help="result directory (default mlx_bench_<Mac>_<date>)")
+    ap.add_argument("--out", help="result directory (default mlx_bench_<Mac>_<date>[_<model id>]_<energy mode>)")
+    ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
+                    help="the CSVs' model column, for another model's MLX folder with --arms stock (qwen35-9b, "
+                         "bonsai2-ternary-9b); default Whittle's")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.child:
@@ -295,14 +299,16 @@ def main():
 
     m = dbm.machine()
     m["gpu_budget_gb"] = dbm.gpu_budget() / 2**30
-    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}" + ("_smoke" if a.smoke else ""))
+    tag = "" if a.model_id == bench_csv.MODEL_ID else f"_{a.model_id}"
+    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{tag}{dbm.mode_slug()}"
+               + ("_smoke" if a.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}. "
         f"{mlx_ver}. Results go to {out}")
     log(f"hashing {weights.name} ...")
     res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "date": str(datetime.date.today()),
            "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}],
-           "model": {"file": model.name, "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
+           "model_id": a.model_id, "model": {"file": model.name, "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
                      "sha256": dbm.sha256(weights)}}
     path = out / "mlx_bench.json"
 
@@ -352,7 +358,7 @@ def main():
                     power.close()
     res["runs"][0]["power_after"] = bs.power_source()
     save()
-    d = bench_csv.write(out, a.by)
+    d = bench_csv.write(out, a.by, model_id=a.model_id)
     text = summary(res)
     (out / "summary.md").write_text(text)
     print(text)

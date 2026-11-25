@@ -24,7 +24,8 @@ What it runs, in order (--only picks a subset):
 - workloads: tg_server with MTP off, 1 and 2 drafts (and with --lookup, each with prompt lookup) on three
   prompt sets in workloads.json: 12 copy-heavy prompts (edit or test a module and return it), 24 everyday
   ones (8 categories x 3) and 22 coding-agent turns whose answers copy what the context holds. Each prompt
-  through the chat template with thinking off, greedy, 256 tokens with end of sequence ignored; a set's
+  through the chat template with thinking off (the server's /v1/render), completed greedily for 256
+  tokens with end of sequence ignored (/v1/completions); a set's
   rate is its pooled tokens over its pooled decode seconds (the server's own timings), with the pooled
   draft acceptance. The sets the speculative-decoding comparisons use.
 - request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
@@ -32,6 +33,9 @@ What it runs, in order (--only picks a subset):
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
   macmon's DRAM power added, each total and net of the idle draw measured before the arm. MTP off and
   2 drafts. (macmon's all_power, which the other steps report, is CPU + GPU + ANE: DRAM is apart.)
+- dense: with a dense-trit file beside the model (whittle-9b-dense.whittlebin, or --dense; --no-dense skips
+  it), its greedy generations must equal the model's token for token (parity), and the bench adds it as
+  an arm (whittle_dense: tg128, pp512, time to first token, decode at depth, energy).
 - bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
   energy over a 1,024-token decode, with the 16-bit KV cache (WHITTLE_KV=f16, as llama.cpp and MLX
   keep theirs); then tg128, pp512 and decode at depth 0-32k again with the 8-bit cache, the
@@ -103,12 +107,16 @@ def machine():
 
 
 def low_power():
-    """pmset's lowpowermode: True, False, or "" when this Mac has no such setting."""
-    for line in sh("pmset", "-g").splitlines():
-        f = line.split()
-        if len(f) == 2 and f[0] == "lowpowermode":
-            return f[1] == "1"
-    return ""
+    """Low Power Mode on (pmset's lowpowermode 1, or powermode 1 on a Mac with the three-way setting): True or
+    False, or "" when pmset says neither."""
+    mode = bs.energy_mode()
+    return mode == "Low Power Mode" if mode else ""
+
+
+def mode_slug():
+    """The energy mode for a default folder name: a High Power run and an Automatic one never share a folder."""
+    return {"High Power Mode": "_high-power", "Low Power Mode": "_low-power", "Automatic": "_automatic"}.get(
+        bs.energy_mode(), "")
 
 
 def engine_rev(bin_dir):
@@ -340,6 +348,9 @@ def bench_arms(ctx):
     arms = [("whittle", "whittle", ctx["model"], "whittle", "", f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache", eng),
             ("whittle_q8", "whittle", ctx["model"], "whittle", ", 8-bit KV cache",
              f"Whittle tg_cli, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)", f"{eng}, 8-bit KV cache")]
+    if ctx.get("dense"):  # the dense-trit file (5 trits a byte), its own arm with the 16-bit cache
+        arms.append(("whittle_dense", "whittle", ctx["dense"], "whittle", ", dense trits",
+                     f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache, dense-trit file", f"{eng}, dense trits"))
     return [x for x in arms if x[1] in ctx["families"] and x[2]]
 
 
@@ -577,10 +588,13 @@ def workloads(arms, out, power, budget):
             continue
         with Server(cmd, out, name) as s:
             def ask(prompt, n):
-                return post(s.url, "/v1/chat/completions",
-                            dict(model="m", messages=[{"role": "user", "content": prompt}], max_tokens=n,
-                                 ignore_eos=True, temperature=0.0, top_k=1, seed=0, stream=False,
-                                 chat_template_kwargs={"enable_thinking": False}, **PLAIN))
+                # the chat template applied by the server (thinking off), then a plain completion of that text: the
+                # chat endpoint's answer safeguards (a stray </think>, loop detection) could end a reply early
+                text = post(s.url, "/v1/render", dict(messages=[{"role": "user", "content": prompt}],
+                                                      chat_template_kwargs={"enable_thinking": False}))["prompt"]
+                return post(s.url, "/v1/completions",
+                            dict(model="m", prompt=text, max_tokens=n, ignore_eos=True, temperature=0.0, top_k=1, seed=0,
+                                 stream=False, **PLAIN))
             ask(WORKLOADS["everyday"][0], 16)  # warm-up
             sets = {}
             for wname, prompts in WORKLOADS.items():
@@ -722,6 +736,9 @@ def main(families=("whittle",), prog=None):
                          "recommended match), and check in parity that it keeps MTP off's tokens")
     ap.add_argument("--lookup-draft", type=int, default=0, metavar="K",
                     help="with --lookup: drafts a lookup step at most (tg_server --lookup-draft; default the engine's 6)")
+    if "whittle" in families:
+        ap.add_argument("--dense", help="the dense-trit file (default: whittle-9b-dense.whittlebin beside --model, if there)")
+        ap.add_argument("--no-dense", action="store_true", help="skip the dense-trit file even if it is there")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
@@ -758,12 +775,16 @@ def main(families=("whittle",), prog=None):
     elif "whittle" not in families and latest_out(m["device"], a.smoke):
         out = latest_out(m["device"], a.smoke)
     else:
-        out = Path(f"device_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}" + ("_smoke" if a.smoke else ""))
+        out = Path(f"device_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{mode_slug()}"
+                   + ("_smoke" if a.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     path = out / "device_bench.json"
     res = json.loads(path.read_text()) if path.exists() else {}
     if res and res.get("machine", {}).get("device") != m["device"]:
         sys.exit(f"{path} is from a {res['machine']['device']}, this is a {m['device']}: pass a new --out")
+    if res and bs.energy_mode() and bs.energy_mode() not in (res.get("machine", {}).get("power") or bs.energy_mode()):
+        sys.exit(f"{path} was measured in another energy mode ({res['machine']['power']}); this run is in "
+                 f"{bs.energy_mode()}: pass a new --out, so the two modes' numbers stay apart")
     log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB (GPU may use "
         f"{m['gpu_budget_gb']:.1f}), macOS {m['os']}; {m['power']}" + (f"; adding to {out}" if res else ""))
     res.setdefault("machine", m)
@@ -774,13 +795,23 @@ def main(families=("whittle",), prog=None):
     run = {"script": prog or "tg_device_bench.py", "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
            "power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}
     res.setdefault("runs", []).append(run)
+    dense = None
+    if model and not a.no_dense:
+        dense = Path(a.dense).expanduser().resolve() if a.dense else model.parent / "whittle-9b-dense.whittlebin"
+        if not dense.exists():
+            if a.dense:
+                sys.exit(f"{dense} not found")
+            dense = None
+    if dense:
+        log(f"dense-trit file: {dense.name} (parity against the model, and its own bench arm)")
+        res["files"]["whittle_dense"] = {"file": dense.name, "gb": dense.stat().st_size / 1e9, "sha256": sha256(dense)}
     if model:
         log("hashing the model ...")
         res["engine"] = engine_rev(bin_dir)
         res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": model.stat().st_size}
         res["files"]["whittle"] = {"file": model.name, "gb": model.stat().st_size / 1e9}
     ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families,
-           "lookup": (a.lookup, a.lookup_draft)}
+           "lookup": (a.lookup, a.lookup_draft), "dense": dense}
 
     def save():
         path.write_text(json.dumps(res, indent=1, default=str))
@@ -804,6 +835,16 @@ def main(families=("whittle",), prog=None):
         res["parity_verdict"]["result"] = verdict(res["parity_verdict"])
         log(f"parity details: {json.dumps(res['parity_verdict'], indent=1)}")
         log(f"parity: {res['parity_verdict']['result']}")
+        if dense:  # the dense file decodes the same weights: every greedy generation must match the model's
+            dp = parity(bin_dir, dense, out, kv=PARITY_KV[0])
+            same = {k: ("identical" if g["tokens"] == res["parity"]["generations"][k]["tokens"] else
+                        f"differs at token {first_diff(g['tokens'], res['parity']['generations'][k]['tokens'])}")
+                    for k, g in dp["generations"].items()}
+            res["dense_parity"] = {"generations": same, "result": "PASS" if all(v == "identical" for v in same.values())
+                                   else "FAIL", "logits": "bit-identical" if dp["dump"]["sha256"] ==
+                                   res["parity"]["dump"]["sha256"] else "differ"}
+            log(f"dense-trit file against the model: {res['dense_parity']['result']} ({json.dumps(same)}; logits "
+                f"{res['dense_parity']['logits']})")
         save()
     if model:
         res["mtp_default"] = mtp_default(bin_dir, model)
@@ -941,6 +982,12 @@ def summary(res):
                          f"logits {x['logits']}, argmax {x['argmax_agreement']}, generations identical "
                          f"{same}/{len(x['generations'])}.{note}")
         L.append("")
+    dpv = res.get("dense_parity")
+    if dpv:
+        f = (res.get("files") or {}).get("whittle_dense") or {}
+        L += [f"**Dense-trit file ({f.get('file')}, {f.get('gb', 0):.2f} GB) against the model: {dpv['result']}** "
+              f"(greedy generations: " + ", ".join(f"{k} {v}" for k, v in dpv["generations"].items())
+              + f"; logits {dpv['logits']}).", ""]
     s = res.get("served") or {}
     if s:
         n = max((len(a.get("runs") or []) for a in s.values()), default=0)

@@ -8,7 +8,8 @@
 #
 #   ios/iphone_setup.sh                              # into ~/whittle-bench (shared with tools/device_bench)
 #   ios/iphone_setup.sh --with-llama-cpp             # clones whittle-llama.cpp into ~/whittle-bench
-#   ios/iphone_setup.sh --with-llama-cpp=DIR         # or builds the checkout in DIR
+#   ios/iphone_setup.sh --with-llama-cpp=DIR         # or builds the git checkout in DIR (any llama.cpp tree with
+#                                                    # llama-bench, e.g. another fork to bench its own files)
 #
 # Licences: xcodegen MIT, llama.cpp MIT.
 set -euo pipefail
@@ -17,9 +18,10 @@ REPO=$(cd "$HERE/.." && pwd)
 ROOT=${WHITTLE_BENCH_DIR:-$HOME/whittle-bench}
 LLAMA_REPO=${WHITTLE_LLAMA_REPO:-https://github.com/literal-labs/whittle-llama.cpp.git}
 LLAMA=""
+LLAMA_GIVEN=0
 for arg in "$@"; do case $arg in
   --with-llama-cpp) LLAMA="$ROOT/whittle-llama.cpp" ;;
-  --with-llama-cpp=*) LLAMA="${arg#*=}" ;;
+  --with-llama-cpp=*) LLAMA="${arg#*=}"; LLAMA="${LLAMA/#\~/$HOME}"; LLAMA_GIVEN=1 ;;
   *) echo "unknown argument $arg"; exit 2 ;;
 esac; done
 mkdir -p "$ROOT/models"
@@ -49,18 +51,27 @@ fi
 echo "team $TEAM"
 
 if [ -n "$LLAMA" ]; then
-  echo "== whittle-llama.cpp's llama-bench, built for iOS (Metal), in $LLAMA/build-ios-metal"
-  [ -d "$LLAMA/.git" ] || git clone --branch whittle "$LLAMA_REPO" "$LLAMA"
-  cmake -S "$LLAMA" -B "$LLAMA/build-ios-metal" -G "Unix Makefiles" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON \
-    -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_BLAS=OFF >/dev/null
-  cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl >/dev/null
+  echo "== llama-bench from $LLAMA, built for iOS (Metal), in $LLAMA/build-ios-metal"
+  if [ ! -d "$LLAMA/.git" ]; then
+    if [ "$LLAMA_GIVEN" = 1 ]; then  # never clone something else into a directory the tester named
+      echo "$LLAMA is not a git checkout of llama.cpp: clone the tree you want there first (or give its full path)"
+      exit 1
+    fi
+    git clone --branch whittle "$LLAMA_REPO" "$LLAMA"
+  fi
+  echo "   $(git -C "$LLAMA" remote get-url origin 2>/dev/null || echo '?') at $(git -C "$LLAMA" describe --tags --always 2>/dev/null)"
+  LOG="$LLAMA/build-ios-metal.log"
+  { cmake -S "$LLAMA" -B "$LLAMA/build-ios-metal" -G "Unix Makefiles" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+      -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON \
+      -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_BLAS=OFF &&
+    cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl; } > "$LOG" 2>&1 ||
+    { tail -30 "$LOG"; echo "the iOS build of $LLAMA failed; the whole log is $LOG"; exit 1; }
   ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
   ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG.gguf, from https://drive.google.com/drive/folders/18Suqgut40PcYzyNo5HG1uKWGUPZMPx7C) in $ROOT/models."
 fi
 
-W=$(ls "$ROOT"/models/*.whittlebin 2>/dev/null | head -1 || true)
+W=$(ls "$ROOT"/models/whittle-9b.whittlebin 2>/dev/null || ls "$ROOT"/models/*.whittlebin 2>/dev/null | grep -v -e -dense -e vision | head -1 || true)
 echo
 [ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/18Suqgut40PcYzyNo5HG1uKWGUPZMPx7C) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
 echo "Next, with the iPhone plugged in by cable, unlocked, and prepared as in the README:"

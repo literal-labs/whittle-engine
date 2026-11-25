@@ -26,6 +26,9 @@ Steps (--only picks a subset):
   the 8-bit KV cache, the default (short prompts: the cache hardly matters here).
   tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
   comparable but the setting is "tg_cli generate", not "served".
+- dense (with --dense, the Mac's copy of a dense-trit file, on the phone as Documents/dense.whittlebin, copied
+  with --push-model): its greedy generations against the model's token for token (MTP off and 2 drafts), then
+  the bench's measures and the chat prompts (greedy, MTP 0/1/2) on it; energy adds it too with --dense.
 - workloads (not in the default list: about 45 minutes): the Mac bench's prompt sets
   (tools/device_bench/workloads.json; --workload-sets picks them, copy-heavy and everyday by default), each
   prompt through the chat template with thinking off, greedy, 256 tokens past end of sequence
@@ -146,6 +149,14 @@ def llama_settings(d):
             "-framework Foundation"]
 
 
+def fork_name(tree):
+    """The llama.cpp tree's name from its origin remote: "whittle-llama.cpp", or owner/repo for another fork."""
+    url = subprocess.run(["git", "-C", str(tree), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+    parts = url.rstrip("/").removesuffix(".git").replace(":", "/").split("/")
+    name = "/".join(parts[-2:]) if len(parts) >= 2 else (url or "unknown llama.cpp")
+    return "whittle-llama.cpp" if name.endswith("whittle-llama.cpp") else name
+
+
 def build(dev, llama_ios=None):
     team = os.environ.get("WHITTLE_DEVELOPMENT_TEAM")
     if not team:
@@ -160,11 +171,14 @@ def build(dev, llama_ios=None):
         sys.exit("xcodebuild failed:\n" + "\n".join(l for l in p.stdout.splitlines() if "error" in l)[-3000:])
     devicectl("device", "install", "app", "--device", dev, str(HERE / "build/Build/Products/Release-iphoneos/WhittleBench.app"))
     (HERE / "build" / "engine_rev.txt").write_text(db.engine_rev(REPO))  # what the installed app was built from
-    rev = HERE / "build" / "llama_rev.txt"
-    if llama_ios:  # the whittle-llama.cpp commit linked in: the git tree the iOS build directory sits in
-        rev.write_text(db.engine_rev(Path(llama_ios).resolve().parent))
+    rev, fork = HERE / "build" / "llama_rev.txt", HERE / "build" / "llama_fork.txt"
+    if llama_ios:  # the llama.cpp tree linked in (whittle-llama.cpp, or another fork): its commit and its remote
+        tree = Path(llama_ios).resolve().parent
+        rev.write_text(db.engine_rev(tree))
+        fork.write_text(fork_name(tree))
     else:
         rev.unlink(missing_ok=True)
+        fork.unlink(missing_ok=True)
     log("built and installed WhittleBench")
 
 
@@ -283,6 +297,7 @@ def footnote():
 class Phone:
     def __init__(self, dev, out, pause, env):
         self.dev, self.out, self.pause, self.env, self.n = dev, out, pause, env, 0
+        self.model = "@model"  # the file every tg_cli job opens; "@docs/dense.whittlebin" for the dense step
         (out / "jobs").mkdir(parents=True, exist_ok=True)
 
     def run(self, name, args, env=None, timed=True, timeout=1800):
@@ -294,7 +309,7 @@ class Phone:
         job = f"{self.n:03d}_{name}"
         a = self.out / "jobs" / f"{job}.args"
         llama = (env or {}).get("WHITTLE_TOOL") == "llama-bench"  # llama-bench takes its own -m
-        a.write_bytes(b"\0".join(s.encode() for s in ([] if llama else ["@model", "--metal"]) + list(args)))
+        a.write_bytes(b"\0".join(s.encode() for s in ([] if llama else [self.model, "--metal"]) + list(args)))
         push(self.dev, a, f"Documents/jobs/{job}.args")
         for attempt in (1, 2):
             n = nonce()
@@ -535,7 +550,42 @@ def mean_over(samples, a, b, k=2):
     return tot / span if span else None
 
 
-def energy(ph, out, wh, tokens, gguf=False):
+DENSE = "@docs/dense.whittlebin"
+
+
+def dense_step(ph, res, greedy_only):
+    """The dense-trit file: the parity generations against the model's (from res["parity"], or run now), then
+    the bench and the chat prompts on it."""
+    def gens(model):
+        ph.model, g = model, {}
+        for name, prompt, think, n in db.PARITY:
+            for k in (0, 2):
+                args = ["-p", prompt, "--chat", "-n", str(n), "--greedy-ids", "--mtp", str(k), "--ctx", "8192"]
+                if not think:
+                    args.append("--no-think")
+                o, _, _ = ph.run(f"dense_parity_{'dense' if model == DENSE else 'model'}_{name}_mtp{k}", args,
+                                 env={"WHITTLE_KV": db.PARITY_KV[0]}, timed=False)
+                g[f"{name}_mtp{k}"] = last_json(o)["tokens"]
+        return g
+    try:
+        ref = {k: v["tokens"] for k, v in ((res.get("parity") or {}).get("generations") or {}).items()} \
+            if (res.get("parity") or {}).get("kv") == db.PARITY_KV[0] else None
+        ref = ref or gens("@model")
+        d = gens(DENSE)
+        same = {k: "identical" if d[k] == ref.get(k) else
+                f"differs at token {db.first_diff(d[k], ref.get(k) or [])}" for k in d}
+        out = {"parity": {"generations": same,
+                          "result": "PASS" if all(v == "identical" for v in same.values()) else "FAIL"}}
+        log(f"dense-trit file against the model: {out['parity']['result']} ({json.dumps(same)})")
+        ph.model = DENSE
+        out["bench"] = bench(ph)
+        out["gen"] = gen(ph, db.SAMPLERS[:1] if greedy_only else db.SAMPLERS)
+        return out
+    finally:
+        ph.model = "@model"
+
+
+def energy(ph, out, wh, tokens, gguf=False, dense=False):
     """Joules per token of a tokens-long decode (Whittle's tg_cli; with gguf, llama-bench's on the GGUF too),
     from an Instruments Power Profiler recording around each job (xctrace, all processes). iOS samples
     the whole phone's power (SoC, memory, display at its current brightness, radios) as %/hr of battery
@@ -544,6 +594,8 @@ def energy(ph, out, wh, tokens, gguf=False):
     the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
     figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
     jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], {"WHITTLE_KV": KV_BENCH})]
+    if dense:  # the same decode on the dense-trit file
+        jobs.append(("dense", list(jobs[0][1]), dict(jobs[0][2])))
     if gguf:
         jobs.append(("llama", ["-m", f"@docs/{LLAMA_GGUF}", "-p", "0", "-n", str(tokens), *LLAMA_FLAGS],
                      {"WHITTLE_TOOL": "llama-bench"}))
@@ -557,13 +609,22 @@ def energy(ph, out, wh, tokens, gguf=False):
                                 "--all-processes", "--time-limit", "30m", "--output", str(trace)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         time.sleep(POWER_LEAD_S)
+        failed = None
         try:
+            ph.model = DENSE if side == "dense" else "@model"
             o, _, info = ph.run(f"energy_{side}", args, env=env, timed=False)
             time.sleep(3)
+        except Exception as ex:  # one side failing (a llama-bench built without support, a crash) keeps the others
+            failed = str(ex).splitlines()[0][:300]
         finally:
+            ph.model = "@model"
             rec.send_signal(signal.SIGINT)  # xctrace stops and saves on ^C
             rec.communicate(timeout=600)
-        if side == "whittle":
+        if failed:
+            res[side] = {"missing": f"the job failed: {failed}", "tps": 0.0, "thermal": ["?", "?"]}
+            log(f"energy {side}: {res[side]['missing']}")
+            continue
+        if side in ("whittle", "dense"):
             sec = last_json(o)["seconds"]
         else:
             r = json.loads(o.strip().splitlines()[-1])
@@ -607,7 +668,7 @@ def energy_table(en):
     L = [f"## Energy per token ({en['tokens']}-token decode; {en['method']}; {wh})", "",
          "| Engine | tok/s | Battery % per 1k tokens | Power, W | Idle, W | J/token | J/token above idle | Display brightness | Thermal |",
          "|---|---|---|---|---|---|---|---|---|"]
-    for side in ("whittle", "llama"):
+    for side in ("whittle", "dense", "llama"):
         e = en.get(side)
         if not e:
             continue
@@ -766,6 +827,22 @@ def summary(res):
             L.append(f"| {k[3:]} | {a['tps_mean']:.1f}{hot} | {a['tps_weighted']:.1f}{hot} | {a['ttft_median_s']:.2f} s | "
                      f"{a['accepted'] if k != 'mtp0' else ''} |")
         L.append("")
+    dn = res.get("dense")
+    if dn:
+        b0, b1 = res.get("bench") or {}, dn.get("bench") or {}
+        L += [f"## Dense-trit file ({dn['file']}, {dn['bytes'] / 1e9:.2f} GB) against the model", "",
+              f"**Parity against the model: {dn['parity']['result']}** ("
+              + ", ".join(f"{k} {v}" for k, v in dn["parity"]["generations"].items()) + ").", "",
+              "| Measure | Model | Dense trits | Change |", "|---|---|---|---|"]
+        for key, label in (("tg128", "tg128, tok/s"), ("pp512", "pp512, tok/s"), ("depth4096", "decode at 4k, tok/s")):
+            x, y = (b0.get(key) or {}).get("tps"), (b1.get(key) or {}).get("tps")
+            if y:
+                L.append(f"| {label} | {f'{x:.1f}' if x else '-'} | {y:.1f} | {f'{y / x - 1:+.1%}' if x else ''} |")
+        for k, a in (dn.get("gen") or {}).items():
+            x, y = ((res.get("gen") or {}).get(k) or {}).get("tps_weighted"), a["tps_weighted"]
+            change = f"{y / x - 1:+.1%}" if x else ""
+            L.append(f"| chat, MTP {k[3:]}, tok/s (token-weighted) | {f'{x:.1f}' if x else '-'} | {y:.1f} | {change} |")
+        L.append("")
     w = res.get("workloads")
     if w:
         sets = list(dict.fromkeys(s for a in w.values() for s in a))
@@ -799,7 +876,7 @@ def summary(res):
     if lb:
         ll = res["llama"]
         what = "The same model" if bench_csv.gguf_label(ll)[1] == "WTG" else f"{ll.get('name') or ll['file']} {ll.get('quant', '')}"
-        L += [f"## {what} on llama.cpp ({ll['file']}, whittle-llama.cpp {ll.get('fork', '?')}, llama-bench -fa 1, "
+        L += [f"## {what} on llama.cpp ({ll['file']}, {ll.get('fork_name', 'whittle-llama.cpp')} {ll.get('fork', '?')}, llama-bench -fa 1, "
               "one rep each)", "", "| Measure | Whittle engine | llama.cpp |", "|---|---|---|"]
 
         def cell(x, unit):
@@ -843,7 +920,9 @@ def main():
                                    "--push-model) as Documents/model.gguf")
     ap.add_argument("--gguf-model-id", help="llama: the GGUF's model column in the CSVs (default: from its general.name, "
                                             "e.g. qwen35-9b for Qwen3.5-9B, bonsai2-ternary-9b for Ternary-Bonsai-2-9B)")
-    ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB)")
+    ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB), and --dense with it")
+    ap.add_argument("--dense", help="dense: the Mac's copy of the dense-trit file (whittle-9b-dense.whittlebin), on the phone "
+                                    "as Documents/dense.whittlebin")
     ap.add_argument("--vision", help="memory: the Mac's copy of the vision whittlebin, copied to the phone as "
                                      "Documents/vision/vision.whittlebin with --push-model")
     ap.add_argument("--short", action="store_true", help="skip the 4,096-token jobs")
@@ -875,6 +954,8 @@ def main():
     SETTLE = a.settle
     if SETTLE != "nominal" and not re.fullmatch(r"idle:\d+(\.\d+)?", SETTLE):
         sys.exit("--settle is nominal or idle:SECONDS")
+    if "dense" in a.only.split(",") and not a.dense:
+        sys.exit("--only dense needs --dense, the Mac's copy of the dense-trit file")
     if "memory" in a.only.split(",") and not a.vision:
         sys.exit("memory needs --vision: the Mac's copy of the vision whittlebin on the phone (or pushed with --push-model)")
     dev = a.device or find_iphone()
@@ -890,6 +971,9 @@ def main():
         if a.gguf:
             log(f"copying {Path(a.gguf).name} to the phone ...")
             push(dev, Path(a.gguf).expanduser(), f"Documents/{LLAMA_GGUF}")
+        if a.dense:
+            log(f"copying {Path(a.dense).name} to the phone ...")
+            push(dev, Path(a.dense).expanduser(), "Documents/dense.whittlebin")
     env = dict(kv.split("=", 1) for kv in a.env.split(";") if kv)
     pinfo = device_info(dev)
     out = Path(a.out or f"ios_bench_{(pinfo['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}")
@@ -923,6 +1007,13 @@ def main():
     if "gen" in only:
         res["gen"] = gen(ph, db.SAMPLERS[:1] if a.greedy_only else db.SAMPLERS)
         save()
+    if "dense" in only:
+        if not a.dense:
+            sys.exit("dense: pass --dense, the Mac's copy of the dense-trit file that is on the phone")
+        dn = Path(a.dense).expanduser()
+        res["dense"] = {"file": dn.name, "sha256": db.sha256(dn), "bytes": dn.stat().st_size,
+                        **dense_step(ph, res, a.greedy_only)}
+        save()
     if "workloads" in only:
         res.setdefault("workloads", {})
         for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w]).items():
@@ -935,7 +1026,7 @@ def main():
         if not a.gguf:
             sys.exit("llama needs --gguf (the model as a GGUF, made by whittle-llama.cpp's convert_whittlebin_to_gguf.py)")
         g = Path(a.gguf).expanduser()
-        rev = HERE / "build" / "llama_rev.txt"
+        rev, fork = HERE / "build" / "llama_rev.txt", HERE / "build" / "llama_fork.txt"
         meta = bench_csv.gguf_meta(g)  # the GGUF's own model and quant, so its rows aren't labelled Whittle
         mid = a.gguf_model_id or bench_csv.gguf_model_id(meta.get("name"))
         if not mid:
@@ -943,16 +1034,17 @@ def main():
                      "its model column in the CSVs")
         log(f"llama: {g.name}, {meta.get('name')} {meta.get('quant')}, model {mid}")
         res["llama"] = {"file": g.name, "sha256": db.sha256(g), "bytes": g.stat().st_size, **meta, "model_id": mid,
-                        "fork": rev.read_text().strip() if rev.exists() else "unknown", "bench": llama(ph)}
+                        "fork": rev.read_text().strip() if rev.exists() else "unknown",
+                        "fork_name": fork.read_text().strip() if fork.exists() else "whittle-llama.cpp", "bench": llama(ph)}
         save()
     missing = 0
     if "energy" in only:
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
                      "battery drain then, so unplug it first")
-        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf))
+        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf), dense=bool(a.dense))
         res.pop("energy_skipped", None)
-        missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama") if k in res["energy"])
+        missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama", "dense") if k in res["energy"])
         save()
     if "memory" in only:
         v = Path(a.vision).expanduser()
