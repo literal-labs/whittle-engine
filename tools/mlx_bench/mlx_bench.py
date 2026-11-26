@@ -197,6 +197,16 @@ def parity(model, sha):
 # ------------------------------------------------------------------ summary
 
 
+def precision(folder):
+    """The pack's weight precision from its config.json: "4-bit" (its quantization), else "bf16"."""
+    try:
+        c = json.loads((Path(folder) / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    q = c.get("quantization") or c.get("quantization_config")
+    return f"{q['bits']}-bit" if isinstance(q, dict) and q.get("bits") else "bf16"
+
+
 def summary(res):
     m = res["machine"]
     who = "Whittle" if res.get("model_id", bench_csv.MODEL_ID) == bench_csv.MODEL_ID else res["model_id"]
@@ -308,7 +318,7 @@ def main():
     log(f"hashing {weights.name} ...")
     res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "date": str(datetime.date.today()),
            "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}],
-           "model_id": a.model_id, "model": {"file": model.name, "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
+           "model_id": a.model_id, "model": {"file": model.name, "precision": precision(model), "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
                      "sha256": dbm.sha256(weights)}}
     path = out / "mlx_bench.json"
 

@@ -532,8 +532,10 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         if b.get("busy"):
             continue
         suf, what = MLX_ARMS[arm]
-        if model_id != MODEL_ID:  # another model's own MLX release: stock mlx-lm is simply MLX for it
-            suf, what = ", MLX", "as published, on stock mlx-lm"
+        if model_id != MODEL_ID:  # another model's own MLX release: stock mlx-lm is simply MLX for it, and the
+            # setting names its precision, so one model's 4-bit and bf16 packs stay apart
+            prec = mod.get("precision")
+            suf, what = ", MLX" + (f" {prec}" if prec else ""), "as published, on stock mlx-lm"
         engine = f"{res['mlx']}, {mod['file']} {what}, bf16 KV cache"
         src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: mlx-lm stream_generate in a fresh process "
                f"per measurement after a warm-up, greedy, random-token prompts, end of sequence suppressed, GPU below "
