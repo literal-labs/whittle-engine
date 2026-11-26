@@ -281,18 +281,26 @@ final class WhittleKernels: Sendable {
                     for (uint r = 0; r < ROWS; r++) acc[r] = 0.0f;
                     for (uint vi = lane; vi < V; vi += 32) {
                         uint wi0 = vi * VW;
+                        // x pre-scaled by 1, 1/4, 1/16, 1/64 by its place in a byte, so a byte's four
+                        // codes multiply as masked, unshifted bytes (MLX's own quantized GEMV's trick)
                         float xv[16 * VW];
                         float xs = 0.0f;
                         const device bfloat16_t* xp = x + wi0 * 16;
-                        for (uint j = 0; j < 16 * VW; j++) { xv[j] = static_cast<float>(xp[j]); xs += xv[j]; }
+                        for (uint j = 0; j < 16 * VW; j += 4) {
+                            float a = static_cast<float>(xp[j]), b = static_cast<float>(xp[j + 1]);
+                            float c = static_cast<float>(xp[j + 2]), e = static_cast<float>(xp[j + 3]);
+                            xs += a + b + c + e;
+                            xv[j] = a; xv[j + 1] = b * 0.25f; xv[j + 2] = c * 0.0625f; xv[j + 3] = e * 0.015625f;
+                        }
                         uint g = wi0 / 8;
                         for (uint r = 0; r < ROWS; r++) {
                             uint row = row0 + r;
-                            const device uint* wp = w + (size_t)row * W + wi0;
+                            const device uchar* wb = (const device uchar*)(w + (size_t)row * W + wi0);
                             float d = 0.0f;
-                            for (uint v = 0; v < VW; v++) {
-                                uint wd = wp[v];
-                                for (uint j = 0; j < 16; j++) d += xv[16 * v + j] * static_cast<float>((wd >> (2 * j)) & 3u);
+                            for (uint k = 0; k < 4 * VW; k++) {
+                                uchar bt = wb[k];
+                                d += xv[4 * k] * float(bt & 0x03) + xv[4 * k + 1] * float(bt & 0x0c)
+                                   + xv[4 * k + 2] * float(bt & 0x30) + xv[4 * k + 3] * float(bt & 0xc0);
                             }
                             acc[r] += (d - xs) * static_cast<float>(L[(size_t)row * (K / 128) + g]);
                         }
@@ -334,9 +342,16 @@ private let scaleOut: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = com
 /// Attention runs at most this many queries less one at a time (see `chunkedCausalAttention`).
 let attentionQueryChunk = 1024
 
-let qmvRows = 2
-let qmvTGY = 4
-let qmvVW = 2
+/// The decode GEMV's tiling: rows a simdgroup, simdgroups a threadgroup, words a lane's load.
+/// WHITTLE_MLX_QMV="rows,tgy,vw" overrides it (for tuning on a new GPU).
+let qmvTiling: (Int, Int, Int) = {
+    let v = (ProcessInfo.processInfo.environment["WHITTLE_MLX_QMV"] ?? "").split(separator: ",")
+        .compactMap { Int($0) }
+    return v.count == 3 ? (v[0], v[1], v[2]) : (2, 4, 2)
+}()
+let qmvRows = qmvTiling.0
+let qmvTGY = qmvTiling.1
+let qmvVW = qmvTiling.2
 
 // MARK: - Layers
 
@@ -511,18 +526,33 @@ final class WhittleAttention: Module {
         super.init()
     }
 
-    func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
-    ) -> MLXArray {
+    /// The projections up to RoPE: x -> (queries, gate, keys, values), heads leading.
+    func project(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
         let B = x.dim(0)
         let L = x.dim(1)
         let qkv = qkvProj(coder(x))
         let parts = split(qkv, indices: [qDim, qDim + kvDim], axis: -1)
         let qg = split(parts[0].reshaped(B, L, heads, -1), parts: 2, axis: -1)
         let gate = qg[1].reshaped(B, L, -1)
-        var queries = qNorm(qg[0]).transposed(0, 2, 1, 3)
-        var keys = kNorm(parts[1].reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        let queries = qNorm(qg[0]).transposed(0, 2, 1, 3)
+        let keys = kNorm(parts[1].reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
         let values = parts[2].reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+        return (queries, gate, keys, values)
+    }
+
+    /// The tail after attention: heads merged, gated, the output projection.
+    func output(_ attn: MLXArray, gate: MLXArray) -> MLXArray {
+        let out = attn.transposed(0, 2, 1, 3).reshaped(attn.dim(0), attn.dim(2), -1)
+        return oProj(coder(sigmoidGate(out, gate)))
+    }
+
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
+    ) -> MLXArray {
+        let L = x.dim(1)
+        let (q0, gate, k0, values) = project(x)
+        var queries = q0
+        var keys = k0
         queries = applyRotaryPosition(rope, to: queries, cache: cache)
         keys = applyRotaryPosition(rope, to: keys, cache: cache)
         let attn: MLXArray
@@ -533,8 +563,7 @@ final class WhittleAttention: Module {
                 queries: queries, keys: keys, values: values, cache: cache, scale: scale,
                 mask: mask)
         }
-        let out = attn.transposed(0, 2, 1, 3).reshaped(B, L, -1)
-        return oProj(coder(sigmoidGate(out, gate)))
+        return output(attn, gate: gate)
     }
 
     /// Causal attention over 1,024 or more queries, in query chunks of fewer than 1,024 (each
@@ -629,6 +658,19 @@ final class WhittleGatedDeltaNet: Module {
     }
 
     func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: MambaCache?) -> MLXArray {
+        let (out, conv, rec) = forward(x, convState: cache?[0], recState: cache?[1], mask: mask)
+        if let cache {
+            cache[0] = conv
+            cache[1] = rec
+            cache.advance(x.dim(1))
+        }
+        return out
+    }
+
+    /// The layer with its state passed in and out: (output, conv state, recurrent state).
+    func forward(_ x: MLXArray, convState: MLXArray?, recState: MLXArray?, mask: MLXArray?) -> (
+        MLXArray, MLXArray, MLXArray
+    ) {
         let B = x.dim(0)
         let S = x.dim(1)
         let qkvz = inProjQKVZ(coder(x))
@@ -639,14 +681,12 @@ final class WhittleGatedDeltaNet: Module {
         let (b, a) = (ba[0], ba[1])
 
         let convState =
-            cache?[0] ?? MLXArray.zeros([B, convKernelSize - 1, convDim], dtype: x.dtype)
+            convState ?? MLXArray.zeros([B, convKernelSize - 1, convDim], dtype: x.dtype)
         if let mask {
             qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, 0)
         }
         let convInput = concatenated([convState, qkv], axis: 1)
-        if let cache {
-            cache[0] = contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
-        }
+        let newConv = contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
         let convOut = silu(conv1d(convInput))
 
         let qkvSplit = split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
@@ -656,16 +696,12 @@ final class WhittleGatedDeltaNet: Module {
         let qk = l2Norms([q0, k0, MLXArray(pow(Float(headKDim), -0.5))])
         let gates = deltaGates([a, b, aLog, dtBias])
         let state =
-            cache?[1] ?? MLXArray.zeros([B, numVHeads, headVDim, headKDim], dtype: .float32)
+            recState ?? MLXArray.zeros([B, numVHeads, headVDim, headKDim], dtype: .float32)
         let (out, newState) = MLXFast.gatedDeltaUpdate(
             queries: qk[0], keys: qk[1], values: v.asType(.float32), gamma: gates[0],
             beta: gates[1], initialState: state, mask: mask)
-        if let cache {
-            cache[1] = newState
-            cache.advance(S)
-        }
         let gated = norm(out.asType(.bfloat16), gate: z)
-        return outProj(coder(gated.reshaped(B, S, -1)))
+        return (outProj(coder(gated.reshaped(B, S, -1))), newConv, newState)
     }
 }
 
@@ -771,7 +807,7 @@ public final class WhittleTextModel: Module {
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        lmHead(coder(model(inputs, cache: cache)))
+        return lmHead(coder(model(inputs, cache: cache)))
     }
 }
 
