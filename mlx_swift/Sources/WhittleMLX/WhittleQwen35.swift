@@ -268,7 +268,9 @@ final class WhittleKernels: Sendable {
 
         // Decode GEMV of a code row against a packed linear, fused with its output scale: per
         // 128-group acc += (sum_k q_k c_k - sum_k q_k) * L (c = T + 1), out = bf16(acc * s * g).
-        // Reads the 2-bit codes and the bf16 levels only (2.125 bits a weight).
+        // Reads the 2-bit codes and the bf16 levels only (2.125 bits a weight). Every term is an
+        // integer (the levels are whole numbers up to 127, the codes int8), so the sums are exact
+        // ints, as the engine's: at most 127 * 128 * 127 a group, under 2^31 over a row.
         qmv = MLXFast.metalKernel(
             name: "whittle_qmv", inputNames: ["x", "w", "L", "s", "gs"], outputNames: ["out"],
             source: """
@@ -277,37 +279,34 @@ final class WhittleKernels: Sendable {
                     if (row0 >= N) return;
                     constexpr uint W = K / 16;
                     constexpr uint V = W / VW;
-                    float acc[ROWS];
-                    for (uint r = 0; r < ROWS; r++) acc[r] = 0.0f;
+                    int acc[ROWS];
+                    for (uint r = 0; r < ROWS; r++) acc[r] = 0;
                     for (uint vi = lane; vi < V; vi += 32) {
                         uint wi0 = vi * VW;
-                        // x pre-scaled by 1, 1/4, 1/16, 1/64 by its place in a byte, so a byte's four
-                        // codes multiply as masked, unshifted bytes (MLX's own quantized GEMV's trick)
-                        float xv[16 * VW];
-                        float xs = 0.0f;
+                        // codes, levels and activation codes are all integers: an exact integer dot,
+                        // each byte's four 2-bit codes masked in place and their place values (1, 4,
+                        // 16, 64) shifted out once per sum
+                        int xv[16 * VW];
+                        int xs = 0;
                         const device bfloat16_t* xp = x + wi0 * 16;
-                        for (uint j = 0; j < 16 * VW; j += 4) {
-                            float a = static_cast<float>(xp[j]), b = static_cast<float>(xp[j + 1]);
-                            float c = static_cast<float>(xp[j + 2]), e = static_cast<float>(xp[j + 3]);
-                            xs += a + b + c + e;
-                            xv[j] = a; xv[j + 1] = b * 0.25f; xv[j + 2] = c * 0.0625f; xv[j + 3] = e * 0.015625f;
-                        }
+                        for (uint j = 0; j < 16 * VW; j++) { xv[j] = int(static_cast<float>(xp[j])); xs += xv[j]; }
                         uint g = wi0 / 8;
                         for (uint r = 0; r < ROWS; r++) {
                             uint row = row0 + r;
                             const device uchar* wb = (const device uchar*)(w + (size_t)row * W + wi0);
-                            float d = 0.0f;
+                            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
                             for (uint k = 0; k < 4 * VW; k++) {
-                                uchar bt = wb[k];
-                                d += xv[4 * k] * float(bt & 0x03) + xv[4 * k + 1] * float(bt & 0x0c)
-                                   + xv[4 * k + 2] * float(bt & 0x30) + xv[4 * k + 3] * float(bt & 0xc0);
+                                int bt = int(wb[k]);
+                                d0 += xv[4 * k] * (bt & 0x03); d1 += xv[4 * k + 1] * (bt & 0x0c);
+                                d2 += xv[4 * k + 2] * (bt & 0x30); d3 += xv[4 * k + 3] * (bt & 0xc0);
                             }
-                            acc[r] += (d - xs) * static_cast<float>(L[(size_t)row * (K / 128) + g]);
+                            int d = d0 + (d1 >> 2) + (d2 >> 4) + (d3 >> 6);
+                            acc[r] += (d - xs) * int(static_cast<float>(L[(size_t)row * (K / 128) + g]));
                         }
                     }
                     for (uint r = 0; r < ROWS; r++) {
-                        float a = simd_sum(acc[r]);
-                        if (lane == 0) out[row0 + r] = static_cast<bfloat16_t>((a * s[0]) * gs[row0 + r]);
+                        int a = simd_sum(acc[r]);
+                        if (lane == 0) out[row0 + r] = static_cast<bfloat16_t>((float(a) * s[0]) * gs[row0 + r]);
                     }
                 """)
 
@@ -343,11 +342,18 @@ private let scaleOut: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = com
 let attentionQueryChunk = 1024
 
 /// The decode GEMV's tiling: rows a simdgroup, simdgroups a threadgroup, words a lane's load.
-/// WHITTLE_MLX_QMV="rows,tgy,vw" overrides it (for tuning on a new GPU).
+/// WHITTLE_MLX_QMV="rows,tgy,vw" overrides it (for tuning on a new GPU). A lane's load of vw words
+/// (16 inputs each) takes one 128-input group's level, so vw must divide 8; any other override is
+/// refused (with a message) rather than letting a load span two groups.
 let qmvTiling: (Int, Int, Int) = {
-    let v = (ProcessInfo.processInfo.environment["WHITTLE_MLX_QMV"] ?? "").split(separator: ",")
-        .compactMap { Int($0) }
-    return v.count == 3 ? (v[0], v[1], v[2]) : (2, 4, 2)
+    let env = ProcessInfo.processInfo.environment["WHITTLE_MLX_QMV"] ?? ""
+    let v = env.split(separator: ",").compactMap { Int($0) }
+    if v.count == 3, v[0] > 0, v[1] > 0, v[2] > 0, 8 % v[2] == 0 { return (v[0], v[1], v[2]) }
+    if !env.isEmpty {
+        FileHandle.standardError.write(
+            "WHITTLE_MLX_QMV=\(env) ignored: rows,tgy,vw, all positive, vw dividing 8\n".data(using: .utf8)!)
+    }
+    return (2, 4, 2)
 }()
 let qmvRows = qmvTiling.0
 let qmvTGY = qmvTiling.1
@@ -375,7 +381,7 @@ final class WhittleLinear: Module {
         let (q, s) = code
         let n = weight.dim(0)
         let k = weight.dim(1) * 16
-        if !whittleStock && q.size == k && n % qmvRows == 0 && (k / 16) % qmvVW == 0 {
+        if !whittleStock && q.size == k && n % qmvRows == 0 && 8 % qmvVW == 0 && (k / 16) % qmvVW == 0 {
             let y = WhittleKernels.shared.qmv(
                 [q.reshaped(k), weight, scales, s.reshaped(1), wscale],
                 template: [("N", n), ("K", k), ("ROWS", qmvRows), ("TGY", qmvTGY), ("VW", qmvVW)],
@@ -556,7 +562,9 @@ final class WhittleAttention: Module {
         queries = applyRotaryPosition(rope, to: queries, cache: cache)
         keys = applyRotaryPosition(rope, to: keys, cache: cache)
         let attn: MLXArray
-        if L >= attentionQueryChunk, case .causal = mask {
+        // only a plain cache (or none): the quantized caches' update is their own (and attends through
+        // matmuls, not the kernel that fails), so they take attentionWithCacheUpdate
+        if L >= attentionQueryChunk, case .causal = mask, cache == nil || cache is KVCacheSimple {
             attn = chunkedCausalAttention(queries, keys, values, cache: cache)
         } else {
             attn = attentionWithCacheUpdate(
