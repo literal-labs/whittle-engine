@@ -212,7 +212,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             if en and en["idle_w"] <= IDLE_MAX_W:
                 rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                        "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"] * 3.6,
-                                       "source": src + f", macmon all_power {en['all_w']:.2f} W (CPU + GPU + ANE; DRAM, "
+                                       "source": src + f", macmon CPU + GPU + ANE {en['all_w']:.2f} W (DRAM, "
                                                        f"which macmon reports apart, not included"
                                                        + (f": {en['ram_w']:.2f} W more" if en.get("ram_w") is not None else "")
                                                        + f"; not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
@@ -253,7 +253,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
         if "mwh_per_tok" in a:
             rows["energy"].append({**base(), "setting": setting, "decoding": dec, "sampler": "", "engine": engine,
                                    "basis": "", "value": a["mwh_per_tok"] * 3.6,
-                                   "source": src + f"; macmon all_power {a['all_w']:.2f} W over each reply's decode"})
+                                   "source": src + f"; macmon CPU + GPU + ANE {a['all_w']:.2f} W over each reply's decode"})
     set_name = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
     for name, a in (res.get("workloads") or {}).items():
         if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")):
@@ -284,7 +284,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                f"the whole request from macmon, median of {len(a['reps'])} requests at {a['tps']:.1f} tok/s; {name}" + par)
         for basis, key, net, what in (("CPU and GPU only", "j_cpu_gpu", "j_cpu_gpu_net", "macmon cpu_power + gpu_power"),
                                       ("with DRAM", "j_dram", "j_dram_net",
-                                       "macmon all_power + ram_power (CPU + GPU + ANE + DRAM)")):
+                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power")):
             if key not in a:
                 continue
             rows["energy"].append({**base(), "setting": f"{setting}, {basis}", "decoding": dec,
@@ -298,6 +298,13 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                            "low_power": m.get("low_power", ""), "engine": f"whittle-engine {eng}", "model_file": res["model"]["file"],
                            "model_sha256": res["model"]["sha256"], "model_gb": model_gb(res, folder),
                            "parity": pv.get("result", ""), "date": at, "by": by})
+    # High Power Mode in the setting, not only the source: a table keyed on device, setting and engine
+    # keeps a High Power run's rows apart from the same Mac's Automatic ones (Low Power runs are left out)
+    if "High Power Mode" in power:
+        for k, rs in rows.items():
+            for r in rs:
+                if "setting" in r and k != "device":
+                    r["setting"] += ", High Power Mode"
     return rows, bool(used)
 
 
@@ -572,8 +579,8 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         if en and not en["busy"]:
             rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                    "sampler": "", "basis": "", "value": en["j_per_tok"],
-                                   "source": f"{src}: 1-token prompt, 1,024-token decode, macmon all_power "
-                                             f"{en['all_w']:.2f} W (CPU + GPU + ANE, without DRAM; not wall power; no idle "
+                                   "source": f"{src}: 1-token prompt, 1,024-token decode, macmon CPU + GPU + ANE "
+                                             f"{en['all_w']:.2f} W (without DRAM; not wall power; no idle "
                                              f"subtracted, idle {en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, "
                                              f"GPU {en['gpu_mhz']:.0f} MHz"})
         mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []

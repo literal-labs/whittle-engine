@@ -7,7 +7,7 @@ the served maximum, 802,816 px): one warm-up, then REPS requests of one token, e
 seed, so no runtime can reuse a cached encoding). Kept per request: the wall time to the answer's first token
 (time to first token, the median as Bonsai's), the runtime's prompt_n (image tokens and text: the proof that
 every runtime tokenises the image alike), the tower's encode time where the server logs one (tg_server's
-"encoded in", llama.cpp's "slice encoded in" when its log shows it), and energy (macmon's all_power over the
+"encoded in", llama.cpp's "slice encoded in" when its log shows it), and energy (macmon's CPU + GPU + ANE power over the
 request, gross and net of an idle baseline, as tg_bench_std measures it). The same question without an image
 is the control: an image's cost is its time to first token less the control's. Then decode after an 896 px
 image (3 x 128 tokens, greedy, thinking off) and the server process's peak footprint (mapped model files are

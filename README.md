@@ -226,7 +226,7 @@ A text-only deployment needs neither the file nor its memory.
 
   From the request to the first token (the image's decoding, the encoder and the prompt's prefill, about 375
   tokens), on the M5 MacBook Pro: 0.71 s and 14 J an image with bf16, 0.93 s and 18 J with float32 (median
-  of 40 A-OKVQA images, energy from macmon's all_power: CPU, GPU and Neural Engine, without DRAM).
+  of 40 A-OKVQA images, energy from macmon: CPU, GPU and Neural Engine, without DRAM).
 - **Accuracy.** A-OKVQA, the served model's evaluation (300 items, its protocol) through `tg_server`: 87.7%
   with the bf16 encoder and 88.3% with float32, against 87.0% on the served path (vLLM); 300 items put about
   3.7 points either way on each, so all three agree.

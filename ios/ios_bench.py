@@ -947,6 +947,9 @@ def main():
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
+    bad = [w for w in a.workload_sets.split(",") if w and w not in db.WORKLOADS]
+    if bad:  # before any step runs, not after the earlier ones are done
+        ap.error(f"--workload-sets: unknown {','.join(bad)} (known: {','.join(db.WORKLOADS)})")
     global MAX_WAIT_S, LONG, SETTLE, FULL
     MAX_WAIT_S = a.max_wait
     LONG = not a.short

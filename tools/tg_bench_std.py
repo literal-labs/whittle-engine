@@ -11,10 +11,11 @@ What it measures (every figure is greedy, no sampling, random token prompts):
   MLPerf's own prompts (OpenOrca, GovReport) are not used; lengths only.
 - Qualcomm AI Hub: prefill tok/s and the TTFT range, 128 tokens to a full 4096-token context.
 - Long context: decode tok/s at depths 0, 4k, 16k, 32k, 64k (OSL 128 after a depth-D prefill).
-- Energy: macmon's all_power (CPU + GPU + ANE, IOReport; not DRAM, which macmon reports apart as
-  ram_power and is recorded beside it, nor the display, the charger or the rest of the board)
+- Energy: macmon's cpu_power + gpu_power + ane_power (IOReport), summed here rather than read from its
+  all_power, which newer macmon (0.12) widens to include DRAM; not DRAM (ram_power + gpu_ram_power,
+  recorded beside it), nor the display, the charger or the rest of the board. macmon's version is recorded
   during a sustained 1,024-token decode, as mWh per
-  generated token, two ways: total (all_power / tok/s) and net (minus an idle baseline). The idle
+  generated token, two ways: total (that power / tok/s) and net (minus an idle baseline). The idle
   baseline is taken per arm, right before its run, after the GPU has cooled, as the median over
   IDLE_S seconds; its spread is recorded, since background work on the Mac moves it. Total is
   the robust figure to compare; net isolates the inference itself. Power source and battery
@@ -146,9 +147,19 @@ def _tps(arm, D, N):
 # ------------------------------------------------------------------ energy
 
 
+def macmon_version():
+    """macmon's version ("0.8.2"), or "" without it: what its power fields mean moved between versions."""
+    try:
+        out = subprocess.run(["macmon", "--version"], capture_output=True, text=True).stdout.split()
+    except OSError:
+        return ""
+    return out[-1] if out else ""
+
+
 class Power:
-    """macmon pipe sampler (W): each sample (time, all_power, gpu_power, GPU temp, GPU MHz, cpu_power, ram_power).
-    macmon's all_power is CPU + GPU + ANE; DRAM is ram_power, apart."""
+    """macmon pipe sampler (W): each sample (time, CPU + GPU + ANE, gpu_power, GPU temp, GPU MHz, cpu_power, DRAM).
+    The chip's power is summed from macmon's parts, not read from its all_power: macmon 0.8 makes all_power
+    CPU + GPU + ANE, 0.12 adds DRAM to it. DRAM is ram_power + gpu_ram_power, apart."""
 
     def __init__(self, interval_ms=200):
         self.p = subprocess.Popen(["macmon", "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
@@ -161,8 +172,10 @@ class Power:
         for line in self.p.stdout:
             try:
                 d = json.loads(line)
-                self.samples.append((time.time(), d["all_power"], d["gpu_power"], d["temp"]["gpu_temp_avg"],
-                                     d["gpu_freq_mhz"], d["cpu_power"], d.get("ram_power", 0.0)))
+                chip = d["cpu_power"] + d["gpu_power"] + d.get("ane_power", 0.0)
+                dram = d.get("ram_power", 0.0) + d.get("gpu_ram_power", 0.0)
+                self.samples.append((time.time(), chip, d["gpu_power"], d["temp"]["gpu_temp_avg"],
+                                     d["gpu_freq_mhz"], d["cpu_power"], dram))
             except (ValueError, KeyError):
                 pass
 
@@ -188,7 +201,7 @@ def top_processes(n=5):
 
 
 def idle(power):
-    """Idle baseline (W): median all_power over IDLE_S seconds with nothing running, and its spread. A
+    """Idle baseline (W): median CPU + GPU + ANE power over IDLE_S seconds with nothing running, and its spread. A
     baseline above IDLE_MAX_W (a passing background task) is measured again after IDLE_WAIT_S, up to
     IDLE_TRIES windows in all; the last is returned, and the caller flags it if it is still busy. A busy
     baseline carries the processes using the most CPU, so the tester can see what to close."""
@@ -280,7 +293,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     res = {"machine": {"chip": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
                        "mem_gb": int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30,
-                       "os": platform.mac_ver()[0], "power": power_source()},
+                       "os": platform.mac_ver()[0], "power": power_source(), "macmon": macmon_version()},
            "arms": arms, "rounds": []}
 
     def save():

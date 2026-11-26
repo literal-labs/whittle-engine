@@ -17,7 +17,7 @@ What it runs, in order (--only picks a subset):
   dump's sha256 (equal = bit-identical logits), argmax agreement, and each generation token for
   token. Within this Mac, MTP 2 must give the same tokens as MTP off.
 - served (the headline): tg_server with MTP off, 1 and 2 drafts, 4 prompts x 3 samplers x 512
-  tokens. Client-side decode tok/s and TTFT, and macmon all_power over each reply's decode
+  tokens. Client-side decode tok/s and TTFT, and macmon's CPU + GPU + ANE power over each reply's decode
   (tokens per joule). With --lookup M, the same three again with prompt lookup on (tg_server
   --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
   parity then also checks that MTP 2 with lookup gives MTP off's tokens.
@@ -32,7 +32,7 @@ What it runs, in order (--only picks a subset):
   prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
   macmon's DRAM power added, each total and net of the idle draw measured before the arm. MTP off and
-  2 drafts. (macmon's all_power, which the other steps report, is CPU + GPU + ANE: DRAM is apart.)
+  2 drafts. (The other steps report CPU + GPU + ANE, without DRAM.)
 - dense: with a dense-trit file beside the model (whittle-9b-dense.whittlebin, or --dense; --no-dense skips
   it), its greedy generations must equal the model's token for token (parity), and the bench adds it as
   an arm (whittle_dense: tg128, pp512, time to first token, decode at depth, energy).
@@ -75,7 +75,7 @@ import bench_csv  # noqa: E402
 import tg_bench_std as bs  # noqa: E402  (Power, cool, power_source)
 
 MODEL_NAME = "whittle-ternary-9b"
-# A Mac at rest draws well under 1 W (an M5: 0.2-0.4 W, macmon all_power). Above this, with
+# A Mac at rest draws well under 1 W (an M5: 0.2-0.4 W, macmon CPU + GPU + ANE). Above this, with
 # nothing of ours running, something else is working (a call, a build, indexing) and the speed
 # and energy that follow aren't the engine's alone: the arm is kept but flagged BUSY.
 IDLE_MAX_W = bs.IDLE_MAX_W
@@ -103,7 +103,8 @@ def machine():
             "cpu_cores": hw.get("number_processors"), "gpu_cores": gpu.get("sppci_cores"),
             "metal": gpu.get("spdisplays_mtlgpufamilysupport"),
             "mem_gb": int(sh("sysctl", "-n", "hw.memsize")) / 2**30, "os": platform.mac_ver()[0],
-            "os_build": sh("sw_vers", "-buildVersion"), "power": bs.power_source(), "low_power": low_power()}
+            "os_build": sh("sw_vers", "-buildVersion"), "power": bs.power_source(), "low_power": low_power(),
+            "energy_mode": bs.energy_mode(), "macmon": bs.macmon_version()}
 
 
 def low_power():
@@ -604,14 +605,16 @@ def workloads(arms, out, power, budget):
                     per.append({"prompt": i, "prompt_n": t.get("prompt_n"), "n": t["predicted_n"],
                                 "ms": t["predicted_ms"], "drafts": t.get("draft_n") or 0,
                                 "accepted": t.get("draft_n_accepted") or 0})
+                # predicted_ms starts at the first token (both servers): it times each reply's n - 1 later ones
                 n, ms = sum(p["n"] for p in per), sum(p["ms"] for p in per)
+                timed = n - sum(1 for p in per if p["n"] > 0)
                 d, acc = sum(p["drafts"] for p in per), sum(p["accepted"] for p in per)
-                sets[wname] = {"prompts": len(per), "tokens": n, "decode_s": ms / 1e3, "tps": n / (ms / 1e3),
+                sets[wname] = {"prompts": len(per), "tokens": n, "decode_s": ms / 1e3, "tps": timed / (ms / 1e3),
                                "drafts": d, "accepted": acc, "per_prompt": per}
                 short = [p["prompt"] for p in per if p["n"] != WORKLOAD_TOKENS]
                 if short:
                     sets[wname]["short"] = short
-                log(f"workloads {name} {wname}: {n / (ms / 1e3):.1f} tok/s over {len(per)} prompts"
+                log(f"workloads {name} {wname}: {timed / (ms / 1e3):.1f} tok/s over {len(per)} prompts"
                     + (f", {acc} of {d} drafts accepted" if d else "")
                     + (f"; {len(short)} replies under {WORKLOAD_TOKENS} tokens" if short else ""))
         res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
@@ -652,7 +655,7 @@ def request_prompt(url):
 
 
 def window_w(power, t0, t1):
-    """Mean CPU + GPU, and CPU + GPU + ANE + DRAM (all_power plus ram_power), in W over [t0, t1]."""
+    """Mean CPU + GPU, and CPU + GPU + ANE + DRAM, in W over [t0, t1] (each sample's parts, see bs.Power)."""
     s = power.window(t0, t1)
     if not s:
         return None, None
@@ -684,7 +687,7 @@ def request_energy(arms, out, power, budget):
                 t1 = time.time()
                 cg, al = window_w(power, t0, t1)
                 n = t["predicted_n"]
-                r = {"s": t1 - t0, "n": n, "prompt_n": t.get("prompt_n"), "tps": n / (t["predicted_ms"] / 1e3),
+                r = {"s": t1 - t0, "n": n, "prompt_n": t.get("prompt_n"), "tps": (n - 1) / (t["predicted_ms"] / 1e3),
                      "drafts": t.get("draft_n") or 0, "accepted": t.get("draft_n_accepted") or 0}
                 if cg is not None:
                     r.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
@@ -782,12 +785,17 @@ def main(families=("whittle",), prog=None):
     res = json.loads(path.read_text()) if path.exists() else {}
     if res and res.get("machine", {}).get("device") != m["device"]:
         sys.exit(f"{path} is from a {res['machine']['device']}, this is a {m['device']}: pass a new --out")
-    if res and bs.energy_mode() and bs.energy_mode() not in (res.get("machine", {}).get("power") or bs.energy_mode()):
-        sys.exit(f"{path} was measured in another energy mode ({res['machine']['power']}); this run is in "
-                 f"{bs.energy_mode()}: pass a new --out, so the two modes' numbers stay apart")
+    # the folder's energy mode: recorded since the guard, else read from its power line; a folder from before
+    # either says none, and is added to
+    old = res.get("machine", {})
+    was = old.get("energy_mode") or next((x for x in ("High Power Mode", "Low Power Mode", "Automatic")
+                                          if x in (old.get("power") or "")), "")
+    if res and was and bs.energy_mode() and bs.energy_mode() != was:
+        sys.exit(f"{path} was measured in {was}; this run is in {bs.energy_mode()}: pass a new --out, so the "
+                 f"two modes' numbers stay apart")
     log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB (GPU may use "
         f"{m['gpu_budget_gb']:.1f}), macOS {m['os']}; {m['power']}" + (f"; adding to {out}" if res else ""))
-    res.setdefault("machine", m)
+    res["machine"] = m  # this run's power state, OS and battery: the header shows the latest run (each run's own is in runs)
     res.setdefault("date", str(datetime.date.today()))
     res.setdefault("engine", engine_rev(bin_dir))
     res.setdefault("files", {})
@@ -835,14 +843,16 @@ def main(families=("whittle",), prog=None):
         res["parity_verdict"]["result"] = verdict(res["parity_verdict"])
         log(f"parity details: {json.dumps(res['parity_verdict'], indent=1)}")
         log(f"parity: {res['parity_verdict']['result']}")
-        if dense:  # the dense file decodes the same weights: every greedy generation must match the model's
-            dp = parity(bin_dir, dense, out, kv=PARITY_KV[0])
-            same = {k: ("identical" if g["tokens"] == res["parity"]["generations"][k]["tokens"] else
-                        f"differs at token {first_diff(g['tokens'], res['parity']['generations'][k]['tokens'])}")
+        if dense:  # the dense file decodes the same weights: every greedy generation must match the model's,
+            # with the f16 KV cache its bench arm runs
+            dp = parity(bin_dir, dense, out, kv="f16")
+            mp = res["parity_f16"]
+            same = {k: ("identical" if g["tokens"] == mp["generations"][k]["tokens"] else
+                        f"differs at token {first_diff(g['tokens'], mp['generations'][k]['tokens'])}")
                     for k, g in dp["generations"].items()}
-            res["dense_parity"] = {"generations": same, "result": "PASS" if all(v == "identical" for v in same.values())
-                                   else "FAIL", "logits": "bit-identical" if dp["dump"]["sha256"] ==
-                                   res["parity"]["dump"]["sha256"] else "differ"}
+            res["dense_parity"] = {"kv": "f16", "generations": same,
+                                   "result": "PASS" if all(v == "identical" for v in same.values()) else "FAIL",
+                                   "logits": "bit-identical" if dp["dump"]["sha256"] == mp["dump"]["sha256"] else "differ"}
             log(f"dense-trit file against the model: {res['dense_parity']['result']} ({json.dumps(same)}; logits "
                 f"{res['dense_parity']['logits']})")
         save()
@@ -978,9 +988,11 @@ def summary(res):
                             "order. A long greedy reply can reach a token whose top two logits are tied on one path "
                             "(logits are bf16) and one bf16 step apart on the other; from there the paths pick different "
                             "tokens.")
-                L.append(f"With the {kv}, against the {r['ref_device']} ({r['ref_engine']}), {p.replace('_', ' ')}: decode "
-                         f"logits {x['logits']}, argmax {x['argmax_agreement']}, generations identical "
-                         f"{same}/{len(x['generations'])}.{note}")
+                L.append(f"With the {kv}, this Mac's own path against the {r['ref_device']}'s {p.replace('_', ' ')} "
+                         f"({r['ref_engine']}): decode logits {x['logits']}, argmax {x['argmax_agreement']} (one token "
+                         f"at a time: the decode kernels, the same on both of the reference's paths), generations "
+                         f"identical {same}/{len(x['generations'])} (their prompts take the reference path's "
+                         f"prefill).{note}")
         L.append("")
     dpv = res.get("dense_parity")
     if dpv:

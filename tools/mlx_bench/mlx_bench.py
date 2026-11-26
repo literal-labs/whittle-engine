@@ -14,7 +14,8 @@ What it runs:
 
 - parity: the argmax at every position of the Whittle engine's fixed text, and a greedy chat reply, against
   the engine's reference for the same model (tools/device_bench/refs/, found through refs/<model.safetensors
-  sha256[:12]>.json). Within 2 positions passes: MLX sums in its own order, so it is not bit-identical.
+  sha256[:12]>.json). The argmax (one forward pass: the prefill kernels) passes within 2 positions, as MLX
+  sums in its own order; the greedy reply (the decode kernels) must match the engine's for its first 16 tokens.
 - bench (on mains), for each version: tg128 (a 128-token decode from a new chat), time to first token at 128,
   512, 1,024 and 4,096 prompt tokens (pp512 is the 512-token prompt's prefill rate), decode at depth 4k
   (--full, as tg_bench_std.py's: time to first token at 16k and 32k, decode at 16k, 32k and 64k), the
@@ -66,6 +67,7 @@ ARMS = {  # name: (environment, setting suffix, what it runs)
     "stock": ({"WHITTLE_MLX_STOCK": "1"}, ", MLX stock", "on stock MLX operations only (WHITTLE_MLX_STOCK=1)"),
 }
 SHORT = dbm.PARITY[0]  # ("short", prompt, thinking, new tokens)
+GREEDY_MIN_SAME = 16  # parity: the greedy reply must match the engine's for at least this many tokens
 
 
 def log(m):
@@ -247,12 +249,23 @@ def parity(model, sha):
     agree = sum(a == b for a, b in zip(p["argmax"], want))
     short = eng["parity"]["generations"]["short_mtp0"]["tokens"]
     diff = next((i for i, (a, b) in enumerate(zip(p["short"], short)) if a != b), None)
+    if diff is None and len(p["short"]) != len(short):
+        diff = min(len(p["short"]), len(short))
     v = {"engine_ref": ref["engine_ref"], "ref_device": eng["machine"]["device"], "argmax_vs_engine": f"{agree}/{n}",
-         "greedy_short": "identical" if diff is None and len(p["short"]) == len(short) else f"first difference at token {diff}"}
+         "greedy_short": "identical" if diff is None else f"first difference at token {diff}"}
     if ref.get("argmax"):
         v["argmax_vs_ref_mlx"] = f"{sum(a == b for a, b in zip(p['argmax'], ref['argmax']))}/{n}"
-    v["result"] = (f"PASS (argmax {agree}/{n} against the Whittle engine on the {v['ref_device']})" if agree >= n - 2
-                   else f"FAIL (argmax {agree}/{n} against the Whittle engine on the {v['ref_device']})")
+    # The argmax is one forward pass (the prefill kernels); the greedy reply runs the decode kernels, so it is
+    # gated too. A wrong decode kernel parts from the engine's reply at once; a near-tie (the engine's
+    # activations are coded to int8, MLX's attention and norms add in another order) can turn it later on.
+    bad = []
+    if agree < n - 2:
+        bad.append(f"argmax {agree}/{n}")
+    if diff is not None and diff < GREEDY_MIN_SAME:
+        bad.append(f"greedy reply differs at token {diff}")
+    what = f"against the Whittle engine on the {v['ref_device']}"
+    v["result"] = (f"FAIL ({'; '.join(bad)} {what})" if bad else
+                   f"PASS (argmax {agree}/{n}, greedy reply {v['greedy_short']}, {what})")
     return p, v
 
 
@@ -281,7 +294,7 @@ def summary(res):
          f"{res['model']['sha256'][:12]})", ""]
     v = res.get("parity_verdict")
     if v:
-        L += [f"**Parity: {v['result']}**" + (f"; greedy chat reply {v['greedy_short']}" if v.get("greedy_short") else "") + ".", ""]
+        L += [f"**Parity: {v['result']}**.", ""]
     arms = [a for a in ARMS if (res.get("bench") or {}).get(a)]
     if arms:
         L += ["| Measure | " + " | ".join(f"{rt}{ARMS[a][1][5:]}" + (" (BUSY: re-run)" if res["bench"][a].get("busy") else "")
