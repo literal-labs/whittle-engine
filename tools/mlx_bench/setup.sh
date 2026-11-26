@@ -1,9 +1,12 @@
 #!/bin/sh
 # Set up this Mac for tools/mlx_bench/mlx_bench.py: a virtual environment with the pinned mlx and mlx-lm,
 # and macmon (power and GPU temperature, from Homebrew). Safe to run again.
-#   tools/mlx_bench/setup.sh [VENV]      (default ~/whittle-bench/venv-mlx)
+#   tools/mlx_bench/setup.sh [--swift] [VENV]      (default ~/whittle-bench/venv-mlx)
+# --swift also builds MLX Swift's bench binary (mlx_swift/, for mlx_bench.py --runtime swift): needs Xcode.
 set -e
 cd "$(dirname "$0")/../.."
+SWIFT=""
+[ "$1" = "--swift" ] && { SWIFT=1; shift; }
 VENV="${1:-$HOME/whittle-bench/venv-mlx}"
 
 [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || { echo "needs an Apple-silicon Mac"; exit 1; }
@@ -20,8 +23,18 @@ else echo "no Homebrew: the bench runs without energy and cool-down (https://bre
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q -r tools/mlx_bench/requirements.txt
 mkdir -p "$HOME/whittle-bench/models"
+if [ -n "$SWIFT" ]; then
+  xcodebuild -version >/dev/null 2>&1 || { echo "--swift needs Xcode (the App Store's, not only the command-line tools): install it, open it once, then run this again"; exit 1; }
+  echo "building mlx_swift/ (MLX Swift and its Metal kernels: a few minutes; log in mlx_swift/build.log) ..."
+  (cd mlx_swift && xcodebuild -scheme whittle-mlx-bench -destination 'platform=macOS,arch=arm64' -configuration Release \
+      -derivedDataPath .build -skipMacroValidation -skipPackagePluginValidation build > build.log 2>&1) \
+    || { tail -30 mlx_swift/build.log; echo "the MLX Swift build failed: send mlx_swift/build.log"; exit 1; }
+  echo "built mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"
+fi
 echo
 echo "Ready. Put the whittle-9b-mlx folder (from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO)"
 echo "in ~/whittle-bench/models/ and check it (cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS), then:"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke    # minutes"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, 5-10 min on an M5"
+[ -n "$SWIFT" ] && echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift   # MLX Swift"
+true

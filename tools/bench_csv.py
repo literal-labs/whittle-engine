@@ -531,13 +531,19 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
     for arm, b in (res.get("bench") or {}).items() if clean else ():
         if b.get("busy"):
             continue
+        swift = res.get("runtime") == "swift"
         suf, what = MLX_ARMS[arm]
         if model_id != MODEL_ID:  # another model's own MLX release: stock mlx-lm is simply MLX for it, and the
             # setting names its precision, so one model's 4-bit and bf16 packs stay apart
             prec = mod.get("precision")
-            suf, what = ", MLX" + (f" {prec}" if prec else ""), "as published, on stock mlx-lm"
+            suf, what = ", MLX" + (f" {prec}" if prec else ""), "as published, on stock " + (
+                "mlx-swift-lm" if swift else "mlx-lm")
+        if swift:  # MLX Swift: ", MLX Swift", ", MLX Swift stock", ", MLX Swift 2-bit"
+            suf = ", MLX Swift" + suf[len(", MLX"):]
         engine = f"{res['mlx']}, {mod['file']} {what}, bf16 KV cache"
-        src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: mlx-lm stream_generate in a fresh process "
+        loop = ("MLX Swift (mlx_swift/ whittle-mlx-bench, mlx-lm stream_generate's loop, 512-token prefill steps)"
+                if swift else "mlx-lm stream_generate")
+        src = (f"tools/mlx_bench/mlx_bench.py (whittle-engine {eng}) {where}: {loop} in a fresh process "
                f"per measurement after a warm-up, greedy, random-token prompts, end of sequence suppressed, GPU below "
                f"50 C before each{par}")
         base = {"device": dev, "model": model_id, "at": at, "by": by, "engine": engine}
@@ -576,7 +582,8 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         for ctx, x, how in mem:
             mb = {"device": dev, "context": ctx + suf, "model": model_id, "engine": engine, "at": at, "by": by}
             rows["memory"].append({**mb, "part": "file", "value": mod["bytes"] / 1e9,
-                                   "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes, loaded by mlx-lm, {where}"})
+                                   "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes, loaded by "
+                                             f"{'mlx-swift-lm' if swift else 'mlx-lm'}, {where}"})
             if x.get("peak_bytes"):
                 # beyond the weights, as the engine's and llama.cpp's process rows are beyond the mapped file:
                 # mlx-lm loads the weights into the footprint, so the file row already counts them

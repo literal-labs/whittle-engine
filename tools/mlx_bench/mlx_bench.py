@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Whittle 9B on MLX, on any Apple-silicon Mac: a parity check against the Whittle engine, then the standard
-numbers for the MLX pack twice, with Whittle's MLX kernels and with stock MLX operations only.
+numbers for the MLX pack twice, with Whittle's MLX kernels and with stock MLX operations only. On Python's mlx-lm
+(the default) or, with --runtime swift, on MLX Swift (mlx-swift-lm, the folder's WhittleQwen35.swift as built in
+mlx_swift/ by setup.sh --swift).
 
     tools/mlx_bench/setup.sh                                                   # once: a venv with mlx and mlx-lm
     ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke
     ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx
+    tools/mlx_bench/setup.sh --swift                                           # once, for MLX Swift (needs Xcode)
+    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift
 
 What it runs:
 
@@ -19,9 +23,12 @@ What it runs:
   stream_generate, greedy, random-token prompts, end of sequence suppressed), after a warm-up, and starts
   with the GPU below 50 C when macmon is there.
 
-Results land in mlx_bench_<Mac>_<date>/: mlx_bench.json, summary.md, and csv/ (tools/bench_csv.py's columns, so
-rows from the engine's, the port's and this bench append to one table; the settings end in ", MLX" and
-", MLX stock"). Send the whole folder back.
+MLX Swift runs the same jobs and prompts through the same loop as stream_generate (whittle-mlx-bench), except
+that it prefills in mlx-swift-lm's 512-token steps, as a Swift app does (mlx-lm prefills in 2,048-token steps).
+
+Results land in mlx_bench_<Mac>_<date>/ (..._swift/ for MLX Swift): mlx_bench.json, summary.md, and csv/
+(tools/bench_csv.py's columns, so rows from the engine's, the port's and this bench append to one table; the
+settings end in ", MLX" and ", MLX stock", or ", MLX Swift" and ", MLX Swift stock"). Send the whole folder back.
 """
 
 import argparse
@@ -45,6 +52,11 @@ import bench_csv  # noqa: E402
 import tg_bench_std as bs  # noqa: E402  (Power, idle, power_source)
 import tg_device_bench as dbm  # noqa: E402  (machine, gpu_budget, sha256, the parity text and prompts)
 
+SWIFT_DIR = REPO / "mlx_swift"
+SWIFT_BIN = SWIFT_DIR / ".build" / "Build" / "Products" / "Release" / "whittle-mlx-bench"
+SWIFT_PREFILL = 512  # mlx-swift-lm's prefill step
+RUNTIME = "python"  # or "swift" (--runtime)
+
 REFS = HERE / "refs"
 ENGINE_REFS = TOOLS / "device_bench" / "refs"
 TTFT_P, TTFT_FULL = (128, 512, 1024, 4096), (16384, 32768)
@@ -58,6 +70,17 @@ SHORT = dbm.PARITY[0]  # ("short", prompt, thinking, new tokens)
 
 def log(m):
     print(m, file=sys.stderr, flush=True)
+
+
+def swift_versions():
+    """mlx-swift-lm's and mlx-swift's revisions, from mlx_swift/Package.resolved."""
+    try:
+        pins = {p["identity"]: p["state"] for p in json.loads((SWIFT_DIR / "Package.resolved").read_text())["pins"]}
+    except (OSError, ValueError, KeyError):
+        return "versions unknown"
+    lm, sw = pins.get("mlx-swift-lm", {}), pins.get("mlx-swift", {})
+    return (f"mlx-swift-lm {lm.get('version') or lm.get('revision', '?')[:12]}, "
+            f"mlx-swift {sw.get('version') or sw.get('revision', '?')[:12]}")
 
 
 # ------------------------------------------------------------------ one measurement, in its own process
@@ -100,6 +123,37 @@ def child(job):
     return [run(job["P"], job["N"]) for _ in range(job["reps"])]
 
 
+def swift_run(args, env, what):
+    """whittle-mlx-bench under /usr/bin/time -l: (its JSON, stderr)."""
+    p = subprocess.run(["/usr/bin/time", "-l", str(SWIFT_BIN), *map(str, args)], capture_output=True, text=True, env=env)
+    if p.returncode:
+        raise RuntimeError(f"{what} failed:\n{p.stderr[-3000:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1]), p.stderr
+
+
+def swift_job(model, kind, P, N, reps, env, tmp):
+    """The child's job on MLX Swift: the same prompts (the same generator, warm-up first), the same loop."""
+    import numpy as np
+
+    if kind == "parity":
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(model))
+        ids = tok.encode(dbm.DUMP_TEXT, add_special_tokens=False)
+        (tmp / "ids.json").write_text(json.dumps(ids))
+        am, _ = swift_run([model, "--argmax", tmp / "ids.json"], env, "parity argmax")
+        text = tok.apply_chat_template([{"role": "user", "content": SHORT[1]}], add_generation_prompt=True,
+                                       enable_thinking=SHORT[2], tokenize=False)
+        prompt = tok.encode(text, add_special_tokens=False)
+        (tmp / "short.json").write_text(json.dumps(prompt))
+        g, err = swift_run([model, "--greedy", tmp / "short.json", SHORT[3]], env, "parity reply")
+        return {"ids": ids, "argmax": am["argmax"], "short": g["tokens"]}, err
+    rng = np.random.default_rng(P)
+    prompts = [rng.integers(1000, 100000, 64).tolist()] + [rng.integers(1000, 100000, P).tolist() for _ in range(reps)]
+    (tmp / "job.json").write_text(json.dumps({"N": N, "prompts": prompts, "prefill_step": SWIFT_PREFILL}))
+    return swift_run([model, tmp / "job.json"], env, f"MLX Swift P={P} N={N}")
+
+
 def measure(model, arm, kind, P=1, N=1, reps=1, power=None):
     """Run one job in a fresh process under /usr/bin/time -l; the GPU cooled first."""
     if power:
@@ -108,12 +162,20 @@ def measure(model, arm, kind, P=1, N=1, reps=1, power=None):
     env = {**os.environ, **ARMS[arm][0]}
     job = json.dumps({"model": str(model), "kind": kind, "P": P, "N": N, "reps": reps})
     t0 = time.time()
-    p = subprocess.run(["/usr/bin/time", "-l", sys.executable, __file__, "--child", job], capture_output=True, text=True,
-                       env=env)
+    if RUNTIME == "swift":
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            res, err = swift_job(model, kind, P, N, reps, env, Path(d))
+        p = subprocess.CompletedProcess([], 0, "", err)
+    else:
+        p = subprocess.run(["/usr/bin/time", "-l", sys.executable, __file__, "--child", job], capture_output=True,
+                           text=True, env=env)
     t1 = time.time()
     if p.returncode:
         raise RuntimeError(f"{arm} {kind} P={P} N={N} failed:\n{p.stderr[-3000:]}")
-    res = json.loads(p.stdout.strip().splitlines()[-1])
+    if RUNTIME != "swift":
+        res = json.loads(p.stdout.strip().splitlines()[-1])
     peak = next((int(line.split()[0]) for line in p.stderr.splitlines() if "peak memory footprint" in line), None)
     w = power.window(t0, t1) if power else []
     return {"runs": res, "peak_bytes": peak, "t0": t0, "t1": t1, "gpu_temp_max": bs.gpu_temp(w)}
@@ -210,7 +272,8 @@ def precision(folder):
 def summary(res):
     m = res["machine"]
     who = "Whittle" if res.get("model_id", bench_csv.MODEL_ID) == bench_csv.MODEL_ID else res["model_id"]
-    L = [f"# {who} on MLX ({res['model']['file']}), {m['device']}", "",
+    rt = "MLX Swift" if res.get("runtime") == "swift" else "MLX"
+    L = [f"# {who} on {rt} ({res['model']['file']}), {m['device']}", "",
          f"{m['chip']}, {bench_csv.cpu_cores(m.get('cpu_cores'))} CPU cores, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB "
          f"(GPU may use {m['gpu_budget_gb']:.1f} GB), macOS {m['os']}; {m['power']}. {res['mlx']}, whittle-engine "
          f"{res['engine']}, {res['date']}." + (" Smoke check: the numbers are only a check." if res["smoke"] else ""), "",
@@ -221,7 +284,7 @@ def summary(res):
         L += [f"**Parity: {v['result']}**" + (f"; greedy chat reply {v['greedy_short']}" if v.get("greedy_short") else "") + ".", ""]
     arms = [a for a in ARMS if (res.get("bench") or {}).get(a)]
     if arms:
-        L += ["| Measure | " + " | ".join(f"MLX{ARMS[a][1][5:]}" + (" (BUSY: re-run)" if res["bench"][a].get("busy") else "")
+        L += ["| Measure | " + " | ".join(f"{rt}{ARMS[a][1][5:]}" + (" (BUSY: re-run)" if res["bench"][a].get("busy") else "")
                                          for a in arms) + " |", "|---|" + "---|" * len(arms)]
 
         def row(name, f):
@@ -250,7 +313,7 @@ def summary(res):
             + (" (BUSY: re-run with the Mac idle)" if b["energy"]["busy"] else ""))
         L.append("")
     for what, why in (res.get("stopped") or {}).items():
-        L += [f"**{'The run' if what == 'run' else 'MLX' + ARMS[what][1][5:]} stopped before the end:** "
+        L += [f"**{'The run' if what == 'run' else rt + ARMS[what][1][5:]} stopped before the end:** "
               + why.strip().splitlines()[-1] if why.strip() else "", ""]
     return "\n".join(L) + "\n"
 
@@ -275,11 +338,15 @@ def main():
     ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
                     help="the CSVs' model column, for another model's MLX folder with --arms stock (qwen35-9b, "
                          "bonsai2-ternary-9b); default Whittle's")
+    ap.add_argument("--runtime", choices=("python", "swift"), default="python",
+                    help="python: mlx-lm (default); swift: MLX Swift, mlx_swift/'s whittle-mlx-bench (setup.sh --swift)")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.child:
         print(json.dumps(child(json.loads(a.child))))
         return
+    global RUNTIME
+    RUNTIME = a.runtime
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("needs an Apple-silicon Mac")
     if not a.model:
@@ -289,6 +356,10 @@ def main():
         mlx_ver = f"mlx-lm {md.version('mlx-lm')}, mlx {md.version('mlx')}"
     except Exception:  # noqa: BLE001
         sys.exit(f"{sys.executable} has no mlx-lm: run tools/mlx_bench/setup.sh, then use the python it prints")
+    if a.runtime == "swift":
+        if not SWIFT_BIN.exists():
+            sys.exit(f"{SWIFT_BIN} not found: run tools/mlx_bench/setup.sh --swift (needs Xcode)")
+        mlx_ver = f"MLX Swift ({swift_versions()}), prefill in {SWIFT_PREFILL}-token steps"
     model = Path(a.model).expanduser()
     weights = model / "model.safetensors"
     if not weights.exists() and (model / "model.safetensors.index.json").exists():
@@ -310,13 +381,15 @@ def main():
     m = dbm.machine()
     m["gpu_budget_gb"] = dbm.gpu_budget() / 2**30
     tag = "" if a.model_id == bench_csv.MODEL_ID else f"_{a.model_id}"
-    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{tag}{dbm.mode_slug()}"
+    rt = "_swift" if a.runtime == "swift" else ""
+    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{tag}{rt}{dbm.mode_slug()}"
                + ("_smoke" if a.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}. "
         f"{mlx_ver}. Results go to {out}")
     log(f"hashing {weights.name} ...")
-    res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "date": str(datetime.date.today()),
+    res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "runtime": a.runtime,
+           "date": str(datetime.date.today()),
            "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}],
            "model_id": a.model_id, "model": {"file": model.name, "precision": precision(model), "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
                      "sha256": dbm.sha256(weights)}}

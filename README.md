@@ -445,6 +445,30 @@ from 128 to 4k tokens (pp512 from the 512-token prompt), decode at 4k (`--full`:
 memory, and energy per token with `macmon`. Results land in `mlx_bench_<Mac>_<date>/`, with the
 settings ending in `, MLX` and `, MLX stock`.
 
+### MLX Swift
+
+The folder also runs on MLX Swift (`mlx-swift-lm`, Apple's MLX for Swift apps on the Mac and iPhone): its
+`WhittleQwen35.swift` is the same model, with the same Metal kernels. `mlx_swift/` builds it with a bench
+binary, and `--runtime swift` runs the same parity check and the same measurements through it. It needs Xcode
+(the App Store's) for the build:
+
+```sh
+tools/mlx_bench/setup.sh --swift                          # once: the venv as above, then builds mlx_swift/ (a few minutes)
+~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift --smoke
+~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift
+```
+
+Every measurement runs mlx-lm's `stream_generate` loop in Swift with the same prompts, except that the prompt
+prefills in `mlx-swift-lm`'s 512-token steps, as a Swift app does (mlx-lm uses 2,048). Results land in
+`mlx_bench_<Mac>_<date>_swift/`, with the settings ending in `, MLX Swift` and `, MLX Swift stock`.
+
+To use the model in an app, add `mlx_swift/Sources/WhittleMLX/WhittleQwen35.swift` (or the folder's copy) to a
+target that depends on `mlx-swift-lm`'s `MLXLLM`, call `await WhittleMLX.register()` once, and load the folder
+with `LLMModelFactory.shared.loadContainer(from:using:)`. On the M5 and A19 Pro, mlx-swift 0.33.0 fails to build
+one attention kernel at run time (fixed in MLX by ml-explore/mlx#4903): the Whittle model works around it, and
+other Qwen3.5 models load fine but crash on a prefill step of 1,024 tokens or more, so keep
+`mlx-swift-lm`'s default of 512 for them.
+
 ## Results as CSV
 
 All three benches (the Mac, the iPhone and MLX) end by writing `csv/` in their results folder
@@ -488,6 +512,7 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `ios/` | WhittleBench and its drivers |
 | `tests/` | server checks through the OpenAI client (`tg_server_test.py`), the chat UI in a browser (`tg_ui_e2e.mjs`), soak and adversarial probes (`tg_soak.py`, `tg_probe.py`), sampled-MTP exactness (`tg_mtp_dist.py`) |
 | `tools/` | `make demo`'s script, the Mac bench, the MLX bench (`mlx_bench/`), their setup, the CSV writer (`bench_csv.py`) and the build helpers |
+| `mlx_swift/` | the MLX folder's model for MLX Swift (`WhittleQwen35.swift`) and the bench's Swift binary (`setup.sh --swift`) |
 
 ## Licence
 

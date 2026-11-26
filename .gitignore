@@ -26,3 +26,8 @@ mlx_bench_*.zip
 __pycache__/
 .DS_Store
 tests/ui_runs/
+
+# MLX Swift (mlx_swift/)
+mlx_swift/.build/
+mlx_swift/.swiftpm/
+mlx_swift/build.log
