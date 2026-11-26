@@ -41,17 +41,18 @@ tools, or build against their own SDK, e.g. `SDKROOT=/Library/Developer/CommandL
 
 ## Model files
 
-Whittle 9B (the v14247 release), internal for now: the
-[v14247 release folder](https://drive.google.com/drive/folders/18Suqgut40PcYzyNo5HG1uKWGUPZMPx7C)
+Whittle 9B (the v15841 release, 25 November), internal for now: the
+[v15841 release folder](https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO)
 on the Literal Labs Share drive (1. Engineering / Research / Whittle). Download into `~/whittle-bench/models/`,
 then check them:
 
 | File | Size | For | sha256 |
 |---|---|---|---|
-| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `26c6af1b273b8b2dcbc241bd581a9d9aebfdc67dc7c25922ff2f9e3c950dcfc6` |
+| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969` |
+| `whittle-9b-dense.whittlebin` | 2.08 GB | the same weights as dense trits, for this engine (optional, experimental; below) | `3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7` |
 | `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional, [Images](#images)): Qwen3.5-9B's vision tower, bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
-| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `4d80dc58ea29d601d6bf22805bbc95d6b28beabaa5b7f801df5812f871627821` |
-| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `198ee42ba57d2b55f7c2fe149f822b5231743ac9376509f6ef1a56dce6f949ae` |
+| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `d3e817ae860c8cd877e34a308bb149be36cc2cca26a105c1e449a1aff32d4a77` |
+| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `a1e171e0d16573382d0197b6f44e2e090e292baa82131d36b657074171f7eecb` |
 
 The folder also has the vision tower as `mmproj` GGUFs, for images on whittle-llama.cpp (`--mmproj`) and for
 `tools/vision_bench.py`'s llama-server comparison; this engine doesn't use them. They are listed, with their
@@ -62,8 +63,8 @@ cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS    # S
 cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS      # the MLX folder has its own
 ```
 
-A dense-trit file (experimental, version 2): `python tools/whittlebin_dense.py whittle-9b.whittlebin
-whittle-9b-dense.whittlebin` repacks every ternary linear losslessly to dense trits, 5 a byte (2.08 GB for the 9B).
+A dense-trit file (experimental, version 2), in the release folder as `whittle-9b-dense.whittlebin` or made with
+`python tools/whittlebin_dense.py whittle-9b.whittlebin whittle-9b-dense.whittlebin`, which repacks every ternary linear losslessly to dense trits, 5 a byte (2.08 GB for the 9B).
 The engine reads it in place, mapped like any other file, and gives the same tokens bit for bit as the masks file.
 Every pass reads 18% fewer weight bytes: the decode and verify GEMVs and the matrix-unit prefill GEMM decode the
 trits in place (the other prefill GEMMs first unpack a linear to bit masks in a 13 MB scratch). On an M5: plain

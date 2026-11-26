@@ -21,7 +21,7 @@ else echo "no Homebrew: the bench runs without energy and cool-down (https://bre
 "$VENV/bin/pip" install -q -r tools/mlx_bench/requirements.txt
 mkdir -p "$HOME/whittle-bench/models"
 echo
-echo "Ready. Put the whittle-9b-mlx folder (from https://drive.google.com/drive/folders/18Suqgut40PcYzyNo5HG1uKWGUPZMPx7C)"
+echo "Ready. Put the whittle-9b-mlx folder (from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO)"
 echo "in ~/whittle-bench/models/ and check it (cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS), then:"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke    # minutes"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, 5-10 min on an M5"
