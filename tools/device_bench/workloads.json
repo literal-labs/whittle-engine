@@ -17,42 +17,82 @@
     "explanation": [
       "Explain how vaccines train the immune system, for someone without a science background.",
       "Why is the sky blue during the day and red at sunset?",
-      "How does a refrigerator keep food cold?"
+      "How does a refrigerator keep food cold?",
+      "How do noise-cancelling headphones work?",
+      "Explain what inflation is and why a little of it is considered normal.",
+      "Why do we have leap years?",
+      "How does GPS work out where my phone is?",
+      "Explain how a bill becomes law in the United Kingdom."
     ],
     "creative": [
       "Write a short story about a lighthouse keeper who finds a message in a bottle.",
       "Write a poem about the first frost of winter.",
-      "Write a dialogue between a robot and a child who is afraid of the dark."
+      "Write a dialogue between a robot and a child who is afraid of the dark.",
+      "Write a short story about a cat who becomes mayor of a small town.",
+      "Write a limerick about a forgetful wizard.",
+      "Describe a busy market at dawn using all five senses.",
+      "Write a letter from a tree to the person who planted it fifty years ago.",
+      "Write the opening scene of a mystery set on an overnight train."
     ],
     "advice": [
       "How should I prepare for a job interview next week?",
       "What is a good way to start learning Spanish as an adult with little free time?",
-      "Give me practical tips for saving money on groceries."
+      "Give me practical tips for saving money on groceries.",
+      "How can I get better sleep when I work night shifts?",
+      "My teenager spends too much time on their phone. How can I talk to them about it?",
+      "What should I look for when buying a second-hand car?",
+      "How do I give constructive feedback to a colleague without upsetting them?",
+      "I want to start running. How should I build up to a 5 km run safely?"
     ],
     "maths": [
       "A train leaves at 9:15 and travels 210 km at 84 km/h. A second train leaves the same station at 9:45 on the same route at 105 km/h. When does the second train catch up, if at all?",
       "What is the probability of rolling at least one six in four rolls of a fair die? Show your working.",
-      "Solve for x: 3(x - 4) + 2 = 5x - 14, and check your answer."
+      "Solve for x: 3(x - 4) + 2 = 5x - 14, and check your answer.",
+      "A shop raises a price by 20% and then cuts the new price by 20%. What is the overall change? Explain.",
+      "How many different ways can 5 people sit around a round table? Explain your reasoning.",
+      "The sum of three consecutive even numbers is 78. What are they?",
+      "A rectangle's length is twice its width and its perimeter is 54 cm. Find its area.",
+      "If I invest 1,000 pounds at 4% interest compounded yearly, how much will I have after 5 years?"
     ],
     "coding": [
       "Write a Python function that merges overlapping intervals in a list of (start, end) pairs.",
       "Write a regular expression that matches UK postcodes and explain each part.",
-      "Write a small Python class for a bank account with deposits, withdrawals and an overdraft limit."
+      "Write a small Python class for a bank account with deposits, withdrawals and an overdraft limit.",
+      "Write a JavaScript function that debounces another function.",
+      "Write a SQL query that finds the three highest-paid employees in each department.",
+      "Write a Python function that checks whether a string is a valid palindrome, ignoring punctuation and case.",
+      "Explain the difference between a list and a tuple in Python, with examples.",
+      "Write a bash script that renames every .txt file in a folder to include today's date."
     ],
     "knowledge": [
       "Describe the history and impact of the printing press.",
       "How does photosynthesis work?",
-      "What were the main causes of the French Revolution?"
+      "What were the main causes of the French Revolution?",
+      "What causes the seasons on Earth?",
+      "Summarise the main ideas of Darwin's theory of evolution.",
+      "What is the difference between weather and climate?",
+      "Explain the role of the Roman Senate in the Roman Republic.",
+      "How do volcanoes form?"
     ],
     "writing": [
       "Write a polite email to my landlord asking for a broken boiler to be repaired.",
       "Write the opening paragraph of a cover letter for a junior data analyst role.",
-      "Write a product description for a reusable stainless steel water bottle."
+      "Write a product description for a reusable stainless steel water bottle.",
+      "Write a short speech for a friend's wedding toast.",
+      "Write a LinkedIn post announcing that I have started a new job as a nurse.",
+      "Rewrite this sentence to be clearer: 'Due to the fact that the meeting was delayed, it was decided by the team that the report would be submitted later.'",
+      "Write a complaint letter to an airline about a lost suitcase.",
+      "Write a thank-you note to a teacher at the end of the school year."
     ],
     "planning": [
       "Plan a three-day trip to Rome for someone who loves history and food.",
       "Make a weekly vegetarian meal plan for a family of four.",
-      "Make a checklist for moving house, from two months before to moving day."
+      "Make a checklist for moving house, from two months before to moving day.",
+      "Plan a children's birthday party for ten six-year-olds on a small budget.",
+      "Create a four-week study plan for a maths exam.",
+      "Plan a weekend camping trip for two beginners, including a packing list.",
+      "Make a plan for decluttering a small flat over one month.",
+      "Organise a one-day team offsite for twelve people, with a schedule."
     ]
   },
   "agentic": [

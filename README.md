@@ -400,8 +400,8 @@ source (`AC Power; 100%; charged; Automatic`) in `device_bench.json`, `summary.m
 On the command line, `sudo pmset -a powermode 0` (or `2`) sets it on a Mac with the three-way setting.
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
-1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`: 12 copy-heavy prompts, 24
-everyday ones and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
+1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`: 12 copy-heavy prompts, 64
+everyday ones (8 categories) and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
 settings, measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
 512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench, with the
 dense-trit file (`whittle-9b-dense.whittlebin`, if it is beside the model, or `--dense`) as one more arm after a

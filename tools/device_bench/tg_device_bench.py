@@ -22,8 +22,8 @@ What it runs, in order (--only picks a subset):
   --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
   parity then also checks that MTP 2 with lookup gives MTP off's tokens.
 - workloads: tg_server with MTP off, 1 and 2 drafts (and with --lookup, each with prompt lookup) on three
-  prompt sets in workloads.json: 12 copy-heavy prompts (edit or test a module and return it), 24 everyday
-  ones (8 categories x 3) and 22 coding-agent turns whose answers copy what the context holds. Each prompt
+  prompt sets in workloads.json: 12 copy-heavy prompts (edit or test a module and return it), 64 everyday
+  ones (8 categories x 8, the size of the everyday set other ternary-model reports use; 24 before 26 Nov 2026) and 22 coding-agent turns whose answers copy what the context holds. Each prompt
   through the chat template with thinking off (the server's /v1/render), completed greedily for 256
   tokens with end of sequence ignored (/v1/completions); a set's
   rate is its pooled tokens over its pooled decode seconds (the server's own timings), with the pooled
