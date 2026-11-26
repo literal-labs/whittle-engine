@@ -375,6 +375,7 @@ int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_pro
          * store no DeltaNet snapshots. */
         whittle_session_set_decode_rollback(s, 0);
         for (;;) {
+            if (whittle_session_pos(s) >= whittle_session_max_ctx(s)) break; /* the context is full */
             if ((rc = whittle_session_eval(s, &x, 1, lg))) break;
             st->n_steps++;
             make_dist(lg, V, NULL, &smp, &seen, pd);
@@ -391,11 +392,14 @@ int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_pro
      * position T - 1; dlg holds the first draft's logits (slot T - 1, with x as its token). */
     for (;;) {
         const int T = whittle_session_pos(s);
+        /* A step's k + 1 rows must fit the context: fewer drafts near its end, none past it */
+        const int room = whittle_session_max_ctx(s) - T - 1;
+        if (room < 0) goto done;
         int32_t rows[MTP_MAX + 1];
         int added[MTP_MAX + 1];
         rows[0] = x;
         /* Prompt lookup first: a match's continuation is drafted as certain (q = 1 on it). */
-        int k = lk_min ? lookup_draft(g.hist, g.hist_n, lk_min, lk_max, rows + 1) : 0;
+        int k = lk_min ? lookup_draft(g.hist, g.hist_n, lk_min, lk_max < room ? lk_max : room, rows + 1) : 0;
         const int from_lookup = k > 0;
         for (int j = 1; j <= k; j++) {
             qd[j].n = 1;
@@ -419,7 +423,7 @@ int whittle_generate_lookup(whittle_session *s, const int32_t *prompt, int n_pro
             continue;
         }
         if (!from_lookup) {
-            k = mtp_drafts;
+            k = mtp_drafts < room ? mtp_drafts : room;
             for (int j = 1; j <= k; j++) {
                 make_dist(dlg, n_draft, dids, &smp, &seen, &qd[j]);
                 rows[j] = dist_draw(&qd[j], &rng);

@@ -1180,10 +1180,12 @@ typedef struct {
 } tg_job;
 
 /* A dense-trit byte's five trits as 5 P bits and 5 N bits (P | N << 5), filled at load. */
-static uint16_t g_trit_lut[243];
+/* 256 entries, as the GPU's tables: a byte 243-255 (never written by the converter) decodes as
+ * its low five base-3 digits on both, so a malformed file never reads past the table. */
+static uint16_t g_trit_lut[256];
 
 static void tg_trit_lut_init(void) {
-    for (int b = 0; b < 243; b++) {
+    for (int b = 0; b < 256; b++) {
         int v = b, p = 0, n = 0;
         for (int k = 0; k < 5; k++, v /= 3) {
             p |= (v % 3 == 1) << k;
@@ -1663,6 +1665,8 @@ int whittle_session_state_load(whittle_session *s, const void *buf, int pos) {
 }
 
 int whittle_session_pos(const whittle_session *s) { return s->pos; }
+
+int whittle_session_max_ctx(const whittle_session *s) { return s->max_ctx; }
 
 int whittle_session_uses_metal(const whittle_session *s) { return s->metal_sess ? 1 : 0; }
 

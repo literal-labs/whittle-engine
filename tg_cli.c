@@ -116,8 +116,13 @@ int main(int argc, char **argv) {
             return 0;
         }
         const int need = (a1 > 0 ? a1 : 0) + (a2 > 0 ? a2 : 0) + 16 + (strcmp(kind, "decodeslope") ? 0 : reps * 320);
-        whittle_session *ts = whittle_session_new(m, need > ctx ? need : ctx);
+        /* As plain generation runs: a 2-slot ring, and neither the prompt nor the decode steps
+         * store DeltaNet snapshots (the library's default 32-slot ring writes a ~50 MB snapshot
+         * every token, which generation never does) */
+        whittle_session *ts = whittle_session_new_rollback(m, need > ctx ? need : ctx, 1);
         if (!ts) { fprintf(stderr, "session alloc failed\n"); return 1; }
+        whittle_session_set_prompt_rollback(ts, 0);
+        whittle_session_set_decode_rollback(ts, 0);
         const int V = whittle_engine_n_vocab(m);
         const int n_rnd = a1 + (!strcmp(kind, "prefill") && a2 > 0 ? a2 : 0);
         int32_t *rnd = malloc(sizeof(int32_t) * (size_t)(n_rnd + 1));
@@ -205,7 +210,11 @@ int main(int argc, char **argv) {
     /* Rollback depth: MTP's verify rolls back at most `mtp` positions, so the DeltaNet snapshot ring
      * needs mtp + 1 slots, not the library's 32 (each slot is the whole recurrent state, ~50 MB; a
      * deep ring cost ~0.5 GB a draft on iOS for nothing). WHITTLE_DELTANET_SNAP_CAP still overrides. */
-    const int drafts = lookup.min_match > 0 && lookup.max_draft > mtp ? lookup.max_draft : mtp; /* prompt lookup's too */
+    const int lk_draft = lookup.max_draft > 0 ? (lookup.max_draft < 15 ? lookup.max_draft : 15) : 6; /* 0 = 6, as the library */
+    const int drafts = lookup.min_match > 0 && lk_draft > mtp ? lk_draft : mtp; /* prompt lookup's too */
+    /* Room for the prompt, every generated token and a step's drafts: a fixed-length run
+     * (--ignore-eos) would otherwise stop with "generate failed" as it nears --ctx */
+    if (ctx < n + n_new + drafts + 1) ctx = n + n_new + drafts + 1;
     whittle_session *s = getenv("WHITTLE_DELTANET_SNAP_CAP")
                              ? whittle_session_new(m, ctx)
                              : whittle_session_new_rollback(m, ctx, (drafts > 1 ? drafts : 1) + 1);

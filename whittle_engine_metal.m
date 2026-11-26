@@ -1675,6 +1675,10 @@ typedef struct {
     id<MTLComputePipelineState> p_tg_unpack, p_tg_mm_t;
     id<MTLBuffer> trit_scratch;
     NSUInteger trit_scratch_max;
+    /* Set when a GEMM over more than 20 rows of a trit_pack file found no scratch (its
+     * allocation failed): the GEMV passes read bit-planes, which such rows are not coded as, so
+     * the pass is skipped and the call that encoded it fails instead of returning wrong logits. */
+    int trit_scratch_failed;
 } wm_ctx;
 
 /* tg_gemv's shape: rows per simdgroup x consecutive 32-input chunks per lane per step, for one
@@ -3390,14 +3394,20 @@ static void wm_tg_gemm(wm_ctx *ctx, id<MTLComputeCommandEncoder> enc, const wm_l
     /* A trit_pack file: the matrix-unit GEMM decodes the dense trits as it stages them
      * (p_tg_mm_t). The other GEMMs read masks, so the linear's trits are unpacked into
      * trit_scratch first, behind a barrier (the previous GEMM may still read the scratch) and
-     * ahead of one (the GEMM reads what the unpack wrote); a linear larger than the scratch, or
-     * no memory for it, stays on the GEMV passes below. */
+     * ahead of one (the GEMM reads what the unpack wrote); a linear larger than the scratch stays
+     * on the GEMV passes below. No memory for the scratch fails the call (trit_scratch_failed):
+     * the trunk's rows past 20 are coded for the GEMM, not as the GEMV's bit-planes. */
     const int direct = ctx->cfg.trit_pack && ctx->tg_mm_on && ctx->p_tg_mm && ctx->p_tg_mm_t;
     const NSUInteger pn_bytes = (NSUInteger)lin->out_f * (NSUInteger)lin->in_f / 4;
     if (m > 20 && !plane && ctx->cfg.trit_pack && !direct && !ctx->trit_scratch &&
         pn_bytes <= ctx->trit_scratch_max)
         ctx->trit_scratch = [ctx->device newBufferWithLength:ctx->trit_scratch_max
                                                      options:MTLResourceStorageModePrivate];
+    if (m > 20 && !plane && ctx->cfg.trit_pack && !direct && !ctx->trit_scratch &&
+        pn_bytes <= ctx->trit_scratch_max) {
+        ctx->trit_scratch_failed = 1;
+        return;
+    }
     if (m > 20 && !plane &&
         (!ctx->cfg.trit_pack || direct || (ctx->trit_scratch && pn_bytes <= ctx->trit_scratch.length))) {
         const struct { int32_t in_f, out_f, m, accumulate; uint32_t q_stride, y_stride; } a = {
@@ -5379,6 +5389,12 @@ int whittle_metal_prefill(void *ctx_, void *sess_, const int32_t *tokens, int n,
                 fprintf(stderr, "[whittle-metal] prefill: %s\n", cb.error.localizedDescription.UTF8String);
                 return 4;
             }
+        if (ctx->trit_scratch_failed) {
+            ctx->trit_scratch_failed = 0;
+            fprintf(stderr, "[whittle-metal] no memory for the dense-trit unpack scratch (%zu MB)\n",
+                    (size_t)(ctx->trit_scratch_max >> 20));
+            return 4;
+        }
         if (logits_out)
             memcpy(logits_out, s->logits.contents, (size_t)c->n_vocab * sizeof(float));
     }
@@ -5500,6 +5516,12 @@ int whittle_metal_mtp(void *ctx_, void *sess_, int src, int row0, const int32_t 
         [cb waitUntilCompleted];
         if (cb.error) {
             fprintf(stderr, "[whittle-metal] %s\n", cb.error.localizedDescription.UTF8String);
+            return 4;
+        }
+        if (ctx->trit_scratch_failed) {
+            ctx->trit_scratch_failed = 0;
+            fprintf(stderr, "[whittle-metal] no memory for the dense-trit unpack scratch (%zu MB)\n",
+                    (size_t)(ctx->trit_scratch_max >> 20));
             return 4;
         }
         memcpy(draft_logits, s->draft.contents, (size_t)c->plane_lin.out_f * sizeof(float));

@@ -67,6 +67,8 @@ whittle_session *whittle_session_new_rollback(whittle_engine *eng, int max_ctx,
 void whittle_session_free(whittle_session *s);
 void whittle_session_reset(whittle_session *s);
 int whittle_session_pos(const whittle_session *s);
+/* The positions the session holds (max_ctx, after the model's own limit): pos stays below it. */
+int whittle_session_max_ctx(const whittle_session *s);
 whittle_engine *whittle_session_engine(const whittle_session *s);
 
 /* 1 when this session decodes on the GPU, 0 on the CPU. Exists so a
