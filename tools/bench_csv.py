@@ -389,16 +389,18 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                             + (f", {hot} run(s) started above nominal" if hot else "") + par})
     set_name = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
     for key, sets in (res.get("workloads") or {}).items():
-        k = int(key[3:])
+        m = re.fullmatch(r"mtp(\d+)(?:\+lookup(\d+))?", key)  # mtpK, or mtpK+lookupM (ios_bench.py --workload-arms)
+        k, look = int(m.group(1)), int(m.group(2) or 0)
+        arm = ", ".join(x for x in (drafts(k) if k else "", f"prompt lookup {look}" if look else "") if x)
         for sname, x in sets.items():
             hot = sum(r["thermal"][0] != "nominal" for r in x["runs"])
-            eng_w = (engine_q8 if x.get("kv") == "q8" and not envs else engine) + (f", {drafts(k)}" if k else "")
-            t.append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts" + (f", {drafts(k)}" if k else "")
-                      + suf, "decoding": "speculative" if k else "plain", "sampler": "greedy", "engine": eng_w, "basis": "",
+            eng_w = (engine_q8 if x.get("kv") == "q8" and not envs else engine) + (f", {arm}" if arm else "")
+            t.append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts" + (f", {arm}" if arm else "")
+                      + suf, "decoding": "speculative" if arm else "plain", "sampler": "greedy", "engine": eng_w, "basis": "",
                       "value": x["tps"],
                       "source": f"{where}: tg_cli --chat --no-think --ignore-eos, the {x['prompts']} {set_name[sname]} prompts "
                                 f"of tools/device_bench/workloads.json, greedy, {x['tokens'] // max(x['prompts'], 1)} tokens "
-                                f"each, MTP off/1/2 rotated prompt by prompt; the set's pooled tokens ({x['tokens']}) over "
+                                f"each, the arms ({', '.join(res['workloads'])}) rotated prompt by prompt; the set's pooled tokens ({x['tokens']}) over "
                                 f"its pooled decode seconds ({x['decode_s']:.2f} s)"
                                 + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "")
                                 + (f", {hot} run(s) started above nominal" if hot else "") + par})
@@ -431,8 +433,9 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                       "source": f"{dsrc}; tg_cli --chat, tokens over decode seconds summed over {len(a['runs'])} runs"
                                 + (f", {a['accepted']} drafts accepted" if k else "")})
     end = (res.get("energy") or {}).get("dense")
-    if end and "J_per_token" in end and dn:
+    if end and "J_per_token" in end:  # an energy-only run has no dense bench block, so name the file from what is known
         e = res["energy"]
+        dn = dn or {"file": "the dense-trit file (Documents/dense.whittlebin)", "sha256": "unrecorded"}
         rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode, dense trits" + suf,
                                "decoding": "plain", "sampler": "", "engine": engine + ", dense-trit file", "basis": "",
                                "value": end["J_per_token"],

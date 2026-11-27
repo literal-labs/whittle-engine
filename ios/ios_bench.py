@@ -458,30 +458,51 @@ def gen(ph, samplers):
     return g
 
 
-def workloads(ph, sets):
-    """Each prompt of each set with MTP off, 1 and 2 drafts, the three rotated prompt by prompt so drift
-    lands on each alike; pooled per set and MTP setting."""
+def parse_arms(spec):
+    """'mtp0,mtp2,mtp2+lookup8' -> [(name, drafts, lookup min-match or 0)]."""
+    arms = []
+    for a in (x for x in spec.split(",") if x):
+        m = re.fullmatch(r"mtp(\d+)(?:\+lookup(\d+))?", a)
+        if not m:
+            raise ValueError(f"--workload-arms: {a!r} is not mtpK or mtpK+lookupM")
+        arms.append((a, int(m.group(1)), int(m.group(2) or 0)))
+    return arms
+
+
+def workload_prompts(wname, per_category):
+    """A set's prompts; per_category > 0 keeps the first that many of each everyday category (3 gives the
+    24-prompt everyday set used before 26 Nov 2026)."""
+    if wname == "everyday" and per_category:
+        w = json.loads((HERE.parent / "tools/device_bench/workloads.json").read_text())["everyday"]
+        return [p for v in w.values() for p in v[:per_category]]
+    return db.WORKLOADS[wname]
+
+
+def workloads(ph, sets, arms=None, per_category=0):
+    """Each prompt of each set under each arm (MTP drafts, optionally with prompt lookup), the arms rotated
+    prompt by prompt so drift lands on each alike; pooled per set and arm."""
+    arms = arms or parse_arms("mtp0,mtp1,mtp2")
     res = {}
     for wname in sets:
-        prompts = db.WORKLOADS[wname]
-        per = {k: [] for k in (0, 1, 2)}
+        prompts = workload_prompts(wname, per_category)
+        per = {name: [] for name, _, _ in arms}
         for i, prompt in enumerate(prompts):
-            order = (0, 1, 2) if i % 2 == 0 else (2, 1, 0)
-            for k in order:
+            order = arms if i % 2 == 0 else arms[::-1]
+            for k, (name, drafts, look) in enumerate(order):
                 args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
-                        "--mtp", str(k), "--ctx", "8192", "--temp", "0"]
-                _, e, info = ph.run(f"workload_{wname}_{i}_mtp{k}", args, env={"WHITTLE_KV": KV_DEFAULT})
+                        "--mtp", str(drafts), "--ctx", "8192", "--temp", "0"] + (["--lookup", str(look)] if look else [])
+                _, e, info = ph.run(f"workload_{wname}_{i}_{name}", args, env={"WHITTLE_KV": KV_DEFAULT})
                 r = {"prompt": i, **tg_stats(e), "thermal": [info["thermal_start"], info["thermal_end"]]}
-                per[k].append(r)
-                log(f"workloads {wname} {i} mtp {k}: {r['tps']:.1f} tok/s over {r['n_gen']} "
+                per[name].append(r)
+                log(f"workloads {wname} {i} {name}: {r['tps']:.1f} tok/s over {r['n_gen']} "
                     f"(thermal {info['thermal_start']} -> {info['thermal_end']})")
         for k, runs in per.items():
             n = sum(r["n_gen"] for r in runs)
             s = sum(r["n_gen"] / r["tps"] for r in runs)
             d, acc = sum(r["drafts"] for r in runs), sum(r["accepted"] for r in runs)
-            res.setdefault(f"mtp{k}", {})[wname] = {"prompts": len(runs), "tokens": n, "decode_s": s, "tps": n / s,
+            res.setdefault(k, {})[wname] = {"prompts": len(runs), "tokens": n, "decode_s": s, "tps": n / s,
                                                     "drafts": d, "accepted": acc, "kv": KV_DEFAULT, "runs": runs}
-            log(f"workloads {wname} mtp {k}: {n / s:.1f} tok/s pooled" + (f", {acc} of {d} drafts accepted" if d else ""))
+            log(f"workloads {wname} {k}: {n / s:.1f} tok/s pooled" + (f", {acc} of {d} drafts accepted" if d else ""))
     return res
 
 
@@ -847,7 +868,8 @@ def summary(res):
     if w:
         sets = list(dict.fromkeys(s for a in w.values() for s in a))
         L += [f"## Prompt sets (thinking off, greedy, {db.WORKLOAD_TOKENS} tokens; pooled decode tok/s, drafts accepted)", "",
-              "| MTP | " + " | ".join(f"{db.WORKLOAD_NAME[s]} ({len(db.WORKLOADS[s])})" for s in sets) + " |",
+              "| Arm | " + " | ".join(f"{db.WORKLOAD_NAME[s]} ({next(a[s]['prompts'] for a in w.values() if s in a)})"
+                                    for s in sets) + " |",
               "|---|" + "---|" * len(sets)]
         for k, a in w.items():
             cells = []
@@ -856,7 +878,7 @@ def summary(res):
                 hot = "*" if x and any(mark(r["thermal"]) for r in x["runs"]) else ""
                 cells.append(f"{x['tps']:.1f}{hot}" + (f" ({x['accepted'] / x['drafts']:.0%})" if x["drafts"] else "")
                              if x else "-")
-            L.append(f"| {k[3:]} | " + " | ".join(cells) + " |")
+            L.append(f"| {k} | " + " | ".join(cells) + " |")
         L.append("")
     pr = res.get("profile")
     if pr:
@@ -929,6 +951,10 @@ def main():
     ap.add_argument("--full", action="store_true", help="bench: decode at 16k and 32k too")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
     ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
+    ap.add_argument("--workload-arms", default="mtp0,mtp1,mtp2",
+                    help="workloads: comma list of mtpK or mtpK+lookupM (MTP drafts, prompt lookup's min match)")
+    ap.add_argument("--everyday-per-category", type=int, default=0,
+                    help="workloads: the first N everyday prompts of each category (3: the 24-prompt set); 0 all")
     ap.add_argument("--workload-sets", default="copy_heavy,everyday",
                     help=f"workloads: comma list of {','.join(db.WORKLOADS)}")
     ap.add_argument("--greedy-only", action="store_true", help="gen with the greedy sampler only (a third of the time)")
@@ -1019,7 +1045,8 @@ def main():
         save()
     if "workloads" in only:
         res.setdefault("workloads", {})
-        for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w]).items():
+        for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w], parse_arms(a.workload_arms),
+                                 a.everyday_per_category).items():
             res["workloads"].setdefault(k, {}).update(sets)
         save()
     if "profile" in only:
