@@ -772,9 +772,15 @@ def main(families=("whittle",), prog=None):
                          "1 gives 8 prompts, for energy on slow models")
     ap.add_argument("--set-prompts", type=int, default=0, metavar="N",
                     help="workloads: the first N copy-heavy and coding-agent prompts (default all: 12 and 22)")
+    ap.add_argument("--energy-sets", action="store_true",
+                    help="workloads: the energy subset, 8 coding prompts (4 copy-heavy, 4 coding-agent) and 8 everyday "
+                         "ones (one per category): drafting's gains differ by kind of text, so coding and everyday are "
+                         "balanced and reported apart, and pooled as coding; quote everyday chat first")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
+    if a.energy_sets:
+        a.everyday_per_category, a.set_prompts = a.everyday_per_category or 1, a.set_prompts or 4
     if a.everyday_per_category or a.set_prompts:
         subset_workloads(a.everyday_per_category, a.set_prompts)
     if a.smoke:
@@ -1064,7 +1070,7 @@ def summary(res):
         L.append("")
     w = res.get("workloads") or {}
     if w:
-        names = list(WORKLOAD_NAME)
+        names = [n for n in WORKLOAD_NAME if n in WORKLOADS]
         L += [f"## Prompt sets (thinking off, greedy, {WORKLOAD_TOKENS} tokens; pooled decode tok/s, drafts accepted)", "",
               "| Arm | " + " | ".join(f"{WORKLOAD_NAME[n]} ({len(WORKLOADS[n])})" for n in names) + " |",
               "|---|" + "---|" * len(names)]
@@ -1083,6 +1089,10 @@ def summary(res):
             L += ["Energy on the prompt sets: CPU + GPU J per generated token over each whole set, prompts included "
                   "(net of idle in brackets); with DRAM after the slash.", "",
                   "| Arm | " + " | ".join(WORKLOAD_NAME[n] for n in names) + " |", "|---|" + "---|" * len(names)]
+            pool = all(n in names for n in ("copy_heavy", "agentic"))
+            if pool:
+                L[-2] = L[-2] + " coding, pooled |"
+                L[-1] = L[-1] + "---|"
             for name, a in w.items():
                 if a.get("skipped"):
                     continue
@@ -1091,6 +1101,10 @@ def summary(res):
                     x = (a.get("sets") or {}).get(n) or {}
                     cells.append(f"{x['j_cpu_gpu']:.3f} ({x.get('j_cpu_gpu_net', float('nan')):.3f}) / {x['j_dram']:.3f}"
                                  if "j_cpu_gpu" in x else "-")
+                if pool:  # copy-heavy and coding-agent together: energy over tokens
+                    xs = [(a.get("sets") or {}).get(n) or {} for n in ("copy_heavy", "agentic")]
+                    cells.append(f"{sum(x['j_cpu_gpu'] * x['tokens'] for x in xs) / sum(x['tokens'] for x in xs):.3f}"
+                                 if all("j_cpu_gpu" in x for x in xs) else "-")
                 L.append(f"| {name} | " + " | ".join(cells) + " |")
             L.append("")
     q = res.get("request") or {}

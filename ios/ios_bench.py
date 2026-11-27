@@ -41,8 +41,8 @@ Steps (--only picks a subset):
   Profiler recording of the whole phone (display included) around the job; with --gguf, llama-bench's too.
 - workload_energy (opt-in, with --battery-wh, phone unplugged): whole-phone J per generated token on real
   prompts, for each --workload-arms arm (and on the dense-trit file with --dense): one Power Profiler
-  recording per arm around every prompt of --workload-sets (--everyday-per-category and --set-prompts make
-  the set small: 1 and 4 give 16 prompts), each prompt's window from its prefill's start to its last token
+  recording per arm around every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
+  coding-agent, against 8 everyday ones; --workload-sets, --everyday-per-category and --set-prompts change it), each prompt's window from its prefill's start to its last token
   (tg_cli's own times before the job's end), prompts included; the energy behind drafting's speed-up, on
   text the model would really see.
 - memory (with --vision): the app's memory against iOS's limit with the language model alone and with the
@@ -303,6 +303,31 @@ def settle(dev, pause):
     return st
 
 
+class Cooling:
+    """When to wait for nominal (settle) before a job of the prompt sets. "every": before each job, the
+    timed steps' rule. "adaptive:N": only after a job that ended above nominal, and after N jobs in a row
+    without a wait, since a phone can slow a few percent while iOS still reports nominal; every job's
+    thermal state and rate stay in the results, so drift shows. Adaptive is opt-in for the speed step until
+    an A/B against "every" agrees within 2%."""
+
+    def __init__(self, policy):
+        m = re.fullmatch(r"every|adaptive(?::(\d+))?", policy)
+        if not m:
+            raise ValueError(f"--settle-policy: {policy!r} is every or adaptive[:N]")
+        self.policy, self.every = policy, policy == "every"
+        self.n = int(m.group(1) or 4) if not self.every else 0
+        self.since, self.warm = None, False
+
+    def before(self, dev, pause):
+        if self.every or self.since is None or self.warm or self.since >= self.n:
+            settle(dev, pause)
+            self.since, self.warm = 0, False
+
+    def after(self, info):
+        self.since = (self.since or 0) + 1
+        self.warm = info["thermal_end"] != "nominal"
+
+
 def mark(thermal):
     """'*' if a measurement did not start at nominal (thermal is [start, end])."""
     return "" if thermal and thermal[0] == "nominal" else "*"
@@ -497,20 +522,24 @@ def workload_prompts(wname, per_category, set_prompts=0):
     return db.WORKLOADS[wname][:set_prompts] if set_prompts and wname != "everyday" else db.WORKLOADS[wname]
 
 
-def workloads(ph, sets, arms=None, per_category=0, set_prompts=0):
+def workloads(ph, sets, arms=None, per_category=0, set_prompts=0, policy="every", lookup_sets=None):
     """Each prompt of each set under each arm (MTP drafts, optionally with prompt lookup), the arms rotated
     prompt by prompt so drift lands on each alike; pooled per set and arm."""
     arms = arms or parse_arms("mtp0,mtp1,mtp2")
     res = {}
+    cool = Cooling(policy)
     for wname in sets:
         prompts = workload_prompts(wname, per_category, set_prompts)
-        per = {name: [] for name, _, _ in arms}
+        set_arms = [x for x in arms if not x[2] or lookup_sets is None or wname in lookup_sets]
+        per = {name: [] for name, _, _ in set_arms}
         for i, prompt in enumerate(prompts):
-            order = arms if i % 2 == 0 else arms[::-1]
+            order = set_arms if i % 2 == 0 else set_arms[::-1]
             for k, (name, drafts, look) in enumerate(order):
                 args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
                         "--mtp", str(drafts), "--ctx", "8192", "--temp", "0"] + (["--lookup", str(look)] if look else [])
-                _, e, info = ph.run(f"workload_{wname}_{i}_{name}", args, env={"WHITTLE_KV": KV_DEFAULT})
+                cool.before(ph.dev, ph.pause)
+                _, e, info = ph.run(f"workload_{wname}_{i}_{name}", args, env={"WHITTLE_KV": KV_DEFAULT}, timed=False)
+                cool.after(info)
                 r = {"prompt": i, **tg_stats(e), "thermal": [info["thermal_start"], info["thermal_end"]]}
                 per[name].append(r)
                 log(f"workloads {wname} {i} {name}: {r['tps']:.1f} tok/s over {r['n_gen']} "
@@ -520,7 +549,8 @@ def workloads(ph, sets, arms=None, per_category=0, set_prompts=0):
             s = sum(r["n_gen"] / r["tps"] for r in runs)
             d, acc = sum(r["drafts"] for r in runs), sum(r["accepted"] for r in runs)
             res.setdefault(k, {})[wname] = {"prompts": len(runs), "tokens": n, "decode_s": s, "tps": n / s,
-                                                    "drafts": d, "accepted": acc, "kv": KV_DEFAULT, "runs": runs}
+                                                    "drafts": d, "accepted": acc, "kv": KV_DEFAULT, "runs": runs,
+                                                    "settle_policy": policy}
             log(f"workloads {wname} {k}: {n / s:.1f} tok/s pooled" + (f", {acc} of {d} drafts accepted" if d else ""))
     return res
 
@@ -737,9 +767,12 @@ class Recorder:
         return saved
 
 
-def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dense=False):
+def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dense=False, policy="adaptive:4",
+                    lookup_sets=None):
     """Whole-phone J per generated token on real prompts: for each arm (and each on the dense-trit file with
-    dense), one Power Profiler recording around every prompt of the sets, run back to back. A prompt's energy
+    dense), one Power Profiler recording around every prompt of the sets, run back to back while the phone
+    stays at nominal; after a prompt that ends above it (drafting heats the phone within a few prompts, plain
+    decoding does not), the next waits for nominal, outside every prompt's window, so each starts cool. A prompt's energy
     is the phone's mean power over its window, from its prefill's start to its last token (its ttft plus its
     decode seconds before the job's end), times that window; a set's is the sum over its prompts divided by
     the tokens they generated, so prompts' prefill is included and the app's launches between jobs are not."""
@@ -764,12 +797,18 @@ def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dens
             runs, failed = [], None
             try:
                 ph.model = model
+                cool = Cooling(policy)
+                cool.since = 0  # settled just before the recording
                 for wname in sets:
+                    if look and lookup_sets is not None and wname not in lookup_sets:
+                        continue
                     for i, prompt in enumerate(workload_prompts(wname, per_category, set_prompts)):
+                        cool.before(ph.dev, ph.pause)  # any wait falls outside every prompt's window
                         args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
                                 "--mtp", str(drafts), "--ctx", "8192", "--temp", "0"] + (["--lookup", str(look)] if look else [])
                         _, e, info = ph.run(f"wenergy_{arm}_{wname}_{i}", args, env={"WHITTLE_KV": KV_DEFAULT}, timed=False)
                         st = tg_stats(e)
+                        cool.after(info)
                         runs.append({"set": wname, "prompt": i, **st, "time_end": info["time_end"],
                                      "thermal": [info["thermal_start"], info["thermal_end"]],
                                      "battery": [info["battery_start"], info["battery_end"]]})
@@ -793,8 +832,11 @@ def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dens
                                     "thermal": [runs[0]["thermal"][0], runs[-1]["thermal"][1]], "sets": {}}
             if any(x["state"] != "unplugged" for r in runs for x in r["battery"]):
                 a["missing"] = "on external power (iOS reports no battery drain then): unplug the phone"
+            a["settle_policy"] = policy
             for wname in sets:
                 rs = [r for r in runs if r["set"] == wname]
+                if not rs:
+                    continue
                 pct_s = sec = 0.0
                 for r in rs:
                     b = r["time_end"]
@@ -826,16 +868,20 @@ def workload_energy_table(we):
     L = [f"## Energy on the prompt sets (whole phone, display on; {we['method']}; battery {we.get('battery_wh')} Wh)", "",
          f"Each set's prompts ({', '.join(f'{n} {k}' for k, n in we['sets'].items())}) through the chat template, "
          f"thinking off, greedy, {we['tokens']} tokens; J per generated token over each prompt's prefill and decode.", "",
-         "| Arm | " + " | ".join(f"{w} tok/s | {w} J/token" for w in names) + " | Thermal |",
-         "|---|" + "---|---|" * len(names) + "---|"]
+         "| Arm | " + " | ".join(f"{w} tok/s | {w} J/token" for w in names) + " | coding J/token, pooled | Thermal |",
+         "|---|" + "---|---|" * len(names) + "---|---|"]
     for arm, a in we["arms"].items():
         if "missing" in a and not a.get("sets"):
-            L.append(f"| {arm} | missing: {a['missing']} |" + " |" * (2 * len(names)))
+            L.append(f"| {arm} | missing: {a['missing']} |" + " |" * (2 * len(names) + 1))
             continue
         cells = []
         for w in names:
             x = a["sets"].get(w) or {}
             cells += [f"{x['tps']:.1f}" if x else "-", f"{x['J_per_token']:.3f}" if "J_per_token" in x else "-"]
+        xs = [a["sets"].get(w) or {} for w in ("copy_heavy", "agentic")]
+        if all("J_per_token" in x for x in xs):  # coding, pooled: copy-heavy and coding-agent, energy over tokens
+            a["coding_J_per_token"] = sum(x["J_per_token"] * x["tokens"] for x in xs) / sum(x["tokens"] for x in xs)
+        cells.append(f"{a['coding_J_per_token']:.3f}" if "coding_J_per_token" in a else "-")
         L.append(f"| {arm} | " + " | ".join(cells) + f" | {' → '.join(a['thermal'])} |")
     return "\n".join(L + [""])
 
@@ -1123,9 +1169,15 @@ def main():
                     help="workloads: comma list of mtpK or mtpK+lookupM (MTP drafts, prompt lookup's min match)")
     ap.add_argument("--everyday-per-category", type=int, default=0,
                     help="workloads: the first N everyday prompts of each category (3: the 24-prompt set); 0 all")
+    ap.add_argument("--settle-policy", help="workloads and workload_energy: every (wait for nominal before each job; "
+                                            "the workloads default) or adaptive[:N] (only after a job that ends above "
+                                            "nominal, and after N in a row; workload_energy's default, adaptive:4)")
+    ap.add_argument("--lookup-sets", default="copy_heavy,agentic",
+                    help="workloads and workload_energy: the sets the +lookup arms run on (lookup drafts from the "
+                         "context, so it pays where answers copy it; 'all' for every set)")
     ap.add_argument("--set-prompts", type=int, default=0,
                     help="workloads and workload_energy: the first N copy-heavy and coding-agent prompts; 0 all")
-    ap.add_argument("--workload-sets", default="copy_heavy,everyday",
+    ap.add_argument("--workload-sets", default=None,
                     help=f"workloads: comma list of {','.join(db.WORKLOADS)}")
     ap.add_argument("--greedy-only", action="store_true", help="gen with the greedy sampler only (a third of the time)")
     ap.add_argument("--env", default="", help="WHITTLE_* variables for every job, ';'-separated, e.g. WHITTLE_TG_MM=0;WHITTLE_KV=q8")
@@ -1143,6 +1195,11 @@ def main():
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
+    a.workload_sets_given = a.workload_sets is not None
+    a.workload_sets = a.workload_sets or "copy_heavy,everyday"  # the speed step's default
+    lookup_sets = None if a.lookup_sets == "all" else set(filter(None, a.lookup_sets.split(",")))
+    if a.settle_policy:
+        Cooling(a.settle_policy)  # a bad policy fails here, before any step runs
     bad = [w for w in a.workload_sets.split(",") if w and w not in db.WORKLOADS]
     if bad:  # before any step runs, not after the earlier ones are done
         ap.error(f"--workload-sets: unknown {','.join(bad)} (known: {','.join(db.WORKLOADS)})")
@@ -1216,7 +1273,7 @@ def main():
     if "workloads" in only:
         res.setdefault("workloads", {})
         for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w], parse_arms(a.workload_arms),
-                                 a.everyday_per_category, a.set_prompts).items():
+                                 a.everyday_per_category, a.set_prompts, a.settle_policy or "every", lookup_sets).items():
             res["workloads"].setdefault(k, {}).update(sets)
         save()
     if "profile" in only:
@@ -1250,9 +1307,16 @@ def main():
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"workload_energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports "
                      "no battery drain then, so unplug it first")
-        res["workload_energy"] = workload_energy(ph, out, a.battery_wh, [w for w in a.workload_sets.split(",") if w],
-                                                 parse_arms(a.workload_arms), a.everyday_per_category, a.set_prompts,
-                                                 dense=bool(a.dense))
+        # energy's own defaults: 8 coding prompts (4 copy-heavy, 4 coding-agent) against 8 everyday ones, since
+        # drafting's gains differ by kind of text (everyday chat is the headline), unless the flags say otherwise
+        e_sets = a.workload_sets if a.workload_sets_given else "copy_heavy,everyday,agentic"
+        we = workload_energy(ph, out, a.battery_wh, [w for w in e_sets.split(",") if w],
+                             parse_arms(a.workload_arms), a.everyday_per_category or 1, a.set_prompts or 4, dense=bool(a.dense),
+                             policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets)
+        old = res.get("workload_energy") or {}
+        if old and old.get("sets") == we["sets"]:  # a later run of other arms on the same sets joins the earlier ones
+            we["arms"] = {**old.get("arms", {}), **we["arms"]}
+        res["workload_energy"] = we
         missing += sum("missing" in x for x in res["workload_energy"]["arms"].values())
         save()
     if "memory" in only:
