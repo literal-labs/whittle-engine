@@ -574,19 +574,34 @@ def load_workloads():
 
 
 WORKLOADS = load_workloads()
+
+
+def subset_workloads(per_category=0, set_prompts=0):
+    """A smaller prompt set, for energy on slow models and phones: the first per_category everyday prompts of
+    each of its 8 categories, and the first set_prompts of the copy-heavy and coding-agent sets (0: all)."""
+    w = json.loads((HERE / "workloads.json").read_text())
+    every = [p for v in w["everyday"].values() for p in (v[:per_category] if per_category else v)]
+    cut = (lambda x: x[:set_prompts]) if set_prompts else (lambda x: x)
+    WORKLOADS.update({"copy_heavy": cut(w["copy_heavy"]), "everyday": every, "agentic": cut(w["agentic"])})
 WORKLOAD_NAME = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
 WORKLOAD_TOKENS = 256
 
 
 def workloads(arms, out, power, budget):
     """Each arm on every prompt of each set: chat template, thinking off, greedy, WORKLOAD_TOKENS with end of
-    sequence ignored. A set's rate is its pooled tokens over its pooled decode seconds (the server's timings)."""
+    sequence ignored. A set's rate is its pooled tokens over its pooled decode seconds (the server's timings).
+    A set's energy is macmon's CPU + GPU power (and with DRAM) over the whole set, from its first request to
+    its last reply, prompts' prefill included, divided by the tokens generated: J per generated token on real
+    prompts, each total and net of the idle draw measured before the arm."""
     res = {}
     for name, fam, path, cmd, k, engine, look in arms:
         skip, base, busy = ready("workloads", name, path, power, budget)
         if skip:
             res[name] = {"family": fam, "skipped": skip}
             continue
+        t_idle = time.time()
+        time.sleep(bs.IDLE_S)
+        idle_cg, idle_all = window_w(power, t_idle, time.time()) if power else (None, None)
         with Server(cmd, out, name) as s:
             def ask(prompt, n):
                 # the chat template applied by the server (thinking off), then a plain completion of that text: the
@@ -600,6 +615,7 @@ def workloads(arms, out, power, budget):
             sets = {}
             for wname, prompts in WORKLOADS.items():
                 per = []
+                t0 = time.time()
                 for i, prompt in enumerate(prompts):
                     t = ask(prompt, WORKLOAD_TOKENS)["timings"]
                     per.append({"prompt": i, "prompt_n": t.get("prompt_n"), "n": t["predicted_n"],
@@ -609,16 +625,25 @@ def workloads(arms, out, power, budget):
                 n, ms = sum(p["n"] for p in per), sum(p["ms"] for p in per)
                 timed = n - sum(1 for p in per if p["n"] > 0)
                 d, acc = sum(p["drafts"] for p in per), sum(p["accepted"] for p in per)
+                t1 = time.time()
                 sets[wname] = {"prompts": len(per), "tokens": n, "decode_s": ms / 1e3, "tps": timed / (ms / 1e3),
-                               "drafts": d, "accepted": acc, "per_prompt": per}
+                               "drafts": d, "accepted": acc, "per_prompt": per, "wall_s": t1 - t0}
+                cg, al = window_w(power, t0, t1) if power else (None, None)
+                if cg is not None and n:
+                    e = sets[wname]
+                    e.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
+                    if idle_cg is not None:
+                        e.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
                 short = [p["prompt"] for p in per if p["n"] != WORKLOAD_TOKENS]
                 if short:
                     sets[wname]["short"] = short
                 log(f"workloads {name} {wname}: {timed / (ms / 1e3):.1f} tok/s over {len(per)} prompts"
                     + (f", {acc} of {d} drafts accepted" if d else "")
+                    + (f", CPU+GPU {sets[wname]['j_cpu_gpu']:.3f} J/token" if "j_cpu_gpu" in sets[wname] else "")
                     + (f"; {len(short)} replies under {WORKLOAD_TOKENS} tokens" if short else ""))
         res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
-                     "idle": base, "busy": busy, "sets": sets}
+                     "idle": base, "busy": busy, "sets": sets, "idle_cpu_gpu_w": idle_cg, "idle_with_dram_w": idle_all,
+                     "set_sizes": {k2: len(v) for k2, v in WORKLOADS.items()}}
     return res
 
 
@@ -742,9 +767,16 @@ def main(families=("whittle",), prog=None):
     if "whittle" in families:
         ap.add_argument("--dense", help="the dense-trit file (default: whittle-9b-dense.whittlebin beside --model, if there)")
         ap.add_argument("--no-dense", action="store_true", help="skip the dense-trit file even if it is there")
+    ap.add_argument("--everyday-per-category", type=int, default=0, metavar="K",
+                    help="workloads: the first K everyday prompts of each of its 8 categories (default all 8: 64); "
+                         "1 gives 8 prompts, for energy on slow models")
+    ap.add_argument("--set-prompts", type=int, default=0, metavar="N",
+                    help="workloads: the first N copy-heavy and coding-agent prompts (default all: 12 and 22)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
+    if a.everyday_per_category or a.set_prompts:
+        subset_workloads(a.everyday_per_category, a.set_prompts)
     if a.smoke:
         global PROMPTS, SAMPLERS, N_SERVED, WORKLOAD_TOKENS, REQUEST_TOKENS, REQUEST_REPS
         PROMPTS, SAMPLERS, N_SERVED = PROMPTS[:1], SAMPLERS[:1], 64
@@ -1047,6 +1079,20 @@ def summary(res):
                              if x else "-")
             L.append(f"| {name}{' (BUSY: re-run)' if a.get('busy') else ''} | " + " | ".join(cells) + " |")
         L.append("")
+        if any("j_cpu_gpu" in x for a in w.values() for x in (a.get("sets") or {}).values()):
+            L += ["Energy on the prompt sets: CPU + GPU J per generated token over each whole set, prompts included "
+                  "(net of idle in brackets); with DRAM after the slash.", "",
+                  "| Arm | " + " | ".join(WORKLOAD_NAME[n] for n in names) + " |", "|---|" + "---|" * len(names)]
+            for name, a in w.items():
+                if a.get("skipped"):
+                    continue
+                cells = []
+                for n in names:
+                    x = (a.get("sets") or {}).get(n) or {}
+                    cells.append(f"{x['j_cpu_gpu']:.3f} ({x.get('j_cpu_gpu_net', float('nan')):.3f}) / {x['j_dram']:.3f}"
+                                 if "j_cpu_gpu" in x else "-")
+                L.append(f"| {name} | " + " | ".join(cells) + " |")
+            L.append("")
     q = res.get("request") or {}
     if q:
         L += [f"## One request's energy ({REQUEST_PROMPT_TOKENS}-token prompt, {REQUEST_TOKENS} generated, warm; "
