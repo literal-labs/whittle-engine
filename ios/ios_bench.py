@@ -675,9 +675,14 @@ def energy(ph, out, wh, tokens, gguf=False, dense=False):
     for side, args, env in jobs:
         settle(ph.dev, ph.pause)
         trace = out / "energy" / f"{side}_{datetime.datetime.now():%H%M%S}.trace"
-        rec = subprocess.Popen(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
-                                "--all-processes", "--time-limit", "30m", "--output", str(trace)],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
+                        "--all-processes", "--time-limit", "30m", "--output", str(trace)])
+        if not rec.started:
+            rec.stop(timeout=30)
+            res[side] = {"missing": f"Instruments did not start recording: {recorder_error(rec)}", "tps": 0.0,
+                         "thermal": ["?", "?"]}
+            log(f"energy {side}: {res[side]['missing']}")
+            continue
         time.sleep(POWER_LEAD_S)
         failed = None
         try:
@@ -688,8 +693,9 @@ def energy(ph, out, wh, tokens, gguf=False, dense=False):
             failed = str(ex).splitlines()[0][:300]
         finally:
             ph.model = "@model"
-            rec.send_signal(signal.SIGINT)  # xctrace stops and saves on ^C
-            rec.communicate(timeout=600)
+            saved = rec.stop()  # ^C: xctrace stops and saves
+        if not failed and (not saved or "disconnected" in rec.log.lower()):
+            failed = f"the power recording failed: {recorder_error(rec)}"
         if failed:
             res[side] = {"missing": f"the job failed: {failed}", "tps": 0.0, "thermal": ["?", "?"]}
             log(f"energy {side}: {res[side]['missing']}")
@@ -699,7 +705,13 @@ def energy(ph, out, wh, tokens, gguf=False, dense=False):
         else:
             r = json.loads(o.strip().splitlines()[-1])
             sec = r["n_gen"] / r["avg_ts"]
-        smp = power_samples(trace)
+        try:
+            smp = power_samples(trace)
+        except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
+            res[side] = {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]}): {recorder_error(rec)}",
+                         "tps": tokens / sec, "thermal": [info["thermal_start"], info["thermal_end"]]}
+            log(f"energy {side}: {res[side]['missing']}")
+            continue
         a, b = info["time_end"] - sec, info["time_end"]
         pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
         e = {"seconds": sec, "tps": tokens / sec, "pct_per_hr": pct, "idle_pct_per_hr": idle,
@@ -767,6 +779,38 @@ class Recorder:
         return saved
 
 
+def recorder_error(rec):
+    """xctrace's own words about a failed recording (e.g. "Device disconnected"), for the missing note."""
+    lines = [l.strip() for l in rec.log.splitlines() if l.strip()]
+    bad = [l for l in lines if any(w in l.lower() for w in ("disconnect", "error", "fail", "unable", "malformed"))]
+    return (bad or lines or ["no output"])[-1][:200]
+
+
+def power_preflight(ph, out):
+    """A 15 s Power Profiler recording before an energy step: over Wi-Fi the phone can drop out of Instruments
+    (every recording then ends in seconds with "Device disconnected") while devicectl still reaches it. Exits
+    with what to do rather than run a whole step for nothing."""
+    trace = out / "energy" / f"preflight_{datetime.datetime.now():%H%M%S}.trace"
+    (out / "energy").mkdir(exist_ok=True)
+    rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
+                    "--all-processes", "--time-limit", "15s", "--output", str(trace)], timeout=120)
+    ok = rec.started and rec._wait("Output file saved", 120)
+    rec.stop(timeout=30)
+    n = 0
+    if ok and "disconnected" not in rec.log.lower():
+        try:
+            n = len(power_samples(trace))
+        except (subprocess.CalledProcessError, AttributeError, ET.ParseError):
+            n = 0
+    if n < 5:
+        sys.exit(f"energy: Instruments cannot record the phone's power ({recorder_error(rec)}; {n} samples in 15 s). "
+                 "Over Wi-Fi: open Xcode > Window > Devices and Simulators with the phone selected and leave it open, "
+                 "check that `xcrun xctrace list devices` lists the phone by name, keep it unlocked with the screen on "
+                 "and on the Mac's network (no VPN); then run the energy step again. A cable will not do: iOS reports "
+                 "no battery drain while charging.")
+    log(f"energy preflight: {n} power samples in 15 s")
+
+
 def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dense=False, policy="adaptive:4",
                     lookup_sets=None):
     """Whole-phone J per generated token on real prompts: for each arm (and each on the dense-trit file with
@@ -818,13 +862,18 @@ def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dens
             finally:
                 ph.model = "@model"
                 saved = rec.stop()
-            if not failed and not saved:
-                failed = f"Instruments did not save the trace: {rec.log.strip().splitlines()[-1:] or ''}"
+            if not failed and (not saved or "disconnected" in rec.log.lower()):
+                failed = f"the power recording failed: {recorder_error(rec)}"
             if failed:
                 res["arms"][arm] = {"missing": f"a job failed: {failed}"}
                 log(f"workload energy {arm}: {failed}")
                 continue
-            smp = power_samples(trace)
+            try:
+                smp = power_samples(trace)
+            except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
+                res["arms"][arm] = {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]})"}
+                log(f"workload energy {arm}: {res['arms'][arm]['missing']}")
+                continue
             t_first = min(r["time_end"] - r["ttft_s"] - r["n_gen"] / r["tps"] for r in runs)
             idle = mean_over(smp, smp[0][0] if smp else 0, t_first - 1)
             a = res["arms"][arm] = {"drafts": drafts, "lookup": look, "file": "dense" if pre else "model",
@@ -1299,6 +1348,7 @@ def main():
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
                      "battery drain then, so unplug it first")
+        power_preflight(ph, out)
         res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf), dense=bool(a.dense))
         res.pop("energy_skipped", None)
         missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama", "dense") if k in res["energy"])
@@ -1307,6 +1357,7 @@ def main():
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"workload_energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports "
                      "no battery drain then, so unplug it first")
+        power_preflight(ph, out)
         # energy's own defaults: 8 coding prompts (4 copy-heavy, 4 coding-agent) against 8 everyday ones, since
         # drafting's gains differ by kind of text (everyday chat is the headline), unless the flags say otherwise
         e_sets = a.workload_sets if a.workload_sets_given else "copy_heavy,everyday,agentic"
