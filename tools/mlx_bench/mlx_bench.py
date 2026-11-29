@@ -85,6 +85,23 @@ def swift_versions():
             f"mlx-swift {sw.get('version') or sw.get('revision', '?')[:12]}")
 
 
+# The tensors mlx-lm's loaders drop for a text model: a vision-language pack (Ternary Bonsai 2's MLX release, say)
+# carries its vision tower in the same safetensors, which mlx-lm's sanitize() skips.
+UNLOADED = ("vision_tower.", "model.visual.", "visual.")
+
+
+def loaded_bytes(model):
+    """Bytes of the tensors mlx-lm loads from the folder's safetensors: the file size less any vision tower it skips,
+    so a process's peak "beyond the weights" is measured from what it holds, not from what the files hold."""
+    n = 0
+    for f in sorted(model.glob("*.safetensors")):
+        with open(f, "rb") as fh:
+            h = json.loads(fh.read(int.from_bytes(fh.read(8), "little")))
+        h.pop("__metadata__", None)
+        n += sum(v["data_offsets"][1] - v["data_offsets"][0] for k, v in h.items() if not k.startswith(UNLOADED))
+    return n
+
+
 # ------------------------------------------------------------------ one measurement, in its own process
 
 
@@ -404,7 +421,7 @@ def main():
     res = {"machine": m, "engine": dbm.engine_rev(REPO), "mlx": mlx_ver, "runtime": a.runtime,
            "date": str(datetime.date.today()),
            "smoke": a.smoke, "runs": [{"power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}],
-           "model_id": a.model_id, "model": {"file": model.name, "precision": precision(model), "bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
+           "model_id": a.model_id, "model": {"file": model.name, "precision": precision(model), "bytes": loaded_bytes(model), "file_bytes": sum(f.stat().st_size for f in model.glob("*.safetensors")),
                      "sha256": dbm.sha256(weights)}}
     path = out / "mlx_bench.json"
 

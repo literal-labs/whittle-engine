@@ -593,8 +593,11 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         for ctx, x, how in mem:
             mb = {"device": dev, "context": ctx + suf, "model": model_id, "engine": engine, "at": at, "by": by}
             rows["memory"].append({**mb, "part": "file", "value": mod["bytes"] / 1e9,
-                                   "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes, loaded by "
-                                             f"{'mlx-swift-lm' if swift else 'mlx-lm'}, {where}"})
+                                   "source": f"{mod['file']}/*.safetensors, {mod['bytes']:,} bytes loaded by "
+                                             f"{'mlx-swift-lm' if swift else 'mlx-lm'}"
+                                             + (f" (the files hold {mod['file_bytes']:,}: the vision tower is not loaded)"
+                                                if mod.get("file_bytes", mod["bytes"]) != mod["bytes"] else "")
+                                             + f", {where}"})
             if x.get("peak_bytes"):
                 # beyond the weights, as the engine's and llama.cpp's process rows are beyond the mapped file:
                 # mlx-lm loads the weights into the footprint, so the file row already counts them
