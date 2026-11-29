@@ -148,8 +148,18 @@ else:
         return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else None
 
 
+def median_or_none(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
 def energy(r, base_w):
+    """CPU + GPU (+ ANE) joules over the request. macmon stamps each sample at the end of its 200 ms interval, so a
+    request shorter than that (an image prefill on a fast GPU takes about 140 ms) can hold no sample: then the
+    first sample after it, whose interval covers the request, stands for it."""
     w = [x[1] for x in power.window(r["t0"], r["t1"])]
+    if not w:
+        w = [x[1] for x in power.window(r["t1"], r["t1"] + 0.25)][:1]
     if not w:
         return None, None
     s = r["t1"] - r["t0"]
@@ -180,11 +190,11 @@ try:
             "sd_ttft_ms": statistics.stdev(x["wall_ms"] for x in runs),
             "image_cost_ms": statistics.median(x["wall_ms"] for x in runs) - res["text_only"]["median_wall_ms"],
             "median_encode_ms": statistics.median(enc) if enc else None,
-            "median_gross_j": statistics.median(x["gross_j"] for x in runs if x["gross_j"] is not None),
-            "median_net_j": statistics.median(x["net_j"] for x in runs if x["net_j"] is not None)}
+            "median_gross_j": median_or_none(x["gross_j"] for x in runs),
+            "median_net_j": median_or_none(x["net_j"] for x in runs)}
         b = res["by_size"][sz]
         print(name, sz, "ttft", round(b["median_ttft_ms"], 1), "ms, image cost", round(b["image_cost_ms"], 1),
-              "ms, encode", b["median_encode_ms"], "prompt_n", b["prompt_n"][0], "J", round(b["median_gross_j"], 2),
+              "ms, encode", b["median_encode_ms"], "prompt_n", b["prompt_n"][0], "J", None if b["median_gross_j"] is None else round(b["median_gross_j"], 2),
               flush=True)
     bs.cool()
     dec = [ask(image(896, next(seed)), 128) for _ in range(3)]
