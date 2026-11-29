@@ -1682,7 +1682,8 @@ typedef struct {
 } wm_ctx;
 
 /* tg_gemv's shape: rows per simdgroup x consecutive 32-input chunks per lane per step, for one
- * activation row (decode, the drafter's heads) and for several (a verify). The M5's: 1 x 4 and 2 x 1.
+ * activation row (decode, the drafter's heads) and for several (a verify). 1 x 4 and 2 x 1 by
+ * default; the M5 decodes with 2 x 4 and the M5 Max with 4 x 1 (wm_tg_shape).
  * WHITTLE_TG_GEMV=R1xCH1,RVxCHV overrides both (each 1-4) for sweeping a new GPU. Any shape
  * gives the same logits: the integer sums are exact in any order. */
 /* Seconds on the uptime clock, for WHITTLE_TG_TIMING. */
@@ -1694,14 +1695,33 @@ static inline double wm_now(void) {
 
 static void wm_tg_shape(wm_ctx *ctx) {
     ctx->tg_r1 = 1; ctx->tg_ch1 = 4; ctx->tg_rv = 2; ctx->tg_chv = 1;
+    /* Per-GPU one-row (decode) shape where a search over shapes found a better one: the same speed within about 1%
+     * for about 15% less CPU + GPU energy per token over a 1,024-token decode (macmon, mains, the
+     * release file). The several-row (verify) shape stays 2 x 1 everywhere: no other was better with
+     * drafting. GPUs not listed keep 1 x 4. */
+    NSString *gpu = ctx->device.name ?: @"";
+    if ([gpu isEqualToString:@"Apple M5 Max"]) {
+        ctx->tg_r1 = 4; ctx->tg_ch1 = 1;
+    } else if ([gpu isEqualToString:@"Apple M5"]) {
+        ctx->tg_r1 = 2; ctx->tg_ch1 = 4;
+    }
+    /* WHITTLE_TG_GEMV: unset or "auto" keeps the above; "speed" is 1 x 4 and 2 x 1 on every GPU (the
+     * fastest plain decode, about 1% faster on the M5 and M5 Max for about 15% more energy a token);
+     * R1xCH1,RVxCHV sets both shapes. */
     const char *e = getenv("WHITTLE_TG_GEMV");
+    if (e && (!strcmp(e, "auto") || !*e)) e = NULL;
+    if (e && !strcmp(e, "speed")) {
+        ctx->tg_r1 = 1; ctx->tg_ch1 = 4; ctx->tg_rv = 2; ctx->tg_chv = 1;
+        fprintf(stderr, "[whittle-metal] tg_gemv 1x4 one row, 2x1 several (WHITTLE_TG_GEMV=speed)\n");
+        return;
+    }
     int a, b, c, d;
     if (e && sscanf(e, "%dx%d,%dx%d", &a, &b, &c, &d) == 4 && a >= 1 && a <= 4 && b >= 1 && b <= 4 &&
         c >= 1 && c <= 4 && d >= 1 && d <= 4) {
         ctx->tg_r1 = a; ctx->tg_ch1 = b; ctx->tg_rv = c; ctx->tg_chv = d;
         fprintf(stderr, "[whittle-metal] tg_gemv %dx%d one row, %dx%d several (WHITTLE_TG_GEMV)\n", a, b, c, d);
     } else if (e) {
-        fprintf(stderr, "[whittle-metal] WHITTLE_TG_GEMV=%s ignored: want R1xCH1,RVxCHV, each 1-4\n", e);
+        fprintf(stderr, "[whittle-metal] WHITTLE_TG_GEMV=%s ignored: want auto, speed or R1xCH1,RVxCHV, each 1-4\n", e);
     }
 }
 
