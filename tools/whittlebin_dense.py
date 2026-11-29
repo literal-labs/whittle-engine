@@ -1,4 +1,4 @@
-"""Repack a .whittlebin's ternary linears from (P, N) bit masks to dense trits, losslessly.
+"""Repack a .whittlebin from WTG2_0 to WTG1_0: its ternary linears from (P, N) bit masks to dense trits, losslessly.
 
 Each linear's `<name>.pn` (uint32 (P, N) pairs, one pair per 32 inputs, 2 bits a weight) becomes
 `<name>.trits`: base 3, five trits a byte, 26 bytes for each group of 128 inputs (1.625 bits a
@@ -9,7 +9,7 @@ are copied unchanged. The ternary embedding (`token_embd.pn`) stays as masks.
 Every repacked group is unpacked again and compared with its masks before it is written. The header
 records the layout as `config.trit_pack = "base3x5"` and `version = 2`.
 
-    python tools/whittlebin_dense.py in.whittlebin out.whittlebin
+    python tools/whittlebin_dense.py whittle-9b-WTG2_0.whittlebin whittle-9b-WTG1_0.whittlebin
 """
 
 import argparse

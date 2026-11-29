@@ -19,8 +19,8 @@ Requests carry an empty system prompt (tg_server adds its own otherwise), thinki
   tools/vision_bench.py --name NAME [--out DIR] [--quick] mlx MODEL_DIR       (mlx-vlm, in process)
 
 e.g.
-  tools/vision_bench.py --name whittle server -- ./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin
-  tools/vision_bench.py --name whittle_wtg server -- llama-server -m whittle-9b-WTG.gguf \\
+  tools/vision_bench.py --name whittle server -- ./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin
+  tools/vision_bench.py --name whittle_wtg server -- llama-server -m whittle-9b-WTG2_0.gguf \\
       --mmproj mmproj-whittle-9b-bf16.gguf -ngl 99 -fa on -c 8192 -np 1 --no-webui --jinja
 
 Needs numpy and Pillow (and mlx-vlm for the mlx mode), and macmon for energy. Writes OUT/NAME.json (and
