@@ -68,11 +68,13 @@ if [ -n "$LLAMA" ]; then
     cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl; } > "$LOG" 2>&1 ||
     { tail -30 "$LOG"; echo "the iOS build of $LLAMA failed; the whole log is $LOG"; exit 1; }
   ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
-  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG.gguf, from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO) in $ROOT/models."
+  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG2_0.gguf, from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO) in $ROOT/models."
 fi
 
-W=$(ls "$ROOT"/models/whittle-9b.whittlebin 2>/dev/null || ls "$ROOT"/models/*.whittlebin 2>/dev/null | grep -v -e -dense -e vision | head -1 || true)
+# the WTG2_0 file (whittle-9b.whittlebin in downloads from before the formats were named), not WTG1_0 or vision
+W=$(ls "$ROOT"/models/whittle-9b-WTG2_0.whittlebin 2>/dev/null || ls "$ROOT"/models/whittle-9b.whittlebin 2>/dev/null ||
+    ls "$ROOT"/models/*.whittlebin 2>/dev/null | grep -v -i -e -dense -e wtg1_0 -e vision | head -1 || true)
 echo
-[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b.whittlebin, from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO) in $ROOT/models."; W="$ROOT/models/whittle-9b.whittlebin"; }
+[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b-WTG2_0.whittlebin, from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO) in $ROOT/models."; W="$ROOT/models/whittle-9b-WTG2_0.whittlebin"; }
 echo "Next, with the iPhone plugged in by cable, unlocked, and prepared as in the README:"
 echo "  python3 $HERE/iphone_bench.py --model $W"

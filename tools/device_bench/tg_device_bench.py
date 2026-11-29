@@ -3,7 +3,7 @@
 served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
 
   make tg                                                              # once
-  tools/device_bench/tg_device_bench.py --model whittle-9b.whittlebin # 40-55 min on an M5, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model whittle-9b-WTG2_0.whittlebin  # 40-55 min on an M5, on mains, Mac left alone
   tools/device_bench/tg_device_bench.py --model ... --only parity      # two minutes, battery is fine
   tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
@@ -33,7 +33,8 @@ What it runs, in order (--only picks a subset):
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
   macmon's DRAM power added, each total and net of the idle draw measured before the arm. MTP off and
   2 drafts. (The other steps report CPU + GPU + ANE, without DRAM.)
-- dense: with a dense-trit file beside the model (whittle-9b-dense.whittlebin, or --dense; --no-dense skips
+- dense: with a WTG1_0 file (dense trits) beside the model (whittle-9b-WTG1_0.whittlebin, or the older name
+  whittle-9b-dense.whittlebin, or --dense; --no-dense skips
   it), its greedy generations must equal the model's token for token (parity), and the bench adds it as
   an arm (whittle_dense: tg128, pp512, time to first token, decode at depth, energy).
 - bench: tools/tg_bench_std.py, one round: tg128, pp512, TTFT 128-4k, decode at depth 0-32k,
@@ -349,9 +350,9 @@ def bench_arms(ctx):
     arms = [("whittle", "whittle", ctx["model"], "whittle", "", f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache", eng),
             ("whittle_q8", "whittle", ctx["model"], "whittle", ", 8-bit KV cache",
              f"Whittle tg_cli, Metal, whittle-engine {eng}, q8 KV cache (WHITTLE_KV=q8)", f"{eng}, 8-bit KV cache")]
-    if ctx.get("dense"):  # the dense-trit file (5 trits a byte), its own arm with the 16-bit cache
+    if ctx.get("dense"):  # the WTG1_0 file (dense, 5 trits a byte), its own arm with the 16-bit cache
         arms.append(("whittle_dense", "whittle", ctx["dense"], "whittle", ", dense trits",
-                     f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache, dense-trit file", f"{eng}, dense trits"))
+                     f"Whittle tg_cli, Metal, whittle-engine {eng}, f16 KV cache, WTG1_0 file (dense)", f"{eng}, dense trits"))
     return [x for x in arms if x[1] in ctx["families"] and x[2]]
 
 
@@ -765,8 +766,9 @@ def main(families=("whittle",), prog=None):
     ap.add_argument("--lookup-draft", type=int, default=0, metavar="K",
                     help="with --lookup: drafts a lookup step at most (tg_server --lookup-draft; default the engine's 6)")
     if "whittle" in families:
-        ap.add_argument("--dense", help="the dense-trit file (default: whittle-9b-dense.whittlebin beside --model, if there)")
-        ap.add_argument("--no-dense", action="store_true", help="skip the dense-trit file even if it is there")
+        ap.add_argument("--dense", help="the WTG1_0 file, dense (default: whittle-9b-WTG1_0.whittlebin, or "
+                                         "whittle-9b-dense.whittlebin, beside --model, if there)")
+        ap.add_argument("--no-dense", action="store_true", help="skip the WTG1_0 file (dense) even if it is there")
     ap.add_argument("--everyday-per-category", type=int, default=0, metavar="K",
                     help="workloads: the first K everyday prompts of each of its 8 categories (default all 8: 64); "
                          "1 gives 8 prompts, for energy on slow models")
@@ -843,13 +845,15 @@ def main(families=("whittle",), prog=None):
     res.setdefault("runs", []).append(run)
     dense = None
     if model and not a.no_dense:
-        dense = Path(a.dense).expanduser().resolve() if a.dense else model.parent / "whittle-9b-dense.whittlebin"
-        if not dense.exists():
-            if a.dense:
+        if a.dense:
+            dense = Path(a.dense).expanduser().resolve()
+            if not dense.exists():
                 sys.exit(f"{dense} not found")
-            dense = None
+        else:  # beside the model: by its format's name, else by its name before the formats were named (the same file)
+            dense = next((p for p in (model.parent / n for n in ("whittle-9b-WTG1_0.whittlebin", "whittle-9b-dense.whittlebin"))
+                          if p.exists() and p.resolve() != model.resolve()), None)
     if dense:
-        log(f"dense-trit file: {dense.name} (parity against the model, and its own bench arm)")
+        log(f"WTG1_0 file (dense): {dense.name} (parity against the model, and its own bench arm)")
         res["files"]["whittle_dense"] = {"file": dense.name, "gb": dense.stat().st_size / 1e9, "sha256": sha256(dense)}
     if model:
         log("hashing the model ...")
@@ -891,7 +895,7 @@ def main(families=("whittle",), prog=None):
             res["dense_parity"] = {"kv": "f16", "generations": same,
                                    "result": "PASS" if all(v == "identical" for v in same.values()) else "FAIL",
                                    "logits": "bit-identical" if dp["dump"]["sha256"] == mp["dump"]["sha256"] else "differ"}
-            log(f"dense-trit file against the model: {res['dense_parity']['result']} ({json.dumps(same)}; logits "
+            log(f"WTG1_0 file (dense) against the model: {res['dense_parity']['result']} ({json.dumps(same)}; logits "
                 f"{res['dense_parity']['logits']})")
         save()
     if model:

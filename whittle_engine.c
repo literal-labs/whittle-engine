@@ -546,7 +546,7 @@ static int parse_header(whittle_engine *eng, const char *json, size_t len,
     while (js_peek(&j) != '}') {
         if (js_string(&j, key, sizeof key) || js_expect(&j, ':')) goto fail;
         if (strcmp(key, "version") == 0) {
-            /* 1: the linears as (P, N) masks; 2: as dense trits (config.trit_pack) */
+            /* 1: the linears as (P, N) masks (WTG2_0); 2: as dense trits (WTG1_0, config.trit_pack) */
             if (js_number(&j, &num) || ((int)num != 1 && (int)num != 2)) {
                 set_err(err, err_len, "unsupported whittle_bin version");
                 return -1;

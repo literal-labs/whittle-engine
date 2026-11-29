@@ -2,8 +2,8 @@
 """Whittle on an attached iPhone: the Mac device bench's parity check and measures, run by the
 same tg_cli (compiled into WhittleBench as its `cli` protocol), one app launch per job.
 
-  ios/ios_bench.py --build --push-model whittle-9b.whittlebin --model whittle-9b.whittlebin
-  ios/ios_bench.py --model whittle-9b.whittlebin                      # later runs
+  ios/ios_bench.py --build --push-model whittle-9b-WTG2_0.whittlebin --model whittle-9b-WTG2_0.whittlebin
+  ios/ios_bench.py --model whittle-9b-WTG2_0.whittlebin               # later runs
   ios/ios_bench.py --model ... --only parity                           # ~5 min
   ios/ios_bench.py --model ... --only bench,gen --pause 30
 
@@ -26,7 +26,7 @@ Steps (--only picks a subset):
   the 8-bit KV cache, the default (short prompts: the cache hardly matters here).
   tg_cli stops at end of sequence, where the Mac's served set ignores it, so the rates are
   comparable but the setting is "tg_cli generate", not "served".
-- dense (with --dense, the Mac's copy of a dense-trit file, on the phone as Documents/dense.whittlebin, copied
+- dense (with --dense, the Mac's copy of a WTG1_0 file (dense trits), on the phone as Documents/dense.whittlebin, copied
   with --push-model): its greedy generations against the model's token for token (MTP off and 2 drafts), then
   the bench's measures and the chat prompts (greedy, MTP 0/1/2) on it; energy adds it too with --dense.
 - workloads (not in the default list: about 45 minutes): the Mac bench's prompt sets
@@ -624,7 +624,7 @@ DENSE = "@docs/dense.whittlebin"
 
 
 def dense_step(ph, res, greedy_only):
-    """The dense-trit file: the parity generations against the model's (from res["parity"], or run now), then
+    """The WTG1_0 file (dense): the parity generations against the model's (from res["parity"], or run now), then
     the bench and the chat prompts on it."""
     def gens(model):
         ph.model, g = model, {}
@@ -646,7 +646,7 @@ def dense_step(ph, res, greedy_only):
                 f"differs at token {db.first_diff(d[k], ref.get(k) or [])}" for k in d}
         out = {"parity": {"generations": same,
                           "result": "PASS" if all(v == "identical" for v in same.values()) else "FAIL"}}
-        log(f"dense-trit file against the model: {out['parity']['result']} ({json.dumps(same)})")
+        log(f"WTG1_0 file (dense) against the model: {out['parity']['result']} ({json.dumps(same)})")
         ph.model = DENSE
         out["bench"] = bench(ph)
         out["gen"] = gen(ph, db.SAMPLERS[:1] if greedy_only else db.SAMPLERS)
@@ -664,7 +664,7 @@ def energy(ph, out, wh, tokens, gguf=False, dense=False):
     the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
     figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
     jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], {"WHITTLE_KV": KV_BENCH})]
-    if dense:  # the same decode on the dense-trit file
+    if dense:  # the same decode on the WTG1_0 file (dense)
         jobs.append(("dense", list(jobs[0][1]), dict(jobs[0][2])))
     if gguf:
         jobs.append(("llama", ["-m", f"@docs/{LLAMA_GGUF}", "-p", "0", "-n", str(tokens), *LLAMA_FLAGS],
@@ -1158,7 +1158,7 @@ def summary(res):
     lb = (res.get("llama") or {}).get("bench")
     if lb:
         ll = res["llama"]
-        what = "The same model" if bench_csv.gguf_label(ll)[1] == "WTG" else f"{ll.get('name') or ll['file']} {ll.get('quant', '')}"
+        what = "The same model" if bench_csv.gguf_label(ll)[1] == "WTG2_0" else f"{ll.get('name') or ll['file']} {ll.get('quant', '')}"
         L += [f"## {what} on llama.cpp ({ll['file']}, {ll.get('fork_name', 'whittle-llama.cpp')} {ll.get('fork', '?')}, llama-bench -fa 1, "
               "one rep each)", "", "| Measure | Whittle engine | llama.cpp |", "|---|---|---|"]
 
@@ -1206,7 +1206,7 @@ def main():
     ap.add_argument("--gguf-model-id", help="llama: the GGUF's model column in the CSVs (default: from its general.name, "
                                             "e.g. qwen35-9b for Qwen3.5-9B, bonsai2-ternary-9b for Ternary-Bonsai-2-9B)")
     ap.add_argument("--push-model", action="store_true", help="copy --model to the phone (2.5 GB), and --dense with it")
-    ap.add_argument("--dense", help="dense: the Mac's copy of the dense-trit file (whittle-9b-dense.whittlebin), on the phone "
+    ap.add_argument("--dense", help="dense: the Mac's copy of the WTG1_0 file (whittle-9b-WTG1_0.whittlebin), on the phone "
                                     "as Documents/dense.whittlebin")
     ap.add_argument("--vision", help="memory: the Mac's copy of the vision whittlebin, copied to the phone as "
                                      "Documents/vision/vision.whittlebin with --push-model")
@@ -1260,7 +1260,7 @@ def main():
     if SETTLE != "nominal" and not re.fullmatch(r"idle:\d+(\.\d+)?", SETTLE):
         sys.exit("--settle is nominal or idle:SECONDS")
     if "dense" in a.only.split(",") and not a.dense:
-        sys.exit("--only dense needs --dense, the Mac's copy of the dense-trit file")
+        sys.exit("--only dense needs --dense, the Mac's copy of the WTG1_0 file (dense)")
     if "memory" in a.only.split(",") and not a.vision:
         sys.exit("memory needs --vision: the Mac's copy of the vision whittlebin on the phone (or pushed with --push-model)")
     dev = a.device or find_iphone()
@@ -1314,7 +1314,7 @@ def main():
         save()
     if "dense" in only:
         if not a.dense:
-            sys.exit("dense: pass --dense, the Mac's copy of the dense-trit file that is on the phone")
+            sys.exit("dense: pass --dense, the Mac's copy of the WTG1_0 file (dense) that is on the phone")
         dn = Path(a.dense).expanduser()
         res["dense"] = {"file": dn.name, "sha256": db.sha256(dn), "bytes": dn.stat().st_size,
                         **dense_step(ph, res, a.greedy_only)}

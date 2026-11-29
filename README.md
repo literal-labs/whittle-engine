@@ -48,11 +48,16 @@ then check them:
 
 | File | Size | For | sha256 |
 |---|---|---|---|
-| `whittle-9b.whittlebin` | 2.47 GB | this engine (Mac and iPhone) | `e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969` |
-| `whittle-9b-dense.whittlebin` | 2.08 GB | the same weights as dense trits, for this engine (optional, experimental; below) | `3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7` |
+| `whittle-9b-WTG2_0.whittlebin` | 2.47 GB | this engine (Mac and iPhone): WTG2_0, 2-bit P/N masks | `e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969` |
+| `whittle-9b-WTG1_0.whittlebin` | 2.08 GB | the same weights as WTG1_0, dense trits (five a byte, about 1.6 bits a weight), for this engine (optional, experimental; below) | `3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7` |
 | `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional, [Images](#images)): Qwen3.5-9B's vision tower, bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
-| `whittle-9b-WTG.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `d3e817ae860c8cd877e34a308bb149be36cc2cca26a105c1e449a1aff32d4a77` |
+| `whittle-9b-WTG2_0.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional): its WTG2_0 type | `d3e817ae860c8cd877e34a308bb149be36cc2cca26a105c1e449a1aff32d4a77` |
 | `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX, through stock `mlx-lm` (optional, [MLX bench](#mlx-bench)) | `model.safetensors`: `a1e171e0d16573382d0197b6f44e2e090e292baa82131d36b657074171f7eecb` |
+
+Whittle's ternary weights come in two formats: WTG2_0, each weight as a bit in a P and an N mask (2 bits a
+weight), and WTG1_0, dense trits (five a byte, about 1.6 bits a weight). Copies downloaded before the formats were named
+are the same files under the old names (`whittle-9b.whittlebin`, `whittle-9b-dense.whittlebin`,
+`whittle-9b-WTG.gguf`; the checksums above are unchanged), and the scripts here find either name.
 
 The folder also has the vision tower as `mmproj` GGUFs, for images on whittle-llama.cpp (`--mmproj`) and for
 `tools/vision_bench.py`'s llama-server comparison; this engine doesn't use them. They are listed, with their
@@ -63,9 +68,9 @@ cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS    # S
 cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS      # the MLX folder has its own
 ```
 
-A dense-trit file (experimental, version 2), in the release folder as `whittle-9b-dense.whittlebin` or made with
-`python tools/whittlebin_dense.py whittle-9b.whittlebin whittle-9b-dense.whittlebin`, which repacks every ternary linear losslessly to dense trits, 5 a byte (2.08 GB for the 9B).
-The engine reads it in place, mapped like any other file, and gives the same tokens bit for bit as the masks file.
+A WTG1_0 file (dense trits; experimental, whittlebin version 2), in the release folder as `whittle-9b-WTG1_0.whittlebin` or made with
+`python tools/whittlebin_dense.py whittle-9b-WTG2_0.whittlebin whittle-9b-WTG1_0.whittlebin`, which repacks every ternary linear losslessly to dense trits, 5 a byte (2.08 GB for the 9B).
+The engine reads it in place, mapped like any other file, and gives the same tokens bit for bit as the WTG2_0 file.
 Every pass reads 18% fewer weight bytes: the decode and verify GEMVs and the matrix-unit prefill GEMM decode the
 trits in place (the other prefill GEMMs first unpack a linear to bit masks in a 13 MB scratch). On an M5: plain
 decode about 14% faster, MTP 1 about 13% faster, MTP 2 level, and a 512-token prefill about 8% slower (a prefill
@@ -98,7 +103,7 @@ context).
 make demo                                   # starts tg_server and opens the chat UI in the browser
 ```
 
-`make demo` runs `tg_server` on `~/whittle-bench/models/whittle-9b.whittlebin` (`WHITTLE_MODEL` for
+`make demo` runs `tg_server` on `~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin` (`WHITTLE_MODEL` for
 another file, `WHITTLE_PORT` for another port than 8080) unless one is already running, then opens
 http://127.0.0.1:8080. `pkill -x tg_server` stops it. By hand:
 
@@ -192,8 +197,8 @@ serves every Whittle 9B), in a second file: `whittle-9b-vision.whittlebin` (see 
 A text-only deployment needs neither the file nor its memory.
 
 ```sh
-./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin --port 8080
-./tg_server whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin --vision-precision f32   # the float32 encoder
+./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin --port 8080
+./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin --vision-precision f32   # the float32 encoder
 ```
 
 - **API.** OpenAI's image parts: `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`
@@ -242,7 +247,7 @@ encode time where the server logs it, energy per image request, decode after an 
 `WHITTLE_PROTOCOL=vision` checks the encoder and the image decoding against references made on the Mac
 (`ios/WhittleBench/WhittleVisionCheck.m`).
 
-`ios/ios_bench.py --only memory --model whittle-9b.whittlebin --vision whittle-9b-vision.whittlebin` measures
+`ios/ios_bench.py --only memory --model whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin` measures
 the app's memory against iOS's limit with the vision tower beside the language model, set up as `tg_server`
 sets them up, through a turn on a 640×480 and a 1600×1220 image (`ios/WhittleBench/WhittleVisionMemory.m`).
 The model files are mapped and do not count toward the limit; the context's cache and the encoder's buffers
@@ -260,8 +265,8 @@ part and `csv/` has every number.
 **Before you start.** Update and rebuild, even if you have tested before: `git pull`, then
 `tools/device_bench/setup.sh` on a Mac (it rebuilds `tg_cli` and `tg_server`); the iPhone bench rebuilds its
 app on every run. Put the files from [Model files](#model-files) in `~/whittle-bench/models/` and check them:
-`whittle-9b.whittlebin` for everything, `whittle-9b-vision.whittlebin` for the iPhone's memory step, and
-`whittle-9b-WTG.gguf` for llama.cpp.
+`whittle-9b-WTG2_0.whittlebin` for everything, `whittle-9b-vision.whittlebin` for the iPhone's memory step, and
+`whittle-9b-WTG2_0.gguf` for llama.cpp.
 
 **On a Mac** (any Apple-silicon Mac; M1–M4 Macs take a different prefill path from the M5, so they are the
 most useful). Plug in, close other apps and leave the Mac alone while it measures. Set the energy mode in
@@ -272,14 +277,14 @@ GPU clock decodes faster at more joules a token), so it is recorded with each ru
 
 | | Command | About |
 |---|---|---|
-| 1 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin --only parity` | 2 min (battery is fine) |
-| 2 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin --lookup 8` | 40–55 min on an M5 with a fan (more with the dense-trit file beside the model); 1–1.5 h on an M1–M4 Pro or Max; 5–6 h on a MacBook Air, which waits to cool |
+| 1 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --only parity` | 2 min (battery is fine) |
+| 2 | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --lookup 8` | 40–55 min on an M5 with a fan (more with the WTG1_0 file beside the model); 1–1.5 h on an M1–M4 Pro or Max; 5–6 h on a MacBook Air, which waits to cool |
 | 3 | with 16 GB of memory or more: step 2 again with `--full` | about twice step 2 |
 
 Step 1 should say `parity: PASS`; if it says FAIL, send the folder anyway. Step 2 serves chat with MTP off, 1
 and 2 drafts, each with and without prompt lookup; decodes the copy-heavy, everyday and coding-agent prompt sets
 with the same settings; measures one request's energy (a 64-token prompt, 512 generated); runs the standard bench
-with the 16-bit KV cache and decode at depth with the 8-bit one too, with the dense-trit file as one more arm when
+with the 16-bit KV cache and decode at depth with the 8-bit one too, with the WTG1_0 file (dense) as one more arm when
 it is beside the model; and measures energy per token over a 1,024-token decode and over each served reply. Each
 energy mode gets its own result folder (`..._automatic`, `..._high-power`), so run step 2 once in each. Step 3 adds 64k of context, first token at 16k and 32k, and the whole bench with the 8-bit cache.
 On the same Mac, the GGUF on llama.cpp is measured by
@@ -351,14 +356,14 @@ untested.
    phones' capacities differ by region, so pass yours). A run that skipped energy says so in `summary.md`:
    measure it later with `python3 ios/iphone_bench.py --energy-only --out <the run's folder>`, unplugged.
    `--workloads` adds the Mac bench's copy-heavy and everyday prompt sets with MTP off, 1 and 2 drafts
-   (about 45 minutes more). With the dense-trit file (`whittle-9b-dense.whittlebin`) beside the model, the
+   (about 45 minutes more). With the WTG1_0 file (`whittle-9b-WTG1_0.whittlebin`, dense) beside the model, the
    run also checks it decodes the model's tokens exactly and measures it the same way, energy included
    (about 30 minutes more; `--no-dense` skips it).
 
 **The same model on llama.cpp, on the same phone (optional).** `ios/iphone_setup.sh --with-llama-cpp`
 also builds [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS
 (it clones the fork into `~/whittle-bench`; `--with-llama-cpp=DIR` builds a checkout you have). With the
-model as a GGUF in `~/whittle-bench/models/` too (`whittle-9b-WTG.gguf`), `iphone_bench.py` links
+model as a GGUF in `~/whittle-bench/models/` too (`whittle-9b-WTG2_0.gguf`), `iphone_bench.py` links
 `llama-bench` into the app and adds a step: tg128, pp512, time to first token, decode at 4k and peak
 memory on llama.cpp, each from the nominal thermal state, beside the engine's in `summary.md`.
 `--no-llama` skips it.
@@ -404,7 +409,7 @@ It checks parity against the reference Mac, serves chat requests through `tg_ser
 everyday ones (8 categories) and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
 settings, measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
 512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench, with the
-dense-trit file (`whittle-9b-dense.whittlebin`, if it is beside the model, or `--dense`) as one more arm after a
+WTG1_0 file (dense, `whittle-9b-WTG1_0.whittlebin`, if it is beside the model, or `--dense`) as one more arm after a
 check that its greedy output equals the model's token for token (`--no-dense` skips it) (`tools/tg_bench_std.py`: tg128, pp512, time to first
 token from 128 to 4k tokens, decode at depth, energy per token from `macmon`, `brew install
 macmon`). Plug in and leave the Mac alone while it runs. Results land in
@@ -496,7 +501,7 @@ and machines can be appended to one table. Smoke checks and runs on battery give
 | `WHITTLE_TG_PROFILE=1` | GPU milliseconds per decode stage (`=2` also times the FFN's coders, the norm and SiLU·up, on their own) |
 | `WHITTLE_TG_TIMING=1` | each decode step's wall time against the GPU's own time, and the host's time between steps, averaged every 64 steps |
 | `WHITTLE_TG_GEMV=R1xCH1,RVxCHV` | the decode GEMV's shape (default `1x4,2x1`); on an M5 Max `1x4,1x1` makes MTP 2 to 4% faster for 4 to 7% more energy a token |
-| `WHITTLE_DENSE=1` | experimental: the one-row decode GEMVs read the weights as dense trits (5 a byte, 18% fewer bytes), repacked at load; the same output bit for bit, about 14% faster plain decode on an M5, but 1.7 GB more memory, since the prefill GEMMs and the multi-row verify still read the bit masks. `=2` uses dense trits for every GEMV pass (slower MTP). On iOS, where that memory counts against the app's limit, the repack runs only if 2 GB stays free beside it (`WHITTLE_DENSE_HEADROOM_GB` lowers this for a short-context benchmark). A dense-trit file ([Model files](#model-files)) needs no repack and ignores it |
+| `WHITTLE_DENSE=1` | experimental: the one-row decode GEMVs read the weights as dense trits (5 a byte, 18% fewer bytes), repacked at load; the same output bit for bit, about 14% faster plain decode on an M5, but 1.7 GB more memory, since the prefill GEMMs and the multi-row verify still read the bit masks. `=2` uses dense trits for every GEMV pass (slower MTP). On iOS, where that memory counts against the app's limit, the repack runs only if 2 GB stays free beside it (`WHITTLE_DENSE_HEADROOM_GB` lowers this for a short-context benchmark). A WTG1_0 file ([Model files](#model-files)) needs no repack and ignores it |
 | `WHITTLE_DELTANET_SNAP_CAP=N` | rollback depth of a session made with `whittle_session_new` (default 32) |
 
 ## Layout

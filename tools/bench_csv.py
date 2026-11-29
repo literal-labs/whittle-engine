@@ -36,12 +36,12 @@ MODEL_ID = "whittle-ternary-9b"
 # A GGUF's model, from its general.name: the model column of its rows. Anything else needs its ID given.
 GGUF_MODEL_IDS = ((r"^whittle\b", "whittle-ternary-9b"), (r"^qwen3\.?5-9b$", "qwen35-9b"),
                   (r"^ternary-bonsai-2-9b$", "bonsai2-ternary-9b"))
-# general.file_type: llama.cpp's llama_ftype (whittle-llama.cpp adds WTG = 96), and PrismML's fork's own numbers
+# general.file_type: llama.cpp's llama_ftype (whittle-llama.cpp adds WTG2_0 = 96, named WTG before 29 Nov 2026), and PrismML's fork's own numbers
 GGUF_FTYPE = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S",
               12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K",
               19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL",
               26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0",
-              37: "TQ2_0", 38: "MXFP4_MOE", 39: "NVFP4", 40: "Q1_0", 41: "Q2_0", 42: "F8_E4M3", 96: "WTG",
+              37: "TQ2_0", 38: "MXFP4_MOE", 39: "NVFP4", 40: "Q1_0", 41: "Q2_0", 42: "F8_E4M3", 96: "WTG2_0",
               141: "PQ2_0", 143: "PTQ1_0"}
 
 
@@ -92,10 +92,11 @@ def gguf_label(ll):
     Whittle's GGUF, as those runs were."""
     quant = ll.get("quant")
     if not quant:  # older runs: the file name's quant, else Whittle's own type
-        m = re.search(r"(?i)(?:^|[-_.])(BF16|F16|F32|Q\d_K_[SML]|Q\d_K|Q\d_\d|IQ\d_\w+|P?T?Q\d_\d|WTG)(?=[-_.]|$)",
+        m = re.search(r"(?i)(?:^|[-_.])(BF16|F16|F32|Q\d_K_[SML]|Q\d_K|Q\d_\d|IQ\d_\w+|P?T?Q\d_\d|WTG2_0|WTG)(?=[-_.]|$)",
                       Path(ll.get("file", "")).stem)
-        quant = m.group(1).upper() if m else "WTG"
-    return ll.get("model_id") or (MODEL_ID if quant == "WTG" else None), quant
+        quant = m.group(1).upper() if m else "WTG2_0"
+    quant = "WTG2_0" if quant == "WTG" else quant  # the type's name before 29 Nov 2026
+    return ll.get("model_id") or (MODEL_ID if quant == "WTG2_0" else None), quant
 COLS = {
     "throughput": "device,phase,setting,model,decoding,sampler,engine,basis,value,source,at,by",
     "ttft": "device,prompt,model,setting,engine,value,source,at,by",
@@ -191,7 +192,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             busy = x.get("busy")
             src = f"{src0}: {name}" + (f" (run {b['when'][name]})" if (b.get("when") or {}).get(name) else "")
             df = (res.get("files") or {}).get("whittle_dense") if name == "whittle_dense" else None
-            if df:  # the dense-trit file: which one, and whether it decoded the model's tokens
+            if df:  # the WTG1_0 file (dense): which one, and whether it decoded the model's tokens
                 dp = (res.get("dense_parity") or {}).get("result")
                 src += f", {df['file']} (sha256 {df.get('sha256', '')[:12]})" + (f", parity against the model {dp}" if dp else "")
             t = rows["throughput"] if not busy else []
@@ -405,9 +406,9 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
                                 + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "")
                                 + (f", {hot} run(s) started above nominal" if hot else "") + par})
     dn = res.get("dense") or {}
-    if dn.get("bench"):  # the dense-trit file (5 trits a byte): the same measures, ", dense trits" in the setting
+    if dn.get("bench"):  # the WTG1_0 file (dense, 5 trits a byte): the same measures, ", dense trits" in the setting
         db_, dsuf = dn["bench"], ", dense trits" + suf
-        deng = engine + ", dense-trit file"
+        deng = engine + ", WTG1_0 file (dense)"
         dsrc = (f"{where}: {dn['file']} (sha256 {dn['sha256'][:12]}) as Documents/dense.whittlebin, parity against the "
                 f"model {dn['parity']['result']}")
         for key, phase, setting, how, n in (("tg128", "decode", "tg128", "decode:0:128", None),
@@ -428,16 +429,16 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
             t.append({**base(), "phase": "decode", "setting": f"chat, {len({r['prompt'] for r in a['runs']})} prompts x "
                       f"{len(samplers)} sampler{'s' if len(samplers) > 1 else ''}" + (f", {drafts(k)}" if k else "") + dsuf,
                       "decoding": "speculative" if k else "plain", "sampler": "greedy" if samplers == ["greedy"] else "",
-                      "engine": (engine_q8 if a.get("kv") == "q8" and not envs else engine) + ", dense-trit file"
+                      "engine": (engine_q8 if a.get("kv") == "q8" and not envs else engine) + ", WTG1_0 file (dense)"
                       + (f", {drafts(k)}" if k else ""), "basis": "", "value": a["tps_weighted"],
                       "source": f"{dsrc}; tg_cli --chat, tokens over decode seconds summed over {len(a['runs'])} runs"
                                 + (f", {a['accepted']} drafts accepted" if k else "")})
     end = (res.get("energy") or {}).get("dense")
     if end and "J_per_token" in end:  # an energy-only run has no dense bench block, so name the file from what is known
         e = res["energy"]
-        dn = dn or {"file": "the dense-trit file (Documents/dense.whittlebin)", "sha256": "unrecorded"}
+        dn = dn or {"file": "the WTG1_0 file (Documents/dense.whittlebin)", "sha256": "unrecorded"}
         rows["energy"].append({**base(), "setting": f"New chat, {e['tokens']:,}-token decode, dense trits" + suf,
-                               "decoding": "plain", "sampler": "", "engine": engine + ", dense-trit file", "basis": "",
+                               "decoding": "plain", "sampler": "", "engine": engine + ", WTG1_0 file (dense)", "basis": "",
                                "value": end["J_per_token"],
                                "source": f"{where}: {dn['file']} (sha256 {dn['sha256'][:12]}); {e['method']}, {e['covers']}, "
                                          f"battery {e['battery_wh']} Wh, unplugged; {end['W']:.2f} W over "
@@ -473,7 +474,7 @@ def ios_rows(res, by, folder, model_id=MODEL_ID, gguf_model_id=None):
         lmodel = gguf_model_id or lmodel
         if not lmodel:
             sys.exit(f"{ll['file']} ({ll.get('name') or 'no general.name'}): which model is it? Pass --gguf-model-id")
-        lsuf = ", llama.cpp" if quant == "WTG" else ("" if quant == "BF16" else f", {quant}")
+        lsuf = ", llama.cpp" if quant == "WTG2_0" else ("" if quant == "BF16" else f", {quant}")
         leng = (f"{ll.get('fork_name', 'whittle-llama.cpp')} {ll.get('fork', '?')} (llama-bench linked into the WhittleBench app), {quant} GGUF, Metal, "
                 "flash attention, f16 KV cache")
         lsrc = (f"{where}: {ll['file']} (sha256 {ll['sha256'][:12]}) through llama-bench -ngl 99 -fa 1 -r 1 in the same app")

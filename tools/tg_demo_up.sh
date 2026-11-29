@@ -4,7 +4,10 @@
 #   WHITTLE_MODEL=path/to/model.whittlebin WHITTLE_PORT=8080 make demo
 set -e
 cd "$(dirname "$0")/.."
-MODEL=${WHITTLE_MODEL:-$HOME/whittle-bench/models/whittle-9b.whittlebin}
+M=$HOME/whittle-bench/models
+# the WTG2_0 file; whittle-9b.whittlebin is its name in downloads from before the formats were named
+[ -f "$M/whittle-9b-WTG2_0.whittlebin" ] || [ ! -f "$M/whittle-9b.whittlebin" ] || D=$M/whittle-9b.whittlebin
+MODEL=${WHITTLE_MODEL:-${D:-$M/whittle-9b-WTG2_0.whittlebin}}
 PORT=${WHITTLE_PORT:-8080}
 URL="http://127.0.0.1:$PORT"
 if curl -s -m 2 "$URL/health" >/dev/null 2>&1; then
@@ -23,7 +26,9 @@ else
     echo "only $(( total * free / 100 )) MB free and the model needs about $need MB: close something first"; exit 1
   fi
   LOG=${TMPDIR:-/tmp}/tg_server.$PORT.log
-  VISION=${MODEL%.whittlebin}-vision.whittlebin  # images, when the vision tower sits beside the model
+  BASE=${MODEL%.whittlebin}
+  BASE=${BASE%-WTG2_0}; BASE=${BASE%-WTG1_0}  # whittle-9b-WTG2_0.whittlebin's tower is whittle-9b-vision.whittlebin
+  VISION=$BASE-vision.whittlebin  # images, when the vision tower sits beside the model
   if [ -f "$VISION" ]; then
     nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 --vision "$VISION" >"$LOG" 2>&1 &
   else

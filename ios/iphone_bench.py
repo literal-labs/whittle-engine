@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure Whittle on a tester's iPhone in one command (after ios/iphone_setup.sh).
 
-    python3 ios/iphone_bench.py --model ~/whittle-bench/models/whittle-9b.whittlebin
+    python3 ios/iphone_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin
     python3 ios/iphone_bench.py --model ... --smoke                 # parity only, ~5 min, battery fine
     python3 ios/iphone_bench.py --model ... --battery-wh 16.56      # the battery's capacity, for joules a token
 
@@ -13,11 +13,11 @@ there already, then runs, every timed job from iOS's nominal thermal state:
      16-bit KV cache and the 8-bit one, the default) and chat prompts with MTP 0/1/2
   3. the per-stage decode profile, and with a vision model in ~/whittle-bench/models: the app's
      memory against iOS's limit with the vision tower, at 8k and 32k context
-  4. with the dense-trit file (whittle-9b-dense.whittlebin) beside the model: its output against the model's
+  4. with the WTG1_0 file (dense; whittle-9b-WTG1_0.whittlebin) beside the model: its output against the model's
      token for token, then the same bench and chat prompts on it (--no-dense skips it)
   5. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
      ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
-  6. energy a token (whole phone, Instruments; the dense-trit file's too), both ways: when the rest is done it asks you to unplug the
+  6. energy a token (whole phone, Instruments; the WTG1_0 file's too), both ways: when the rest is done it asks you to unplug the
      phone and press Enter. Battery percent per 1,000 tokens always; joules too with the battery's capacity
      (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it. A run without energy says so in
      summary.md; measure it on its own later, into the same folder, with the phone unplugged:
@@ -45,12 +45,19 @@ REPO = HERE.parent
 ROOT = Path(os.environ.get("WHITTLE_BENCH_DIR", Path.home() / "whittle-bench"))
 
 
-def default_file(name, pattern):
-    """~/whittle-bench/models/<name> if it is there, else the first file matching pattern that is not a dense-trit,
-    vision, Qwen or Bonsai file; None if neither."""
-    if (ROOT / "models" / name).exists():
-        return ROOT / "models" / name
-    skip = ("-dense", "vision", "mmproj", "qwen", "bonsai")
+# Release files by their format's name, then by the name they had before the formats were named (the same files).
+MODEL_NAMES = ("whittle-9b-WTG2_0.whittlebin", "whittle-9b.whittlebin")
+DENSE_NAMES = ("whittle-9b-WTG1_0.whittlebin", "whittle-9b-dense.whittlebin")
+GGUF_NAMES = ("whittle-9b-WTG2_0.gguf", "whittle-9b-WTG.gguf")
+
+
+def default_file(names, pattern):
+    """The first of ~/whittle-bench/models/<names> that is there, else the first file matching pattern that is not a
+    WTG1_0 (dense), vision, Qwen or Bonsai file; None if neither."""
+    for name in names:
+        if (ROOT / "models" / name).exists():
+            return ROOT / "models" / name
+    skip = ("-dense", "wtg1_0", "vision", "mmproj", "qwen", "bonsai")
     return next((p for p in sorted((ROOT / "models").glob(pattern)) if not any(k in p.name.lower() for k in skip)), None)
 
 
@@ -147,7 +154,7 @@ def step(title, args, env):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default=str(default_file("whittle-9b.whittlebin", "*.whittlebin") or ROOT / "models/whittle-9b.whittlebin"))
+    ap.add_argument("--model", default=str(default_file(MODEL_NAMES, "*.whittlebin") or ROOT / "models" / MODEL_NAMES[0]))
     ap.add_argument("--smoke", action="store_true", help="parity only (about 5 min; battery is fine)")
     ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for joules a token (default: "
                                                      "known for the iPhone 17 Pro; otherwise battery percent only)")
@@ -160,7 +167,7 @@ def main():
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--llama-cpp", default=str(ROOT / "whittle-llama.cpp"),
                     help="the whittle-llama.cpp checkout iphone_setup.sh --with-llama-cpp built for iOS")
-    ap.add_argument("--gguf", default=str(default_file("whittle-9b-WTG.gguf", "*WTG*.gguf") or ""),
+    ap.add_argument("--gguf", default=str(default_file(GGUF_NAMES, "*WTG*.gguf") or ""),
                     help="the model as a GGUF, for the llama.cpp step (default: the one in ~/whittle-bench/models)")
     ap.add_argument("--gguf-model-id", help="the GGUF's model column in the CSVs, when it isn't Whittle, Qwen3.5-9B or "
                                             "Ternary Bonsai 2 9B (those are read from the file)")
@@ -169,7 +176,7 @@ def main():
     ap.add_argument("--vision", default=str(next(iter(sorted(ROOT.glob("models/*vision*.whittlebin"))), "")),
                     help="the vision model, for the memory step (default: the one in ~/whittle-bench/models, if any)")
     ap.add_argument("--no-vision", action="store_true", help="skip the memory step even with a vision model")
-    ap.add_argument("--no-dense", action="store_true", help="skip the dense-trit file even if it is beside the model")
+    ap.add_argument("--no-dense", action="store_true", help="skip the WTG1_0 file (dense) even if it is beside the model")
     ap.add_argument("--workloads", action="store_true", help="also the copy-heavy and everyday prompt sets with MTP 0 / 1 / 2 "
                                                              "(about 45 minutes more)")
     a = ap.parse_args()
@@ -201,8 +208,8 @@ def main():
         except SystemExit as e:
             sys.exit(f"{e}\nIf it says the device is not ready: enable Developer Mode on the iPhone (Settings > Privacy & "
                      "Security > Developer Mode), restart it, then run this again.")
-    dense = model.parent / "whittle-9b-dense.whittlebin"
-    dense = dense if dense.exists() and not a.no_dense and not a.smoke else None
+    dense = next((model.parent / n for n in DENSE_NAMES if (model.parent / n).exists()), None)
+    dense = dense if dense and dense != model and not a.no_dense and not a.smoke else None
     vision = Path(a.vision).expanduser() if a.vision and not a.no_vision and not a.smoke else None
     vision = vision if vision and vision.exists() else None
     for local, name in ([(model, "model.whittlebin")] + ([(gguf, ib.LLAMA_GGUF)] if use_llama else [])
@@ -233,7 +240,7 @@ def main():
         step("chat prompts with MTP 0 / 1 / 2", [*common, "--only", "gen", "--greedy-only"], env)
         step("per-stage decode profile", [*common, "--only", "profile", "--short"], env)
         if dense:
-            step(f"the dense-trit file ({dense.name}): parity against the model, bench and chat prompts",
+            step(f"the WTG1_0 file ({dense.name}): parity against the model, bench and chat prompts",
                  [*common, "--only", "dense", "--dense", str(dense), "--greedy-only"], env)
         if a.workloads:
             step("copy-heavy and everyday prompt sets with MTP 0 / 1 / 2", [*common, "--only", "workloads"], env)
