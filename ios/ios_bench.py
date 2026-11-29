@@ -41,7 +41,8 @@ Steps (--only picks a subset):
   Profiler recording of the whole phone (display included) around the job; with --gguf, llama-bench's too.
 - workload_energy (opt-in, with --battery-wh, phone unplugged): whole-phone J per generated token on real
   prompts, for each --workload-arms arm (and on the dense-trit file with --dense): one Power Profiler
-  recording per arm around every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
+  recording around each run of up to --energy-chunk prompts of a set (4 by default: over Wi-Fi a recording
+  past about 5 minutes drops; a dropped piece is run again once), over every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
   coding-agent, against 8 everyday ones; --workload-sets, --everyday-per-category and --set-prompts change it), each prompt's window from its prefill's start to its last token
   (tg_cli's own times before the job's end), prompts included; the energy behind drafting's speed-up, on
   text the model would really see.
@@ -811,73 +812,65 @@ def power_preflight(ph, out):
     log(f"energy preflight: {n} power samples in 15 s")
 
 
+ENERGY_CHUNK = 4  # prompts per Power Profiler recording: over Wi-Fi, recordings past about 5 minutes drop
+
+
 def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dense=False, policy="adaptive:4",
-                    lookup_sets=None):
+                    lookup_sets=None, chunk=ENERGY_CHUNK, retries=1):
     """Whole-phone J per generated token on real prompts: for each arm (and each on the dense-trit file with
-    dense), one Power Profiler recording around every prompt of the sets, run back to back while the phone
-    stays at nominal; after a prompt that ends above it (drafting heats the phone within a few prompts, plain
-    decoding does not), the next waits for nominal, outside every prompt's window, so each starts cool. A prompt's energy
-    is the phone's mean power over its window, from its prefill's start to its last token (its ttft plus its
-    decode seconds before the job's end), times that window; a set's is the sum over its prompts divided by
-    the tokens they generated, so prompts' prefill is included and the app's launches between jobs are not."""
+    dense), the sets' prompts run back to back while the phone stays at nominal; after a prompt that ends above
+    it (drafting heats the phone within a few prompts, plain decoding does not), the next waits for nominal,
+    outside every prompt's window, so each starts cool. The prompts are recorded in short pieces, one Power
+    Profiler recording around each run of up to `chunk` prompts of one set: over Wi-Fi a recording past about
+    5 minutes tends to drop, and a dropped piece is run again (up to `retries` times) without losing the rest
+    of the arm. A prompt's energy is the phone's mean power over its window, from its prefill's start to its
+    last token (its ttft plus its decode seconds before the job's end), times that window; a set's is the sum
+    over its prompts divided by the tokens they generated, so prompts' prefill is included and the app's
+    launches between jobs are not."""
     res = {"battery_wh": wh, "method": "xctrace Power Profiler, SystemPowerLevel (%/hr of battery, ~1 s)",
-           "covers": "whole phone, display on", "tokens": db.WORKLOAD_TOKENS,
+           "covers": "whole phone, display on", "tokens": db.WORKLOAD_TOKENS, "chunk": chunk,
            "sets": {w: len(workload_prompts(w, per_category, set_prompts)) for w in sets}, "arms": {}}
     (out / "energy").mkdir(exist_ok=True)
     for model, pre in [("@model", "")] + ([(DENSE, "dense_")] if dense else []):
         for name, drafts, look in arms:
             arm = pre + name
+            pieces = []  # (set, [(prompt index, prompt)]) of at most `chunk` prompts each
+            for wname in sets:
+                if look and lookup_sets is not None and wname not in lookup_sets:
+                    continue
+                ps = list(enumerate(workload_prompts(wname, per_category, set_prompts)))
+                c = max(1, chunk)
+                pieces += [(wname, ps[k:k + c]) for k in range(0, len(ps), c)]
+            runs, traces, idles, failed, retried = [], [], [], None, 0
+            cool = Cooling(policy)
             settle(ph.dev, ph.pause)
-            trace = out / "energy" / f"workloads_{arm}_{datetime.datetime.now():%H%M%S}.trace"
-            rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
-                            "--all-processes", "--time-limit", "60m", "--output", str(trace)])
-            if not rec.started:
-                rec.stop(timeout=30)
-                res["arms"][arm] = {"missing": "Instruments did not start recording (is the phone listed by "
-                                               "xcrun xctrace list devices?)"}
-                log(f"workload energy {arm}: {res['arms'][arm]['missing']}")
-                continue
-            time.sleep(POWER_LEAD_S)
-            runs, failed = [], None
-            try:
-                ph.model = model
-                cool = Cooling(policy)
-                cool.since = 0  # settled just before the recording
-                for wname in sets:
-                    if look and lookup_sets is not None and wname not in lookup_sets:
-                        continue
-                    for i, prompt in enumerate(workload_prompts(wname, per_category, set_prompts)):
-                        cool.before(ph.dev, ph.pause)  # any wait falls outside every prompt's window
-                        args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
-                                "--mtp", str(drafts), "--ctx", "8192", "--temp", "0"] + (["--lookup", str(look)] if look else [])
-                        _, e, info = ph.run(f"wenergy_{arm}_{wname}_{i}", args, env={"WHITTLE_KV": KV_DEFAULT}, timed=False)
-                        st = tg_stats(e)
-                        cool.after(info)
-                        runs.append({"set": wname, "prompt": i, **st, "time_end": info["time_end"],
-                                     "thermal": [info["thermal_start"], info["thermal_end"]],
-                                     "battery": [info["battery_start"], info["battery_end"]]})
-                time.sleep(3)
-            except Exception as ex:
-                failed = str(ex).splitlines()[0][:300]
-            finally:
-                ph.model = "@model"
-                saved = rec.stop()
-            if not failed and (not saved or "disconnected" in rec.log.lower()):
-                failed = f"the power recording failed: {recorder_error(rec)}"
+            cool.since = 0  # settled just before the first recording
+            for wname, piece in pieces:
+                for attempt in range(retries + 1):
+                    got, why = workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool)
+                    if got:
+                        break
+                    log(f"workload energy {arm} {wname} {piece[0][0]}-{piece[-1][0]}: {why}"
+                        + ("; again" if attempt < retries else ""))
+                    if attempt < retries:
+                        retried += 1
+                        settle(ph.dev, ph.pause)
+                        cool.since = 0
+                if not got:
+                    failed = f"{wname} prompts {piece[0][0]}-{piece[-1][0]}: {why}"
+                    break
+                pr, trace, idle = got
+                runs += pr
+                traces.append(str(trace.relative_to(out)))
+                if idle is not None:
+                    idles.append(idle)
             if failed:
-                res["arms"][arm] = {"missing": f"a job failed: {failed}"}
+                res["arms"][arm] = {"missing": f"a recording failed: {failed}"}
                 log(f"workload energy {arm}: {failed}")
                 continue
-            try:
-                smp = power_samples(trace)
-            except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
-                res["arms"][arm] = {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]})"}
-                log(f"workload energy {arm}: {res['arms'][arm]['missing']}")
-                continue
-            t_first = min(r["time_end"] - r["ttft_s"] - r["n_gen"] / r["tps"] for r in runs)
-            idle = mean_over(smp, smp[0][0] if smp else 0, t_first - 1)
+            idle = statistics.mean(idles) if idles else None
             a = res["arms"][arm] = {"drafts": drafts, "lookup": look, "file": "dense" if pre else "model",
-                                    "trace": str(trace.relative_to(out)), "samples": len(smp),
+                                    "traces": traces, "retried": retried, "samples": sum(r["samples"] for r in runs),
                                     "thermal": [runs[0]["thermal"][0], runs[-1]["thermal"][1]], "sets": {}}
             if any(x["state"] != "unplugged" for r in runs for x in r["battery"]):
                 a["missing"] = "on external power (iOS reports no battery drain then): unplug the phone"
@@ -888,12 +881,9 @@ def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dens
                     continue
                 pct_s = sec = 0.0
                 for r in rs:
-                    b = r["time_end"]
-                    w0 = b - r["ttft_s"] - r["n_gen"] / r["tps"]
-                    pct = mean_over(smp, w0, b)
-                    if pct is None:
+                    if r["pct"] is None:
                         continue
-                    pct_s, sec = pct_s + pct * (b - w0), sec + (b - w0)
+                    pct_s, sec = pct_s + r["pct"] * r["window_s"], sec + r["window_s"]
                 n = sum(r["n_gen"] for r in rs)
                 d, acc = sum(r["drafts"] for r in rs), sum(r["accepted"] for r in rs)
                 x = a["sets"][wname] = {"prompts": len(rs), "tokens": n, "seconds": sec, "drafts": d, "accepted": acc,
@@ -908,8 +898,58 @@ def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dens
                 a["idle_W"] = idle / 100 * wh
             log(f"workload energy {arm}: " + (a["missing"] if "missing" in a else ", ".join(
                 f"{w} {v['tps']:.1f} tok/s" + (f" {v['J_per_token']:.3f} J/token" if "J_per_token" in v else "")
-                for w, v in a["sets"].items())))
+                for w, v in a["sets"].items())) + (f" ({retried} piece(s) run again)" if retried else ""))
     return res
+
+
+def workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool):
+    """One Power Profiler recording around a few prompts of one set. Returns ((runs, trace, idle %/hr), None),
+    each run carrying its window's mean power, or (None, why) when a job or the recording failed."""
+    trace = out / "energy" / f"workloads_{arm}_{wname}_{piece[0][0]}_{datetime.datetime.now():%H%M%S}.trace"
+    cool.before(ph.dev, ph.pause)  # any wait falls before the recording and outside every prompt's window
+    rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
+                    "--all-processes", "--time-limit", "20m", "--output", str(trace)])
+    if not rec.started:
+        rec.stop(timeout=30)
+        return None, "Instruments did not start recording (is the phone listed by xcrun xctrace list devices?)"
+    time.sleep(POWER_LEAD_S)
+    runs, failed = [], None
+    try:
+        ph.model = model
+        for k, (i, prompt) in enumerate(piece):
+            if k:
+                cool.before(ph.dev, ph.pause)
+            args = ["-p", prompt, "--chat", "--no-think", "-n", str(db.WORKLOAD_TOKENS), "--ignore-eos",
+                    "--mtp", str(drafts), "--ctx", "8192", "--temp", "0"] + (["--lookup", str(look)] if look else [])
+            _, e, info = ph.run(f"wenergy_{arm}_{wname}_{i}", args, env={"WHITTLE_KV": KV_DEFAULT}, timed=False)
+            st = tg_stats(e)
+            cool.after(info)
+            runs.append({"set": wname, "prompt": i, **st, "time_end": info["time_end"],
+                         "thermal": [info["thermal_start"], info["thermal_end"]],
+                         "battery": [info["battery_start"], info["battery_end"]]})
+        time.sleep(3)
+    except Exception as ex:
+        failed = f"a job failed: {str(ex).splitlines()[0][:300]}"
+    finally:
+        ph.model = "@model"
+        saved = rec.stop()
+    if failed:
+        return None, failed
+    if not saved or "disconnected" in rec.log.lower():
+        return None, f"the power recording failed: {recorder_error(rec)}"
+    try:
+        smp = power_samples(trace)
+    except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
+        return None, f"the trace could not be read ({str(ex).splitlines()[0][:200]})"
+    for r in runs:
+        b = r["time_end"]
+        w0 = b - r["ttft_s"] - r["n_gen"] / r["tps"]
+        r["window_s"], r["pct"] = b - w0, mean_over(smp, w0, b)
+        r["samples"] = sum(1 for s in smp if s[0] < b and s[0] + s[1] > w0)
+    if any(r["pct"] is None for r in runs):
+        return None, f"the recording stopped early ({len(smp)} samples, some prompts' windows not covered)"
+    t_first = min(r["time_end"] - r["window_s"] for r in runs)
+    return (runs, trace, mean_over(smp, smp[0][0] if smp else 0, t_first - 1)), None
 
 
 def workload_energy_table(we):
@@ -1224,6 +1264,9 @@ def main():
     ap.add_argument("--lookup-sets", default="copy_heavy,agentic",
                     help="workloads and workload_energy: the sets the +lookup arms run on (lookup drafts from the "
                          "context, so it pays where answers copy it; 'all' for every set)")
+    ap.add_argument("--energy-chunk", type=int, default=ENERGY_CHUNK,
+                    help="workload_energy: prompts per Power Profiler recording (over Wi-Fi, recordings past about "
+                         "5 minutes drop, so keep pieces short); a dropped piece is run again once")
     ap.add_argument("--set-prompts", type=int, default=0,
                     help="workloads and workload_energy: the first N copy-heavy and coding-agent prompts; 0 all")
     ap.add_argument("--workload-sets", default=None,
@@ -1363,7 +1406,8 @@ def main():
         e_sets = a.workload_sets if a.workload_sets_given else "copy_heavy,everyday,agentic"
         we = workload_energy(ph, out, a.battery_wh, [w for w in e_sets.split(",") if w],
                              parse_arms(a.workload_arms), a.everyday_per_category or 1, a.set_prompts or 4, dense=bool(a.dense),
-                             policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets)
+                             policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets,
+                             chunk=a.energy_chunk)
         old = res.get("workload_energy") or {}
         if old and old.get("sets") == we["sets"]:  # a later run of other arms on the same sets joins the earlier ones
             we["arms"] = {**old.get("arms", {}), **we["arms"]}
