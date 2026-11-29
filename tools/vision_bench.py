@@ -13,10 +13,13 @@ is the control: an image's cost is its time to first token less the control's. T
 image (3 x 128 tokens, greedy, thinking off) and the server process's peak footprint (mapped model files are
 not counted) or MLX's peak memory.
 
-Requests carry an empty system prompt (tg_server adds its own otherwise), thinking off, greedy, no prompt cache.
+Requests carry no system prompt (tg_server adds its own and its tools' otherwise), thinking off, greedy, no prompt
+cache, so every runtime prefills the same tokens.
 
   tools/vision_bench.py --name NAME [--out DIR] [--quick] server -- CMD...   (--port is appended to CMD)
   tools/vision_bench.py --name NAME [--out DIR] [--quick] mlx MODEL_DIR       (mlx-vlm, in process)
+
+The mlx mode takes any folder mlx-vlm loads, whittle-9b-mlx with its vision tower among them.
 
 e.g.
   tools/vision_bench.py --name whittle server -- ./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin
@@ -99,7 +102,7 @@ if mode == "server":
             content.insert(0, {"type": "image_url", "image_url": {"url": uri}})
         body = {"model": "m", "messages": [{"role": "user", "content": content}], "max_tokens": n,
                 "temperature": 0.0, "top_k": 1, "stream": False, "cache_prompt": False,
-                "chat_template_kwargs": {"enable_thinking": False}, "system_prompt": ""}
+                "chat_template_kwargs": {"enable_thinking": False}, "system_prompt": "", "no_tools_system": ""}
         if n > 1:
             body["ignore_eos"] = True
         logf.flush(); mark = logp.stat().st_size
@@ -131,7 +134,8 @@ else:
     model, proc = load(rest[0]); cfg = model.config
 
     def ask(img, n):
-        prompt = apply_chat_template(proc, cfg, Q if n == 1 else Q_LONG, num_images=0 if img is None else 1)
+        prompt = apply_chat_template(proc, cfg, Q if n == 1 else Q_LONG, num_images=0 if img is None else 1,
+                                     enable_thinking=False)
         mx.clear_cache()
         t0 = time.time(); first = last = None
         kw = {"image": [str(img)]} if img is not None else {}

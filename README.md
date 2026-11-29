@@ -240,7 +240,8 @@ A text-only deployment needs neither the file nor its memory.
 mlx-vlm: time to first token for one image and a short question at 448, 672 and 896 px (196, 441 and 784 image
 tokens; median of 5, a fresh image each), the image's cost over the same question without one, the tower's
 encode time where the server logs it, energy per image request, decode after an image and peak memory
-(numpy and Pillow; the docstring has the commands).
+(numpy and Pillow; the docstring has the commands). For mlx-vlm it takes an MLX folder with the vision tower
+([Images on MLX](#images-on-mlx)). Every runtime gets the same prompt: no system prompt, thinking off.
 
 `tests/tg_ui_e2e.mjs` has two image cases: one attaches a picture the page draws, the other real files
 (`--photos DIR` holding `big.jpg`, `photo.heic` and `alpha.png`). On an iPhone, WhittleBench's
@@ -473,6 +474,23 @@ with `LLMModelFactory.shared.loadContainer(from:using:)`. On the M5 and A19 Pro,
 one attention kernel at run time (fixed in MLX by ml-explore/mlx#4903): the Whittle model works around it, and
 other Qwen3.5 models load fine but crash on a prefill step of 1,024 tokens or more, so keep
 `mlx-swift-lm`'s default of 512 for them.
+
+### Images on MLX
+
+An MLX folder made with the vision tower carries it beside the text model: `vision.safetensors` (Qwen3.5-9B's
+tower, bf16, the same tensors as `whittle-9b-vision.whittlebin`), `preprocessor_config.json`,
+`video_preprocessor_config.json` and the tower's config in `config.json`. `mlx-vlm` (0.7.8) loads such a folder
+for images and text: the folder's `whittle_qwen3_5.py` puts mlx-vlm's Qwen3.5 tower and image handling around the
+same ternary language model and kernels, so its text tokens are mlx-lm's. `mlx-lm` and MLX Swift read only
+`model.safetensors`: they never load the tower, and run as above with or without it.
+
+```sh
+tools/mlx_bench/setup.sh --vision                         # once: the venv as above, plus mlx-vlm 0.7.8
+~/whittle-bench/venv-mlx/bin/python tools/vision_bench.py --name whittle_mlx mlx ~/whittle-bench/models/whittle-9b-mlx
+```
+
+`tools/vision_bench.py` (see [Images](#images)) then times an image on mlx-vlm as it does on `tg_server`, with the
+same prompts.
 
 ## Results as CSV
 
