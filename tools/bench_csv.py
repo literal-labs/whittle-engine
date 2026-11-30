@@ -4,6 +4,8 @@
     python3 tools/bench_csv.py device_bench_<Mac>_<date>/    [--by "Your Name"]
     python3 tools/bench_csv.py ios_bench_<iPhone>_<date>/    [--by "Your Name"]
     python3 tools/bench_csv.py mlx_bench_<Mac>_<date>/       [--by "Your Name"]
+    python3 tools/bench_csv.py <run_suite folder>/A_decode/  [--by "Your Name"]   (decode_energy.py)
+    python3 tools/bench_csv.py ~/whittle-bench/results/vision/ [--by "Your Name"]   (vision_bench.py)
 
 tools/device_bench/tg_device_bench.py, ios/ios_bench.py and tools/mlx_bench/mlx_bench.py call this at the end of
 a run; run it by hand to
@@ -13,7 +15,13 @@ redo the CSVs of an older results folder. It writes <folder>/csv/:
 - ttft.csv        time to first token, ms, by prompt length
 - energy.csv      J per generated token (the results table's unit; its charts show tokens per joule)
 - memory.csv      GB: the model file, which the GPU maps and reads in place, and the process's peak beyond it
+- energy_net.csv  an energy row's total beside its figure net of the idle draw measured before it, and that idle W
+- vision_ttft.csv, vision_energy.csv  vision_bench.py: seconds to the first token, J per image request, by image size
 - device.csv      the machine: one row with its spec, the engine, the model file and the parity result
+
+Energy settings end with their basis: none for CPU + GPU + ANE, ", CPU and GPU only", ", with DRAM" (with CPU + GPU,
+the headline bases), ", with DRAM and DCS", ", system power" and ", power supply input" (supporting data, only with
+the battery not charging).
 
 Every row carries where it came from (`source`, with the device's spec in words), its date (`at`) and who
 ran it (`by`), so rows from different people and machines can sit in one table. Rows with the same
@@ -27,6 +35,7 @@ import getpass
 import csv
 import json
 import re
+import statistics
 import struct
 import subprocess
 import sys
@@ -102,6 +111,9 @@ COLS = {
     "ttft": "device,prompt,model,setting,engine,value,source,at,by",
     "energy": "device,setting,model,decoding,sampler,engine,basis,value,source,at,by",
     "memory": "device,context,model,part,engine,value,source,at,by",
+    "energy_net": "device,setting,model,engine,total,idle_w,value,source,at,by",
+    "vision_ttft": "device,image,model,engine,value,source,at,by",
+    "vision_energy": "device,image,workload,model,engine,value,source,at,by",
     "device": "device,kind,chip,model_id,cpu_cores,gpu,gpu_cores,metal,mem_gb,gpu_budget_gb,os,os_build,"
               "power,low_power,engine,model_file,model_sha256,model_gb,parity,date,by",
 }
@@ -192,9 +204,28 @@ def wider_text(m, basis, x=None):
     return {"dram_dcs": f"CPU + GPU + ANE + {dram_text(m)} + DCS (macmon {v} dcs_power: the memory controller and "
                         f"fabric)",
             "system": f"macmon {v} sys_power: the Mac's own system power sensor, {disp}, battery not charging; "
-                      f"measured inside the Mac, so not wall power (the power adapter's losses are left out)",
-            "dc_in": f"macmon {v} dc_in_power: the DC power the Mac draws from its power adapter, battery not "
-                     f"charging, {disp}; not wall (AC) power: the adapter's own conversion losses are left out"}[basis]
+                      f"measured inside the Mac, so not wall power (the power supply's losses are left out); "
+                      f"supporting data, not a headline basis",
+            "dc_in": f"macmon {v} dc_in_power: the DC power the Mac draws from its power supply (the charger, or a "
+                     f"Mac Studio's internal supply), battery not charging, {disp}; not wall (AC) power: the "
+                     f"supply's own conversion losses are left out; supporting data, not a headline basis (it needs "
+                     f"the charger straight into the Mac: through a USB-C hub it has read bogus)"}[basis]
+
+
+def bases(m):
+    """The energy bases of the prompt-set and request results (keys j_<k>, net j_<k>_net): (setting suffix, key,
+    what the basis sums). CPU + GPU and with DRAM are the headline; system power and the supply's input support."""
+    return ((", CPU and GPU only", "j_cpu_gpu", "macmon cpu_power + gpu_power"),
+            (", with DRAM", "j_dram", f"CPU + GPU + ANE + {dram_text(m)}"),
+            (", with DRAM and DCS", "j_dram_dcs", wider_text(m, "dram_dcs")),
+            (", system power", "j_system", wider_text(m, "system")),
+            (", power supply input", "j_dc_in", wider_text(m, "dc_in")))
+
+
+def net_row(base, setting, engine, total, net, idle_w, src):
+    """An energy_net.csv row: an energy row's total beside its figure net of the idle draw measured before it."""
+    return {**base, "setting": setting, "engine": engine, "total": total, "idle_w": idle_w, "value": net,
+            "source": src}
 
 
 def mac_rows(res, by, folder, model_id=MODEL_ID):
@@ -266,6 +297,10 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                                        + (f": {en['ram_w']:.2f} W more" if en.get("ram_w") is not None else "")
                                                        + f"; not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                        f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
+                if en.get("mwh_per_tok_net") is not None:  # the chip, net of the idle draw measured before the arm
+                    rows["energy_net"].append(net_row(base(), "New chat, 1,024-token decode" + suf, engine,
+                                                      en["mwh_per_tok_total"] * 3.6, en["mwh_per_tok_net"] * 3.6,
+                                                      en["idle_w"], src + f", {chip_text(m)} over {en['tps']:.1f} tok/s"))
                 if en.get("ram_w") is not None and en.get("mwh_per_tok_with_dram") is not None:  # the headline basis
                     rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + ", with DRAM",
                                            "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
@@ -276,7 +311,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                                            f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
                 for sfx, key, basis in ((", with DRAM and DCS", "mwh_per_tok_with_dram_dcs", "dram_dcs"),
                                         (", system power", "mwh_per_tok_system", "system"),
-                                        (", power adapter DC input", "mwh_per_tok_dc_in", "dc_in")):
+                                        (", power supply input", "mwh_per_tok_dc_in", "dc_in")):
                     if en.get(key) is None or (basis != "dram_dcs" and not wider_ok(en, pw_lines(runs))):
                         continue
                     rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + sfx,
@@ -337,9 +372,25 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                    f"greedy, {x['tokens'] // max(x['prompts'], 1)} tokens with end of sequence ignored; the set's pooled "
                    f"tokens ({x['tokens']}) over its pooled decode seconds ({x['decode_s']:.2f} s, {timings}); "
                    f"{name}" + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "") + par)
-            rows["throughput"].append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts{suffix}",
+            # the set's size in the setting: the protocol's subset (4, 8, 4) and the full sets stay apart
+            setting = f"our {set_name[sname]} prompts ({x['prompts']}){suffix}"
+            rows["throughput"].append({**base(), "phase": "decode", "setting": setting,
                                        "decoding": dec, "sampler": "greedy", "engine": a["engine"], "basis": "",
                                        "value": x["tps"], "source": src})
+            # energy: macmon over the whole set, prompts' prefill included, over its generated tokens
+            for sfx, key, what in bases(m):
+                if key not in x or (key in ("j_system", "j_dc_in") and not wider_ok(x, pw_lines(runs))):
+                    continue
+                es = (src + f"; energy over the whole set ({x['wall_s']:.1f} s, prompts' prefill included) over its "
+                      f"{x['tokens']} generated tokens: {what}, no idle subtracted")
+                rows["energy"].append({**base(), "setting": f"{setting}, real-prompt energy{sfx}", "decoding": dec,
+                                       "sampler": "greedy", "engine": a["engine"], "basis": "", "value": x[key],
+                                       "source": es + (f" (net of idle: {x[key + '_net']:.3f} J)" if key + "_net" in x
+                                                       else "")})
+                if key + "_net" in x and x.get("wall_s"):
+                    rows["energy_net"].append(net_row(base(), f"{setting}, real-prompt energy{sfx}", a["engine"],
+                                                      x[key], x[key + "_net"],
+                                                      (x[key] - x[key + "_net"]) * x["tokens"] / x["wall_s"], es))
     for name, a in (res.get("request") or {}).items():
         if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")) or "j_cpu_gpu" not in a:
             continue
@@ -350,17 +401,18 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
         src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server /v1/completions, a {a['prompt_tokens']}-token "
                f"prompt and {a['tokens']} generated tokens (end of sequence ignored, greedy), the model warm; energy over "
                f"the whole request from macmon, median of {len(a['reps'])} requests at {a['tps']:.1f} tok/s; {name}" + par)
-        for basis, key, net, what in (("CPU and GPU only", "j_cpu_gpu", "j_cpu_gpu_net", "macmon cpu_power + gpu_power"),
-                                      ("with DRAM", "j_dram", "j_dram_net", f"CPU + GPU + ANE + {dram_text(m)}"),
-                                      ("with DRAM and DCS", "j_dram_dcs", "j_dram_dcs_net", wider_text(m, "dram_dcs")),
-                                      ("system power", "j_system", "j_system_net", wider_text(m, "system")),
-                                      ("power adapter DC input", "j_dc_in", "j_dc_in_net", wider_text(m, "dc_in"))):
+        for sfx, key, what in bases(m):
+            net = key + "_net"
             if key not in a or (key in ("j_system", "j_dc_in") and not wider_ok(a, pw_lines(runs))):
                 continue
-            rows["energy"].append({**base(), "setting": f"{setting}, {basis}", "decoding": dec,
+            rows["energy"].append({**base(), "setting": setting + sfx, "decoding": dec,
                                    "sampler": "greedy", "engine": a["engine"], "basis": "",
                                    "value": a[key], "source": src + f"; {what}, no idle subtracted"
                                    + (f" (net of idle: {a[net]:.3f} J)" if net in a else "")})
+            if net in a:  # the idle W where the run recorded it (CPU + GPU, with DRAM)
+                idle_w = a.get({"j_cpu_gpu": "idle_cpu_gpu_w", "j_dram": "idle_with_dram_w"}.get(key, ""))
+                rows["energy_net"].append(net_row(base(), setting + sfx, a["engine"], a[key], a[net], idle_w,
+                                                  src + f"; {what}"))
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
                            "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
                            "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "), "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"),
@@ -665,13 +717,22 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
                                                  f"{en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
             for sfx, key, basis in ((", with DRAM and DCS", "j_per_tok_with_dram_dcs", "dram_dcs"),
                                     (", system power", "j_per_tok_system", "system"),
-                                    (", power adapter DC input", "j_per_tok_dc_in", "dc_in")):
+                                    (", power supply input", "j_per_tok_dc_in", "dc_in")):
                 if en.get(key) is None or (basis != "dram_dcs" and not wider_ok(en, pw_lines(runs))):
                     continue
                 rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf + sfx,
                                        "decoding": "plain", "sampler": "", "basis": "", "value": en[key],
                                        "source": f"{src}: 1-token prompt, 1,024-token decode, {wider_text(m, basis, en)}; "
                                                  f"no idle subtracted, over {en['tps']:.1f} tok/s"})
+                if en.get(key + "_net") is not None:
+                    rows["energy_net"].append(net_row(
+                        {k: v for k, v in base.items() if k != "engine"}, "New chat, 1,024-token decode" + suf + sfx,
+                        engine, en[key], en[key + "_net"], (en[key] - en[key + "_net"]) * en["tps"],
+                        f"{src}: 1-token prompt, 1,024-token decode, {wider_text(m, basis, en)}"))
+            rows["energy_net"].append(net_row(  # the chip, net of the idle draw measured before the arm
+                {k: v for k, v in base.items() if k != "engine"}, "New chat, 1,024-token decode" + suf, engine,
+                en["j_per_tok"], (en["all_w"] - en["idle_w"]) / en["tps"], en["idle_w"],
+                f"{src}: 1-token prompt, 1,024-token decode, {chip_text(m)}"))
         mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []
         if (b.get("depth") or {}).get(4096) or (b.get("depth") or {}).get("4096"):
             mem.append(("4k", (b["depth"].get(4096) or b["depth"].get("4096")), "4,096-token prompt, 128-token decode"))
@@ -701,6 +762,128 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
     return rows, clean
 
 
+# ------------------------------------------------------------------ Mac energy suite (decode_energy.py)
+
+# decode_energy.py's bases (j_<k> per round): the setting's suffix; "chip" (CPU + GPU + ANE) is the plain setting,
+# as the bench's 1,024-token decode rows
+DECODE_BASES = (("cpu_gpu", ", CPU and GPU only"), ("chip", ""), ("with_dram", ", with DRAM"),
+                ("with_dram_dcs", ", with DRAM and DCS"), ("system", ", system power"),
+                ("dc_in", ", power supply input"))
+
+
+def arm_label(kind, path):
+    """(model column, format) of a decode_energy.py arm's model: a GGUF's general.name and type, a whittlebin's
+    format from its name, an MLX folder's precision from its config.json, with the runtime (MLX, MLX Swift)."""
+    p = Path(path)
+    if kind == "llama":
+        g = gguf_meta(p) if p.is_file() else {}
+        return gguf_model_id(g.get("name")), g.get("quant") or p.stem
+    if kind == "whittle":
+        f = re.search(r"WTG\d_\d", p.name)
+        return MODEL_ID, f.group(0) if f else p.stem
+    try:
+        c = json.loads((p / "config.json").read_text())
+        q = c.get("quantization") or c.get("quantization_config")
+        prec = f"{q['bits']}-bit" if isinstance(q, dict) and q.get("bits") else "bf16"
+    except (OSError, ValueError):
+        prec = p.name
+    n = p.name.lower()
+    mid = next((v for k, v in (("whittle", MODEL_ID), ("bonsai", "bonsai2-ternary-9b"), ("qwen", "qwen35-9b"))
+                if k in n), None)
+    return mid, ("MLX Swift " if kind == "swift" else "MLX ") + prec
+
+
+def decode_energy_rows(res, by, folder):
+    """decode_energy.py's arms: per arm, the median over its good rounds (on mains, the Mac not busy before it) of
+    tok/s and J per token on every basis, and each basis net of the idle draw measured before the arm."""
+    m = res["machine"]
+    dev, at = m["device"], res["when"][:10]
+    spec = f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}"
+    rows = {k: [] for k in COLS}
+    if res.get("smoke"):
+        return rows, False
+    used = False
+    for name, arm in res["arms"].items():
+        ok = [x for x in res["rounds"].get(name, []) if "tps" in x and not x.get("busy")
+              and (x.get("power") or "AC Power").startswith("AC Power")]
+        if not ok:
+            continue
+        used = True
+        path = arm["model"]["path"] if isinstance(arm["model"], dict) else arm["model"]
+        mid, fmt = (arm.get("model_id"), arm.get("format")) if arm.get("format") else arm_label(arm["kind"], path)
+        setting = f"New chat, {res['n']:,}-token decode, every engine back to back, {fmt}"
+        tps = statistics.median(x["tps"] for x in ok)
+        b = {"device": dev, "model": mid or arm["name"], "at": at, "by": by}
+        src = (f"tools/mac_energy/decode_energy.py on the {dev} ({spec}), on mains: {res['n']:,} tokens from an empty "
+               f"context, {res['rounds_n']} rounds with the arms back to back in alternating order, GPU below 50 C and "
+               f"an idle window before each; the median of {len(ok)} round(s); arm {name}, {Path(path).name}")
+        rows["throughput"].append({**b, "phase": "decode", "setting": setting, "decoding": "plain", "sampler": "",
+                                   "engine": arm["engine"], "basis": "", "value": tps, "source": src})
+        for k, sfx in DECODE_BASES:
+            v = [x.get(f"j_{k}") for x in ok]
+            if None in v:  # a basis left out of any good round is left out
+                continue
+            what = {"cpu_gpu": "macmon cpu_power + gpu_power", "chip": chip_text(m),
+                    "with_dram": f"CPU + GPU + ANE + {dram_text(m)}", "with_dram_dcs": wider_text(m, "dram_dcs"),
+                    "system": wider_text(m, "system", ok[0]), "dc_in": wider_text(m, "dc_in", ok[0])}[k]
+            total = statistics.median(v)
+            nets = [x.get(f"j_{k}_net") for x in ok]
+            net = statistics.median(nets) if None not in nets else None
+            es = f"{src}; {what}, the median power over the decode's window over its tok/s ({tps:.1f}), no idle subtracted"
+            rows["energy"].append({**b, "setting": setting + sfx, "decoding": "plain", "sampler": "",
+                                   "engine": arm["engine"], "basis": "", "value": total,
+                                   "source": es + (f" (net of idle: {net:.4f} J)" if net is not None else "")})
+            if net is not None:
+                idle = [x["idle_w"].get(k) for x in ok if isinstance(x.get("idle_w"), dict)]
+                rows["energy_net"].append(net_row(b, setting + sfx, arm["engine"], total, net,
+                                                  statistics.median(idle) if idle and None not in idle else None, es))
+    rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
+                           "cpu_cores": cpu_cores(m.get("cpu_cores")), "gpu": m["chip"] + " GPU",
+                           "gpu_cores": m.get("gpu_cores"), "metal": (m.get("metal") or "").replace("spdisplays_metal", "Metal "),
+                           "mem_gb": m.get("mem_gb"), "gpu_budget_gb": m.get("gpu_budget_gb"), "os": m.get("os"),
+                           "os_build": m.get("os_build", ""), "power": m.get("power"), "low_power": m.get("low_power", ""),
+                           "engine": "tools/mac_energy/decode_energy.py", "model_file": "", "model_sha256": "",
+                           "model_gb": "", "parity": "", "date": at, "by": by})
+    return rows, used
+
+
+# ------------------------------------------------------------------ images (vision_bench.py)
+
+
+def vision_rows(results, by):
+    """vision_bench.py's runs (one NAME.json each): per image size, the median time to first token and the
+    median energy of one image request, CPU + GPU + ANE and with DRAM, net of idle in the source. Runs from before
+    vision_bench recorded the Mac, its power and the model column give no rows."""
+    rows = {k: [] for k in COLS}
+    used = False
+    for res in results:
+        m = res.get("machine")
+        if not m or res.get("quick") or not all((p or "").startswith("AC Power") for p in res.get("power", [None])):
+            continue
+        used = True
+        dev, at = m["device"], res["date"]
+        spec = f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}"
+        engine = f"{res['name']}: {Path(res['cmd'][0]).name if res.get('cmd') else res['mode']}" + (
+            f" {Path(res['cmd'][1]).name}" if len(res.get("cmd") or []) > 1 else "")
+        b = {"device": dev, "model": res.get("model_id") or MODEL_ID, "engine": engine, "at": at, "by": by}
+        for sz, x in (res.get("by_size") or {}).items():
+            src = (f"tools/vision_bench.py on the {dev} ({spec}), on mains: a {sz} px synthetic image and a one-sentence "
+                   f"question, one token out, thinking off, a fresh image every request, the median of "
+                   f"{len(x['runs'])}; {x['prompt_n'][0]} prompt tokens")
+            rows["vision_ttft"].append({**b, "image": f"{sz} px", "value": x["median_ttft_ms"] / 1000,
+                                        "source": src + f"; text alone {res['text_only']['median_wall_ms']:.0f} ms"})
+            for sfx, key, what in (("", "median_gross_j", chip_text(m)),
+                                   (", with DRAM", "median_gross_j_with_dram", f"CPU + GPU + ANE + {dram_text(m)}")):
+                if x.get(key) is None:
+                    continue
+                net = x.get(key.replace("gross", "net"))
+                rows["vision_energy"].append({**b, "image": f"{sz} px", "workload": "image" + sfx, "value": x[key],
+                                              "source": f"{src}; J per request, {what} over the request, no idle "
+                                                        f"subtracted" + (f" (net of idle: {net:.3f} J)" if net is not None
+                                                                         else "")})
+    return rows, used
+
+
 # ------------------------------------------------------------------ write
 
 
@@ -711,6 +894,17 @@ def load(path):
             return {k.replace("_wall", "_dc_in") if k.startswith(("j_", "mwh_")) else k: fix(v) for k, v in o.items()}
         return [fix(v) for v in o] if isinstance(o, list) else o
     return fix(json.loads(path.read_text()))
+
+
+def vision_results(folder):
+    """The vision_bench.py results in folder (NAME.json files)."""
+    out = []
+    for p in sorted(Path(folder).glob("*.json")):
+        try:
+            out.append(json.loads(p.read_text()))
+        except ValueError:
+            pass
+    return [r for r in out if isinstance(r, dict)]
 
 
 def write(folder, by=None, model_id=MODEL_ID, gguf_model_id=None):
@@ -726,8 +920,13 @@ def write(folder, by=None, model_id=MODEL_ID, gguf_model_id=None):
     elif (folder / "mlx_bench.json").exists():
         res = load(folder / "mlx_bench.json")
         rows, clean = mlx_rows(res, by, folder, res.get("model_id") or model_id)
+    elif (folder / "decode_energy.json").exists():
+        rows, clean = decode_energy_rows(load(folder / "decode_energy.json"), by, folder)
+    elif any("by_size" in r for r in vision_results(folder)):
+        rows, clean = vision_rows([r for r in vision_results(folder) if "by_size" in r], by)
     else:
-        sys.exit(f"{folder}: no device_bench.json, ios_bench.json or mlx_bench.json")
+        sys.exit(f"{folder}: no device_bench.json, ios_bench.json, mlx_bench.json, decode_energy.json or "
+                 f"vision_bench.py results")
     d = folder / "csv"
     d.mkdir(exist_ok=True)
     for name, rs in rows.items():

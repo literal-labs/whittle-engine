@@ -21,22 +21,26 @@ What it runs, in order (--only picks a subset):
   (tokens per joule). With --lookup M, the same three again with prompt lookup on (tg_server
   --lookup M), beside them in the table, with each prompt's rate (lookup pays on the copy prompt);
   parity then also checks that MTP 2 with lookup gives MTP off's tokens.
-- workloads: tg_server with MTP off, 1 and 2 drafts (and with --lookup, each with prompt lookup) on three
-  prompt sets in workloads.json: 12 copy-heavy prompts (edit or test a module and return it), 64 everyday
-  ones (8 categories x 8, the size of the everyday set other ternary-model reports use; 24 before 26 Nov 2026) and 22 coding-agent turns whose answers copy what the context holds. Each prompt
-  through the chat template with thinking off (the server's /v1/render), completed greedily for 256
-  tokens with end of sequence ignored (/v1/completions); a set's
-  rate is its pooled tokens over its pooled decode seconds (the server's own timings), with the pooled
-  draft acceptance. The sets the speculative-decoding comparisons use. --backend mlx-swift runs them on
-  an MLX folder on MLX Swift instead (mlx_swift/'s whittle-mlx-bench, plain decoding), metered the same way:
+- workloads: the prompt sets of workloads.json, by default the Mac energy protocol's subset
+  (tools/mac_energy/run_suite.sh): 4 copy-heavy prompts (edit or test a module and return it), 8 everyday ones
+  (one per category) and 4 coding-agent turns whose answers copy what the context holds; --full-sets takes all
+  of them (12, 64 and 22). Each prompt through the chat template with thinking off (the server's /v1/render),
+  completed greedily for 256 tokens with end of sequence ignored (/v1/completions); a set's rate is its pooled
+  tokens over its pooled decode seconds (the server's own timings), with the pooled draft acceptance, and its
+  energy macmon's over the whole set, prompts included, on every basis, total and net of idle. tg_server's arms
+  (--arms) are by default the protocol's: plain, MTP 1, and MTP 2 with prompt lookup 8; --all-drafting runs
+  MTP off, 1 and 2, each with lookup too (--lookup M, default 8); --no-drafting plain alone. --backend
+  mlx-swift runs them on an MLX folder on MLX Swift instead (mlx_swift/'s whittle-mlx-bench, plain decoding):
     ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-swift \
-        --model <MLX folder> --model-id <model column> --energy-sets --out <dir>
-  --backend llama-server runs a GGUF on a llama.cpp llama-server (PrismML's for PQ2_0) with --server-arms of plain,
-  mtp1-3, mtp2_lookup, mtp3_lookup and ngram; --backend mlx-lm an MLX folder on mlx-lm in this process:
+        --model <MLX folder> --model-id <model column> --out <dir>
+  --backend llama-server runs a GGUF on a llama.cpp llama-server (PrismML's for PQ2_0, or whittle-llama.cpp's for
+  a WTG2_0 GGUF) with --server-arms of plain, mtp1-3, mtp2_lookup, mtp3_lookup and ngram, by default the
+  protocol's plain, mtp3 and mtp3_lookup (a GGUF with an MTP head; --no-drafting for plain alone, --all-drafting
+  for all); --backend mlx-lm an MLX folder on mlx-lm in this process:
     python3 tools/device_bench/tg_device_bench.py --backend llama-server --server <llama.cpp>/build/bin/llama-server \
-        --server-arms plain,mtp1,mtp2,mtp3 --model <GGUF> --model-id <model column> --energy-sets --out <dir>
+        --model <GGUF> --model-id <model column> --out <dir>
     ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-lm \
-        --model <MLX folder> --model-id <model column> --energy-sets --out <dir>
+        --model <MLX folder> --model-id <model column> --out <dir>
 - request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
   prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
@@ -53,6 +57,13 @@ What it runs, in order (--only picks a subset):
   16k/32k TTFT, and the whole set with the 8-bit cache).
 Served chat runs with the 8-bit cache, the default (its prompts are short, so the cache hardly
 matters there), and each arm's engine text names it.
+
+Energy bases: CPU + GPU and CPU + GPU + ANE + DRAM are the headline; with DRAM and DCS beside them; the Mac's
+system power and the power supply's input are supporting data only, counted with the battery not charging and a
+window of 3 s or more (connect the charger straight to the Mac: through a USB-C hub one Mac's dc_in_power read
+bogus). On macmon 0.12.1 sys_power reads as dc_in_power one sample late, and at a change of load sometimes equals
+CPU + GPU + ANE + DRAM + DCS exactly (a stale SMC reading, it seems), so over short windows (--smoke, a short
+prompt set) "system" can be the SoC and DRAM sum.
 
 Served and bench refuse to start on battery or in Low Power Mode (it caps the GPU's clock); an
 idle-power check before each served arm, each bench arm and each energy run flags the result BUSY
@@ -376,25 +387,62 @@ def bench_arms(ctx):
 SERVED_KV = "q8"  # served chat runs with the engine's default cache, named in each arm's engine text
 
 
-def served_arms(ctx):
-    """name, family, model file, server command, MTP drafts, engine text, prompt lookup (M, K) or None.
-    With --lookup, each MTP setting runs a second time with prompt lookup on."""
+def tg_arm(ctx, k, look):
+    """One tg_server arm: name, family, model file, server command, MTP drafts, engine text, prompt lookup (M, K)
+    or None."""
     tg, eng = str(ctx["bin_dir"] / "tg_server"), ctx["engine"]
-    m = str(ctx["model"])
+    name = f"whittle_{'mtp%d' % k if k else 'plain'}" + (f"_lookup{look[0]}" if look else "")
+    text = (f"Whittle tg_server, Metal, whittle-engine {eng}, 8-bit KV cache"
+            + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
+            + ((" + " if k else ", ") + f"prompt {lookup_name(look)}" if look else ""))
+    return (name, "whittle", ctx["model"],
+            [tg, str(ctx["model"]), "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k), *lookup_args(look)],
+            k, text, look)
+
+
+def served_arms(ctx):
+    """The served and request steps' arms (tg_arm's tuple): MTP off, 1 and 2 drafts; with --lookup, each a second
+    time with prompt lookup on."""
     lk = ctx.get("lookup") if (ctx.get("lookup") or (0, 0))[0] else None
-    arms = []
-    for look in ([None, lk] if lk else [None]):
-        for k in (0, 1, 2):
-            if not ctx["model"]:
-                break
-            name = f"whittle_{'mtp%d' % k if k else 'plain'}" + (f"_lookup{look[0]}" if look else "")
-            text = (f"Whittle tg_server, Metal, whittle-engine {eng}, 8-bit KV cache"
-                    + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
-                    + ((" + " if k else ", ") + f"prompt {lookup_name(look)}" if look else ""))
-            arms.append((name, "whittle", ctx["model"],
-                         [tg, m, "--ctx", "4096", "--mtp-greedy", str(k), "--mtp-sampled", str(k), *lookup_args(look)],
-                         k, text, look))
-    return [x for x in arms if x[1] in ctx["families"]]
+    if not ctx["model"] or "whittle" not in ctx["families"]:
+        return []
+    return [tg_arm(ctx, k, look) for look in ([None, lk] if lk else [None]) for k in (0, 1, 2)]
+
+
+# The workloads step's tg_server arms (--arms): the Mac energy protocol's by default, plain, MTP 1, and MTP 2 with
+# prompt lookup 8 (tools/mac_energy/run_suite.sh); --all-drafting: MTP off, 1 and 2, each with lookup too;
+# --no-drafting: plain only.
+TG_ARMS = "plain,mtp1,mtp2_lookup8"
+
+
+def tg_arms_spec(a):
+    """--arms as given, else the protocol's, --all-drafting's or --no-drafting's list."""
+    if a.arms:
+        return a.arms
+    if a.no_drafting:
+        return "plain"
+    if a.all_drafting:
+        m = a.lookup or 8
+        return ",".join(x + suf for suf in ("", f"_lookup{m}") for x in ("plain", "mtp1", "mtp2"))
+    return TG_ARMS
+
+
+def parse_tg_arms(spec, lookup_draft=0):
+    """'plain,mtp1,mtp2_lookup8' -> [(MTP drafts, prompt lookup (M, K) or None)]; raises ValueError."""
+    out = []
+    for x in filter(None, spec.split(",")):
+        m = re.fullmatch(r"(plain|mtp(\d+))(?:_lookup(\d+))?", x)
+        if not m:
+            raise ValueError(f"--arms: {x!r} is not plain, mtpK, plain_lookupM or mtpK_lookupM")
+        out.append((int(m.group(2) or 0), (int(m.group(3)), lookup_draft) if m.group(3) else None))
+    return out
+
+
+def workload_tg_arms(ctx):
+    """The workloads step's tg_server arms (tg_arm's tuple), from --arms."""
+    if not ctx["model"] or "whittle" not in ctx["families"]:
+        return []
+    return [tg_arm(ctx, k, look) for k, look in ctx["tg_arms"]]
 
 
 def gpu_budget():
@@ -631,7 +679,7 @@ class TgServerPrompts:
 
     @staticmethod
     def arms(ctx):
-        return served_arms(ctx)
+        return workload_tg_arms(ctx)
 
     def __init__(self, arm, out):
         self.server = Server(arm[3], out, arm[0])
@@ -766,6 +814,7 @@ class LlamaServerPrompts:
 
 _MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0"]
 _MTP_LOOKUP = ["--spec-type", "draft-mtp,ngram-simple", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0"]
+LLAMA_DEFAULT_ARMS = "plain,mtp3,mtp3_lookup"  # the energy protocol's (tools/mac_energy/run_suite.sh)
 LLAMA_ARMS = {  # name: (llama-server flags, MTP drafts, prompt lookup as bench_csv's [M, K] or None)
     "plain": ([], 0, None),
     "mtp1": ([*_MTP, "--spec-draft-n-max", "1"], 1, None),
@@ -1039,14 +1088,24 @@ def main(families=("whittle",), prog=None):
                                          "whittle-9b-dense.whittlebin, beside --model, if there)")
         ap.add_argument("--no-dense", action="store_true", help="skip the WTG1_0 file (dense) even if it is there")
     ap.add_argument("--everyday-per-category", type=int, default=0, metavar="K",
-                    help="workloads: the first K everyday prompts of each of its 8 categories (default all 8: 64); "
-                         "1 gives 8 prompts, for energy on slow models")
+                    help="workloads: the first K everyday prompts of each of its 8 categories (default 1: 8 prompts, "
+                         "the energy protocol's; with --full-sets all 8: 64)")
     ap.add_argument("--set-prompts", type=int, default=0, metavar="N",
-                    help="workloads: the first N copy-heavy and coding-agent prompts (default all: 12 and 22)")
+                    help="workloads: the first N copy-heavy and coding-agent prompts (default 4, the energy protocol's; "
+                         "with --full-sets all: 12 and 22)")
+    ap.add_argument("--full-sets", action="store_true",
+                    help="workloads: every prompt of the three sets (12 copy-heavy, 64 everyday, 22 coding-agent) instead "
+                         "of the default subset (4, 8 and 4)")
     ap.add_argument("--energy-sets", action="store_true",
                     help="workloads: the energy subset, 8 coding prompts (4 copy-heavy, 4 coding-agent) and 8 everyday "
-                         "ones (one per category): drafting's gains differ by kind of text, so coding and everyday are "
-                         "balanced and reported apart, and pooled as coding; quote everyday chat first")
+                         "ones (one per category), now the default (kept for older commands): drafting's gains differ by "
+                         "kind of text, so coding and everyday are balanced and reported apart; quote everyday chat first")
+    ap.add_argument("--arms", help=f"workloads, tg_server: comma list of plain, mtpK, plain_lookupM, mtpK_lookupM "
+                                   f"(default {TG_ARMS}, the energy protocol's; --lookup-draft applies to the lookup arms)")
+    ap.add_argument("--all-drafting", action="store_true",
+                    help="workloads: every drafting arm, not the protocol's. tg_server: plain, MTP 1 and 2, each with "
+                         "prompt lookup (--lookup M, default 8) too; llama-server: every --server-arms arm")
+    ap.add_argument("--no-drafting", action="store_true", help="workloads: the plain arm only (both servers)")
     ap.add_argument("--backend", choices=tuple(BACKENDS), default="tg_server",
                     help="workloads: what runs the prompt sets. tg_server (default) serves --model; mlx-swift runs an MLX "
                          "folder (--model) on MLX Swift, plain decoding: mlx_swift/'s whittle-mlx-bench, built by "
@@ -1055,13 +1114,23 @@ def main(families=("whittle",), prog=None):
                          "llama-server (--server, --server-arms); mlx-lm runs an MLX folder on mlx-lm in process (the "
                          "venv's python); workloads only")
     ap.add_argument("--server", help="--backend llama-server: the llama-server binary (PrismML's llama.cpp for PQ2_0)")
-    ap.add_argument("--server-arms", default="plain", help=f"--backend llama-server: comma list of {','.join(LLAMA_ARMS)}")
+    ap.add_argument("--server-arms", help=f"--backend llama-server: comma list of {','.join(LLAMA_ARMS)} (default "
+                                          f"{LLAMA_DEFAULT_ARMS}, the energy protocol's, which needs a GGUF with an MTP "
+                                          f"head; --no-drafting for plain alone)")
     ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
                     help=f"the CSVs' model column (default {bench_csv.MODEL_ID}; bonsai2-ternary-9b for Ternary Bonsai 2)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
-    if a.energy_sets:
+    if a.all_drafting and a.no_drafting:
+        ap.error("--all-drafting or --no-drafting, not both")
+    if not a.server_arms:
+        a.server_arms = "plain" if a.no_drafting else ",".join(LLAMA_ARMS) if a.all_drafting else LLAMA_DEFAULT_ARMS
+    try:
+        tg_arms = parse_tg_arms(tg_arms_spec(a), a.lookup_draft)
+    except ValueError as e:
+        ap.error(str(e))
+    if not a.full_sets:  # the energy protocol's subset (--energy-sets, the default since 30 Nov 2026)
         a.everyday_per_category, a.set_prompts = a.everyday_per_category or 1, a.set_prompts or 4
     if a.everyday_per_category or a.set_prompts:
         subset_workloads(a.everyday_per_category, a.set_prompts)
@@ -1154,7 +1223,7 @@ def main(families=("whittle",), prog=None):
         res["files"]["whittle"] = {"file": model.name, "gb": size / 1e9}
     ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families,
            "lookup": (a.lookup, a.lookup_draft), "dense": dense,
-           "server": a.server, "server_arms": a.server_arms.split(",")}
+           "server": a.server, "server_arms": a.server_arms.split(","), "tg_arms": tg_arms}
 
     def save():
         path.write_text(json.dumps(res, indent=1, default=str))
@@ -1203,13 +1272,13 @@ def main(families=("whittle",), prog=None):
         finally:
             save()
             bs.close_power(power)
-    for step, fn, pick in (("workloads", workloads, lambda x: True),
-                           ("request", request_energy, lambda x: x[4] in (0, 2) and not x[6])):
+    for step, fn, source, pick in (("workloads", workloads, BACKENDS[BACKEND].arms, lambda x: True),
+                                   ("request", request_energy, served_arms, lambda x: x[4] in (0, 2) and not x[6])):
         if step not in only:
             continue
         power = bs.POWER = bs.Power()
         try:
-            arms = fn([x for x in BACKENDS[BACKEND].arms(ctx) if pick(x)], out, power, budget)
+            arms = fn([x for x in source(ctx) if pick(x)], out, power, budget)
             for x in arms.values():
                 x["when"] = run["when"]
             res.setdefault(step, {}).update(arms)

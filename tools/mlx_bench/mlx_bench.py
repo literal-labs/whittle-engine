@@ -150,8 +150,11 @@ def swift_run(args, env, what):
 
 
 def swift_job(model, kind, P, N, reps, env, tmp):
-    """The child's job on MLX Swift: the same prompts (the same generator, warm-up first), the same loop."""
+    """The child's job on MLX Swift: the same prompts (the same generator, warm-up first), the same loop. The folder's
+    real path: whittle-mlx-bench fails on a symlinked folder (keyNotFound language_model.lm_head.weight)."""
     import numpy as np
+
+    model = os.path.realpath(model)
 
     if kind == "parity":
         from transformers import AutoTokenizer

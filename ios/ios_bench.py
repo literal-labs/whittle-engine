@@ -40,10 +40,14 @@ Steps (--only picks a subset):
 - energy (with --battery-wh, phone unplugged): J/token of a decode, from an Instruments Power
   Profiler recording of the whole phone (display included) around the job; with --gguf, llama-bench's too.
 - workload_energy (opt-in, with --battery-wh, phone unplugged): whole-phone J per generated token on real
-  prompts, for each --workload-arms arm (and on the dense-trit file with --dense): one Power Profiler
+  prompts, for each arm (by default the Mac energy protocol's Whittle arms: MTP off, MTP 1, and MTP 2 with prompt
+  lookup 8, the last on every set; --all-drafting adds MTP 2 alone and MTP 0 and 1 with lookup 8; --workload-arms
+  names them) (and on the dense-trit file with --dense): one Power Profiler
   recording around each run of up to --energy-chunk prompts of a set (4 by default: over Wi-Fi a recording
   past about 5 minutes drops), over every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
-  coding-agent, against 8 everyday ones; --workload-sets, --everyday-per-category and --set-prompts change it), each prompt's window from its prefill's start to its last token
+  coding-agent, against 8 everyday ones, the Mac protocol's subset; --full-sets takes every prompt, and
+  --workload-sets, --everyday-per-category and --set-prompts change it), each prompt's window from its prefill's
+  start to its last token
   (tg_cli's own times before the job's end), prompts included; the energy behind drafting's speed-up, on
   text the model would really see.
   Both energy steps: a dropped recording is run again, up to --energy-retries times, before it is marked
@@ -507,6 +511,12 @@ def gen(ph, samplers):
                         "ttft_median_s": statistics.median(r["ttft_s"] for r in runs),
                         "accepted": f"{sum(r['accepted'] for r in runs)} of {sum(r['drafts'] for r in runs)}"}
     return g
+
+
+# workload_energy's arms by default: the Mac energy protocol's Whittle arms (tools/mac_energy/run_suite.sh); with
+# --all-drafting, MTP off, 1 and 2, each with prompt lookup 8 too
+ENERGY_ARMS = "mtp0,mtp1,mtp2+lookup8"
+ENERGY_ARMS_ALL = "mtp0,mtp1,mtp2,mtp0+lookup8,mtp1+lookup8,mtp2+lookup8"
 
 
 def parse_arms(spec):
@@ -1378,16 +1388,25 @@ def main():
     ap.add_argument("--full", action="store_true", help="bench: decode at 16k and 32k too")
     ap.add_argument("--only", default=STEPS, help=f"comma list of {STEPS}")
     ap.add_argument("--pause", type=float, default=30, help="seconds after nominal before each timed job")
-    ap.add_argument("--workload-arms", default="mtp0,mtp1,mtp2",
-                    help="workloads: comma list of mtpK or mtpK+lookupM (MTP drafts, prompt lookup's min match)")
+    ap.add_argument("--workload-arms", default=None,
+                    help="workloads and workload_energy: comma list of mtpK or mtpK+lookupM (MTP drafts, prompt lookup's "
+                         "min match); default mtp0,mtp1,mtp2 for workloads and, for workload_energy, the Mac energy "
+                         f"protocol's Whittle arms, {ENERGY_ARMS}")
+    ap.add_argument("--all-drafting", action="store_true",
+                    help=f"workload_energy: every drafting arm, {ENERGY_ARMS_ALL}, not the protocol's three")
+    ap.add_argument("--full-sets", action="store_true",
+                    help="workload_energy: every prompt of each set (12 copy-heavy, 64 everyday, 22 coding-agent), not the "
+                         "protocol's subset (4, 8 and 4)")
     ap.add_argument("--everyday-per-category", type=int, default=0,
                     help="workloads: the first N everyday prompts of each category (3: the 24-prompt set); 0 all")
     ap.add_argument("--settle-policy", help="workloads and workload_energy: every (wait for nominal before each job; "
                                             "the workloads default) or adaptive[:N] (only after a job that ends above "
                                             "nominal, and after N in a row; workload_energy's default, adaptive:4)")
-    ap.add_argument("--lookup-sets", default="copy_heavy,agentic",
+    ap.add_argument("--lookup-sets", default=None,
                     help="workloads and workload_energy: the sets the +lookup arms run on (lookup drafts from the "
-                         "context, so it pays where answers copy it; 'all' for every set)")
+                         "context, so it pays where answers copy it; 'all' for every set); default copy_heavy,agentic "
+                         "for workloads, all for workload_energy (as on the Mac, where MTP 2 + lookup 8 is the "
+                         "protocol's only 2-draft arm)")
     ap.add_argument("--energy-chunk", type=int, default=ENERGY_CHUNK,
                     help="workload_energy: prompts per Power Profiler recording (over Wi-Fi, recordings past about "
                          "5 minutes drop, so keep pieces short)")
@@ -1425,7 +1444,10 @@ def main():
     a = ap.parse_args()
     a.workload_sets_given = a.workload_sets is not None
     a.workload_sets = a.workload_sets or "copy_heavy,everyday"  # the speed step's default
-    lookup_sets = None if a.lookup_sets == "all" else set(filter(None, a.lookup_sets.split(",")))
+    def parse_sets(spec):
+        return None if spec == "all" else set(filter(None, spec.split(",")))
+    lookup_sets = parse_sets(a.lookup_sets or "copy_heavy,agentic")  # workloads
+    energy_lookup_sets = parse_sets(a.lookup_sets or "all")  # workload_energy
     if a.settle_policy:
         Cooling(a.settle_policy)  # a bad policy fails here, before any step runs
     bad = [w for w in a.workload_sets.split(",") if w and w not in db.WORKLOADS]
@@ -1509,7 +1531,7 @@ def main():
         save()
     if "workloads" in only:
         res.setdefault("workloads", {})
-        for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w], parse_arms(a.workload_arms),
+        for k, sets in workloads(ph, [w for w in a.workload_sets.split(",") if w], parse_arms(a.workload_arms or "mtp0,mtp1,mtp2"),
                                  a.everyday_per_category, a.set_prompts, a.settle_policy or "every", lookup_sets).items():
             res["workloads"].setdefault(k, {}).update(sets)
         save()
@@ -1556,8 +1578,9 @@ def main():
             sys.exit(f"workload_energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports "
                      "no battery drain then, so unplug it first")
         power_preflight(ph, out)
-        # energy's own defaults: 8 coding prompts (4 copy-heavy, 4 coding-agent) against 8 everyday ones, since
-        # drafting's gains differ by kind of text (everyday chat is the headline), unless the flags say otherwise
+        # energy's own defaults, the Mac energy protocol's: 8 coding prompts (4 copy-heavy, 4 coding-agent) against 8
+        # everyday ones, since drafting's gains differ by kind of text (everyday chat is the headline), with plain,
+        # MTP 1 and MTP 2 + lookup 8 on every set, unless the flags say otherwise (--full-sets, --all-drafting)
         e_sets = a.workload_sets if a.workload_sets_given else "copy_heavy,everyday,agentic"
         old = res.get("workload_energy") or {}
 
@@ -1569,8 +1592,11 @@ def main():
             save()
         energy_env(ph, a.brightness)
         save_we(workload_energy(ph, out, a.battery_wh, [w for w in e_sets.split(",") if w],
-                                parse_arms(a.workload_arms), a.everyday_per_category or 1, a.set_prompts or 4,
-                                files=energy_files, policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets,
+                                parse_arms(a.workload_arms or (ENERGY_ARMS_ALL if a.all_drafting else ENERGY_ARMS)),
+                                a.everyday_per_category or (0 if a.full_sets else 1),
+                                a.set_prompts or (0 if a.full_sets else 4),
+                                files=energy_files, policy=a.settle_policy or "adaptive:4",
+                                lookup_sets=energy_lookup_sets,
                                 chunk=a.energy_chunk, retries=a.energy_retries, repeats=a.energy_repeats,
                                 checkpoint=save_we))
         ph.env = dict(env)
