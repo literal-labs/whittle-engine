@@ -165,6 +165,20 @@ static void quit(int rc) {
         @"thermal_start": @(thermal_name()), @"avail_mem_start": @(os_proc_available_memory()),
         @"battery_start": battery(), @"time_start": @(NSDate.date.timeIntervalSince1970),
     } mutableCopy];
+    /* WHITTLE_BRIGHTNESS (0 to 1): the display's brightness for this job, set before it starts, since a
+     * whole-phone power reading includes the display (ios_bench.py's energy steps pass --brightness).
+     * iOS keeps an app's setting while the app is in front, and applies it a moment later (read at once,
+     * the old value comes back), so it is read back after half a second and recorded. */
+    const char *bright = getenv("WHITTLE_BRIGHTNESS");
+    if (bright) {
+        const double b = atof(bright);
+        __block double now = -1;
+        dispatch_sync(dispatch_get_main_queue(), ^{ UIScreen.mainScreen.brightness = (CGFloat)b; });
+        usleep(500000);
+        dispatch_sync(dispatch_get_main_queue(), ^{ now = UIScreen.mainScreen.brightness; });
+        info[@"brightness_set"] = @(b);
+        info[@"brightness_read"] = @(now);
+    }
     const int con = dup(2);
     dprintf(con, "[whittle] cli %s: %d args, thermal %s\n", job, argc - 1, thermal_name());
     dispatch_async(dispatch_get_main_queue(), ^{

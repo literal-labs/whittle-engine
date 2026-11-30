@@ -42,10 +42,16 @@ Steps (--only picks a subset):
 - workload_energy (opt-in, with --battery-wh, phone unplugged): whole-phone J per generated token on real
   prompts, for each --workload-arms arm (and on the dense-trit file with --dense): one Power Profiler
   recording around each run of up to --energy-chunk prompts of a set (4 by default: over Wi-Fi a recording
-  past about 5 minutes drops; a dropped piece is run again once), over every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
+  past about 5 minutes drops), over every prompt of the sets (by default 8 coding prompts, 4 copy-heavy and 4
   coding-agent, against 8 everyday ones; --workload-sets, --everyday-per-category and --set-prompts change it), each prompt's window from its prefill's start to its last token
   (tg_cli's own times before the job's end), prompts included; the energy behind drafting's speed-up, on
   text the model would really see.
+  Both energy steps: a dropped recording is run again, up to --energy-retries times, before it is marked
+  missing; the results are saved after every recording; --energy-repeats N runs every arm N times in one
+  sitting, the order alternating round by round, and reports the mean and the spread; --brightness sets
+  the display's brightness from the app for every energy job (whole-phone power includes the display);
+  --energy-files picks the release file, the dense one or both, and a later run's arms join the earlier
+  ones in the results without replacing a measured arm with a missing one.
 - memory (with --vision): the app's memory against iOS's limit with the language model alone and with the
   vision tower beside it, set up as tg_server sets them up, through a chat turn with a 640 x 480 image and a
   1600 x 1220 one (WhittleBench's vismem protocol): in use (the physical footprint, what iOS counts) and left
@@ -656,84 +662,162 @@ def dense_step(ph, res, greedy_only):
         ph.model = "@model"
 
 
-def energy(ph, out, wh, tokens, gguf=False, dense=False):
-    """Joules per token of a tokens-long decode (Whittle's tg_cli; with gguf, llama-bench's on the GGUF too),
-    from an Instruments Power Profiler recording around each job (xctrace, all processes). iOS samples
-    the whole phone's power (SoC, memory, display at its current brightness, radios) as %/hr of battery
-    charge, about once a second; wh, the battery's capacity in Wh, turns it into watts. It is a battery
-    drain rate, so it reads 0 on external power: the phone must be unplugged. The decode's window is
-    the last `seconds` before the job's end (the tool's own timing). No per-process or per-subsystem
-    figure in watts: the trace's per-process table is a unitless impact score, empty for all processes."""
-    jobs = [("whittle", ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)], {"WHITTLE_KV": KV_BENCH})]
-    if dense:  # the same decode on the WTG1_0 file (dense)
-        jobs.append(("dense", list(jobs[0][1]), dict(jobs[0][2])))
+ENERGY_RETRIES = 3  # times a dropped recording is run again before it is marked missing
+EXTERNAL_POWER = "on external power (iOS reports no battery drain then): unplug the phone"
+
+
+def combine_rounds(rs, keys):
+    """One result from several rounds of the same measurement: the mean of each of keys over the rounds that
+    measured it, with each round's value beside it (keys + "_rounds") for the spread. A single round is
+    returned as it is; when every round is missing, the last one is (its reason)."""
+    got = [x for x in rs if "missing" not in x]
+    if len(rs) == 1 or not got:
+        return rs[-1]
+    c = dict(got[-1])
+    for k in keys:
+        v = [x[k] for x in got if x.get(k) is not None]
+        if v:
+            c[k], c[k + "_rounds"] = statistics.mean(v), v
+    c["rounds"], c["rounds_missing"] = len(got), len(rs) - len(got)
+    if "thermal" in got[0]:
+        c["thermal"] = [got[0]["thermal"][0], got[-1]["thermal"][1]]
+    return c
+
+
+def spread(x, k, p):
+    """A value with its rounds' range beside it when there were several: "0.231 (0.226–0.236)"."""
+    v = x.get(k)
+    if v is None:
+        return "–"
+    r = x.get(k + "_rounds")
+    return f"{v:.{p}f}" + (f" ({min(r):.{p}f}–{max(r):.{p}f})" if r and len(r) > 1 else "")
+
+
+def with_retries(what, attempt_fn, retries, between):
+    """attempt_fn() -> a result dict, "missing" in it when it failed; runs it again (after between()) up to
+    retries times while it fails for a reason a rerun can fix, so a dropped recording costs one rerun, not the
+    measurement. A phone on external power is not retried: it needs unplugging."""
+    for k in range(retries + 1):
+        e = attempt_fn()
+        if "missing" not in e or e["missing"] == EXTERNAL_POWER:
+            break
+        log(f"{what}: {e['missing']}" + (f"; again ({k + 1} of {retries})" if k < retries else ""))
+        if k < retries:
+            between()
+    e["attempts"] = k + 1
+    return e
+
+
+ENERGY_KEYS = ("tps", "pct_per_1k_tokens", "W", "idle_W", "J_per_token", "J_per_token_above_idle", "brightness")
+
+
+def energy(ph, out, wh, tokens, gguf=False, files=("model",), retries=ENERGY_RETRIES, repeats=1, checkpoint=None):
+    """Joules per token of a tokens-long decode (Whittle's tg_cli on each of files, "model" and/or "dense"; with
+    gguf, llama-bench's on the GGUF too), from an Instruments Power Profiler recording around each job (xctrace,
+    all processes). iOS samples the whole phone's power (SoC, memory, display at its current brightness,
+    radios) as %/hr of battery charge, about once a second; wh, the battery's capacity in Wh, turns it into
+    watts. It is a battery drain rate, so it reads 0 on external power: the phone must be unplugged. The
+    decode's window is the last `seconds` before the job's end (the tool's own timing). No per-process or
+    per-subsystem figure in watts: the trace's per-process table is a unitless impact score, empty for all
+    processes. A failed recording is run again up to retries times; with repeats, every side runs that many
+    times, the order alternating round by round, and the result is the mean with each round's value kept.
+    checkpoint(res) is called after every recording, so a later failure loses nothing measured."""
+    base = ["--time", f"decode:0:{tokens}", "--reps", "1", "--ctx", str(tokens + 32)]
+    jobs = [(s, list(base), {"WHITTLE_KV": KV_BENCH}) for s, f in (("whittle", "model"), ("dense", "dense")) if f in files]
     if gguf:
         jobs.append(("llama", ["-m", f"@docs/{LLAMA_GGUF}", "-p", "0", "-n", str(tokens), *LLAMA_FLAGS],
                      {"WHITTLE_TOOL": "llama-bench"}))
     res = {"battery_wh": wh, "tokens": tokens, "method": "xctrace Power Profiler, SystemPowerLevel (%/hr of battery, ~1 s)",
-           "covers": "whole phone, display on"}
+           "covers": "whole phone, display on", "repeats": repeats}
     (out / "energy").mkdir(exist_ok=True)
-    for side, args, env in jobs:
-        settle(ph.dev, ph.pause)
-        trace = out / "energy" / f"{side}_{datetime.datetime.now():%H%M%S}.trace"
-        rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
-                        "--all-processes", "--time-limit", "30m", "--output", str(trace)])
-        if not rec.started:
-            rec.stop(timeout=30)
-            res[side] = {"missing": f"Instruments did not start recording: {recorder_error(rec)}", "tps": 0.0,
-                         "thermal": ["?", "?"]}
-            log(f"energy {side}: {res[side]['missing']}")
-            continue
-        time.sleep(POWER_LEAD_S)
-        failed = None
-        try:
-            ph.model = DENSE if side == "dense" else "@model"
-            o, _, info = ph.run(f"energy_{side}", args, env=env, timed=False)
-            time.sleep(3)
-        except Exception as ex:  # one side failing (a llama-bench built without support, a crash) keeps the others
-            failed = str(ex).splitlines()[0][:300]
-        finally:
-            ph.model = "@model"
-            saved = rec.stop()  # ^C: xctrace stops and saves
-        if not failed and (not saved or "disconnected" in rec.log.lower()):
-            failed = f"the power recording failed: {recorder_error(rec)}"
-        if failed:
-            res[side] = {"missing": f"the job failed: {failed}", "tps": 0.0, "thermal": ["?", "?"]}
-            log(f"energy {side}: {res[side]['missing']}")
-            continue
-        if side in ("whittle", "dense"):
-            sec = last_json(o)["seconds"]
-        else:
-            r = json.loads(o.strip().splitlines()[-1])
-            sec = r["n_gen"] / r["avg_ts"]
-        try:
-            smp = power_samples(trace)
-        except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
-            res[side] = {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]}): {recorder_error(rec)}",
-                         "tps": tokens / sec, "thermal": [info["thermal_start"], info["thermal_end"]]}
-            log(f"energy {side}: {res[side]['missing']}")
-            continue
-        a, b = info["time_end"] - sec, info["time_end"]
-        pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
-        e = {"seconds": sec, "tps": tokens / sec, "pct_per_hr": pct, "idle_pct_per_hr": idle,
-             "brightness": mean_over(smp, a, b, k=3), "samples": len(smp), "trace": str(trace.relative_to(out)),
-             "thermal": [info["thermal_start"], info["thermal_end"]], "battery": [info["battery_start"], info["battery_end"]]}
-        if any(x["state"] != "unplugged" for x in e["battery"]):
-            e["missing"] = "on external power (iOS reports no battery drain then): unplug the phone"
-        elif pct is None:
-            e["missing"] = "no power samples in the decode's window"
-        else:
-            # battery percent a thousand tokens take: needs no capacity, and compares engines on one phone
-            e["pct_per_1k_tokens"] = pct * sec / 3600 / tokens * 1000
-            if wh:  # with the battery's capacity: watts and joules
-                W, Wi = pct / 100 * wh, (idle or 0) / 100 * wh
-                e |= {"W": W, "J_per_token": W * sec / tokens, "idle_W": Wi if idle is not None else None,
-                      "J_per_token_above_idle": (W - Wi) * sec / tokens if idle is not None else None}
-        res[side] = e
-        log(f"energy {side}: {tokens / sec:.1f} tok/s, power {pct} %/hr (idle {idle}), {len(smp)} samples: "
-            + (e["missing"] if "missing" in e else f"{e['pct_per_1k_tokens']:.3f}% of the battery per 1,000 tokens"
-               + (f", {e['W']:.2f} W, {e['J_per_token']:.3f} J/token" if "W" in e else " (no --battery-wh: no watts)")))
+    rounds = {side: [] for side, _, _ in jobs}
+    for r in range(repeats):
+        for side, args, env in (jobs if r % 2 == 0 else jobs[::-1]):
+            what = f"energy {side}" + (f" round {r + 1}" if repeats > 1 else "")
+            e = with_retries(what, lambda: energy_side(ph, out, wh, tokens, side, args, env), retries,
+                             lambda: settle(ph.dev, ph.pause))
+            rounds[side].append(e)
+            res[side] = combine_rounds(rounds[side], ENERGY_KEYS)
+            log(f"{what}: " + (e["missing"] if "missing" in e else f"{e['tps']:.1f} tok/s, "
+                f"{e['pct_per_1k_tokens']:.3f}% of the battery per 1,000 tokens"
+                + (f", {e['W']:.2f} W, {e['J_per_token']:.3f} J/token" if "W" in e else " (no --battery-wh: no watts)")))
+            if checkpoint:
+                checkpoint(res)
     return res
+
+
+def energy_side(ph, out, wh, tokens, side, args, env):
+    """One recording around one energy job; its result, with "missing" saying why when there is no number."""
+    settle(ph.dev, ph.pause)
+    trace = out / "energy" / f"{side}_{datetime.datetime.now():%H%M%S}.trace"
+    rec = Recorder(["xcrun", "xctrace", "record", "--instrument", "Power Profiler", "--device", xctrace_device(ph.dev),
+                    "--all-processes", "--time-limit", "30m", "--output", str(trace)])
+    if not rec.started:
+        rec.stop(timeout=30)
+        return {"missing": f"Instruments did not start recording: {recorder_error(rec)}", "tps": 0.0, "thermal": ["?", "?"]}
+    time.sleep(POWER_LEAD_S)
+    failed = None
+    try:
+        ph.model = DENSE if side == "dense" else "@model"
+        o, _, info = ph.run(f"energy_{side}", args, env=env, timed=False)
+        time.sleep(3)
+    except Exception as ex:  # one side failing (a llama-bench built without support, a crash) keeps the others
+        failed = str(ex).splitlines()[0][:300]
+    finally:
+        ph.model = "@model"
+        saved = rec.stop()  # ^C: xctrace stops and saves
+    if not failed and (not saved or "disconnected" in rec.log.lower()):
+        failed = f"the power recording failed: {recorder_error(rec)}"
+    if failed:
+        return {"missing": f"the job failed: {failed}", "tps": 0.0, "thermal": ["?", "?"]}
+    if side in ("whittle", "dense"):
+        sec = last_json(o)["seconds"]
+    else:
+        r = json.loads(o.strip().splitlines()[-1])
+        sec = r["n_gen"] / r["avg_ts"]
+    try:
+        smp = power_samples(trace)
+    except (subprocess.CalledProcessError, AttributeError, ET.ParseError) as ex:
+        return {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]}): {recorder_error(rec)}",
+                "tps": tokens / sec, "thermal": [info["thermal_start"], info["thermal_end"]]}
+    a, b = info["time_end"] - sec, info["time_end"]
+    pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
+    e = {"seconds": sec, "tps": tokens / sec, "pct_per_hr": pct, "idle_pct_per_hr": idle,
+         "brightness": mean_over(smp, a, b, k=3), "brightness_set": info.get("brightness_set"),
+         "samples": len(smp), "trace": str(trace.relative_to(out)),
+         "thermal": [info["thermal_start"], info["thermal_end"]], "battery": [info["battery_start"], info["battery_end"]]}
+    if any(x["state"] != "unplugged" for x in e["battery"]):
+        e["missing"] = EXTERNAL_POWER
+    elif pct is None:
+        e["missing"] = "no power samples in the decode's window"
+    else:
+        # battery percent a thousand tokens take: needs no capacity, and compares engines on one phone
+        e["pct_per_1k_tokens"] = pct * sec / 3600 / tokens * 1000
+        if wh:  # with the battery's capacity: watts and joules
+            W, Wi = pct / 100 * wh, (idle or 0) / 100 * wh
+            e |= {"W": W, "J_per_token": W * sec / tokens, "idle_W": Wi if idle is not None else None,
+                  "J_per_token_above_idle": (W - Wi) * sec / tokens if idle is not None else None}
+    return e
+
+
+def energy_env(ph, brightness):
+    """The energy steps' launches set the display's brightness (WhittleBench applies WHITTLE_BRIGHTNESS
+    before the job and records what it set), so whole-phone figures compare across runs and phones."""
+    if brightness >= 0:
+        ph.env = {**ph.env, "WHITTLE_BRIGHTNESS": f"{brightness:g}"}
+
+
+def merge_measured(old, new):
+    """Earlier results ({name: result}) with a later run's on top, except that a later missing one does not
+    replace an earlier measured one (a rerun that drops keeps what was measured, and says so)."""
+    m = dict(old or {})
+    for k, v in new.items():
+        if "missing" in v and k in m and "missing" not in m[k]:
+            m[k] = {**m[k], "rerun_missing": v["missing"]}
+            log(f"  {k}: kept the earlier measurement (this run's: {v['missing']})")
+        else:
+            m[k] = v
+    return m
 
 
 class Recorder:
@@ -815,91 +899,126 @@ def power_preflight(ph, out):
 ENERGY_CHUNK = 4  # prompts per Power Profiler recording: over Wi-Fi, recordings past about 5 minutes drop
 
 
-def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, dense=False, policy="adaptive:4",
-                    lookup_sets=None, chunk=ENERGY_CHUNK, retries=1):
-    """Whole-phone J per generated token on real prompts: for each arm (and each on the dense-trit file with
-    dense), the sets' prompts run back to back while the phone stays at nominal; after a prompt that ends above
-    it (drafting heats the phone within a few prompts, plain decoding does not), the next waits for nominal,
-    outside every prompt's window, so each starts cool. The prompts are recorded in short pieces, one Power
-    Profiler recording around each run of up to `chunk` prompts of one set: over Wi-Fi a recording past about
-    5 minutes tends to drop, and a dropped piece is run again (up to `retries` times) without losing the rest
-    of the arm. A prompt's energy is the phone's mean power over its window, from its prefill's start to its
-    last token (its ttft plus its decode seconds before the job's end), times that window; a set's is the sum
-    over its prompts divided by the tokens they generated, so prompts' prefill is included and the app's
-    launches between jobs are not."""
+SET_KEYS = ("tps", "pct_per_1k_tokens", "J_per_token", "J_per_token_above_idle")
+
+
+def workload_energy(ph, out, wh, sets, arms, per_category=0, set_prompts=0, files=("model",), policy="adaptive:4",
+                    lookup_sets=None, chunk=ENERGY_CHUNK, retries=ENERGY_RETRIES, repeats=1, checkpoint=None):
+    """Whole-phone J per generated token on real prompts: for each arm (on each of files, the release file
+    "model" and/or the dense-trit one "dense"), the sets' prompts run back to back while the phone stays at
+    nominal; after a prompt that ends above it (drafting heats the phone within a few prompts, plain decoding
+    does not), the next waits for nominal, outside every prompt's window, so each starts cool. The prompts are
+    recorded in short pieces, one Power Profiler recording around each run of up to `chunk` prompts of one set:
+    over Wi-Fi a recording past about 5 minutes tends to drop, and a dropped piece is run again (up to `retries`
+    times) without losing the rest of the arm. A prompt's energy is the phone's mean power over its window, from
+    its prefill's start to its last token (its ttft plus its decode seconds before the job's end), times that
+    window; a set's is the sum over its prompts divided by the tokens they generated, so prompts' prefill is
+    included and the app's launches between jobs are not. With repeats, every arm runs that many times in this
+    sitting, the order alternating round by round; each set's figures are the mean over the rounds, with each
+    round's value kept for the spread. checkpoint(res) is called after every arm, and every piece's runs are
+    written to energy/ as soon as its recording is read, so a later failure loses nothing measured."""
     res = {"battery_wh": wh, "method": "xctrace Power Profiler, SystemPowerLevel (%/hr of battery, ~1 s)",
-           "covers": "whole phone, display on", "tokens": db.WORKLOAD_TOKENS, "chunk": chunk,
+           "covers": "whole phone, display on", "tokens": db.WORKLOAD_TOKENS, "chunk": chunk, "repeats": repeats,
            "sets": {w: len(workload_prompts(w, per_category, set_prompts)) for w in sets}, "arms": {}}
     (out / "energy").mkdir(exist_ok=True)
-    for model, pre in [("@model", "")] + ([(DENSE, "dense_")] if dense else []):
-        for name, drafts, look in arms:
-            arm = pre + name
-            pieces = []  # (set, [(prompt index, prompt)]) of at most `chunk` prompts each
-            for wname in sets:
-                if look and lookup_sets is not None and wname not in lookup_sets:
-                    continue
-                ps = list(enumerate(workload_prompts(wname, per_category, set_prompts)))
-                c = max(1, chunk)
-                pieces += [(wname, ps[k:k + c]) for k in range(0, len(ps), c)]
-            runs, traces, idles, failed, retried = [], [], [], None, 0
-            cool = Cooling(policy)
-            settle(ph.dev, ph.pause)
-            cool.since = 0  # settled just before the first recording
-            for wname, piece in pieces:
-                for attempt in range(retries + 1):
-                    got, why = workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool)
-                    if got:
-                        break
-                    log(f"workload energy {arm} {wname} {piece[0][0]}-{piece[-1][0]}: {why}"
-                        + ("; again" if attempt < retries else ""))
-                    if attempt < retries:
-                        retried += 1
-                        settle(ph.dev, ph.pause)
-                        cool.since = 0
-                if not got:
-                    failed = f"{wname} prompts {piece[0][0]}-{piece[-1][0]}: {why}"
-                    break
-                pr, trace, idle = got
-                runs += pr
-                traces.append(str(trace.relative_to(out)))
-                if idle is not None:
-                    idles.append(idle)
-            if failed:
-                res["arms"][arm] = {"missing": f"a recording failed: {failed}"}
-                log(f"workload energy {arm}: {failed}")
-                continue
-            idle = statistics.mean(idles) if idles else None
-            a = res["arms"][arm] = {"drafts": drafts, "lookup": look, "file": "dense" if pre else "model",
-                                    "traces": traces, "retried": retried, "samples": sum(r["samples"] for r in runs),
-                                    "thermal": [runs[0]["thermal"][0], runs[-1]["thermal"][1]], "sets": {}}
-            if any(x["state"] != "unplugged" for r in runs for x in r["battery"]):
-                a["missing"] = "on external power (iOS reports no battery drain then): unplug the phone"
-            a["settle_policy"] = policy
-            for wname in sets:
-                rs = [r for r in runs if r["set"] == wname]
-                if not rs:
-                    continue
-                pct_s = sec = 0.0
-                for r in rs:
-                    if r["pct"] is None:
-                        continue
-                    pct_s, sec = pct_s + r["pct"] * r["window_s"], sec + r["window_s"]
-                n = sum(r["n_gen"] for r in rs)
-                d, acc = sum(r["drafts"] for r in rs), sum(r["accepted"] for r in rs)
-                x = a["sets"][wname] = {"prompts": len(rs), "tokens": n, "seconds": sec, "drafts": d, "accepted": acc,
-                                        "tps": n / sum(r["n_gen"] / r["tps"] for r in rs), "runs": rs}
-                if sec and n and "missing" not in a:
-                    x["pct_per_1k_tokens"] = pct_s / 3600 / n * 1000
-                    if wh:
-                        x["J_per_token"] = pct_s / 100 * wh / n
-                        if idle is not None:
-                            x["J_per_token_above_idle"] = (pct_s - idle * sec) / 100 * wh / n
-            if wh and idle is not None:
-                a["idle_W"] = idle / 100 * wh
-            log(f"workload energy {arm}: " + (a["missing"] if "missing" in a else ", ".join(
-                f"{w} {v['tps']:.1f} tok/s" + (f" {v['J_per_token']:.3f} J/token" if "J_per_token" in v else "")
-                for w, v in a["sets"].items())) + (f" ({retried} piece(s) run again)" if retried else ""))
+    arm_runs = [(model, pre + name, drafts, look) for model, pre, f in (("@model", "", "model"), (DENSE, "dense_", "dense"))
+            if f in files for name, drafts, look in arms]
+    rounds = {arm: [] for _, arm, _, _ in arm_runs}
+    for r in range(repeats):
+        for model, arm, drafts, look in (arm_runs if r % 2 == 0 else arm_runs[::-1]):
+            tag = f"{arm}" + (f" round {r + 1}" if repeats > 1 else "")
+            a = workload_arm(ph, out, wh, sets, per_category, set_prompts, policy, lookup_sets, chunk, retries,
+                             model, arm, drafts, look, tag, f"{arm}_r{r + 1}")
+            rounds[arm].append(a)
+            res["arms"][arm] = combine_arm(rounds[arm])
+            if checkpoint:
+                checkpoint(res)
     return res
+
+
+def combine_arm(rs):
+    """An arm's rounds as one result: its sets' figures averaged over the rounds that measured them."""
+    c = combine_rounds(rs, ("idle_W",))
+    got = [x for x in rs if "missing" not in x]
+    if len(got) > 1:
+        c["sets"] = {w: combine_rounds([x["sets"][w] for x in got if w in x["sets"]], SET_KEYS) for w in got[-1]["sets"]}
+        c["traces"] = [t for x in got for t in x["traces"]]
+        c["retried"] = sum(x["retried"] for x in got)
+    return c
+
+
+def workload_arm(ph, out, wh, sets, per_category, set_prompts, policy, lookup_sets, chunk, retries,
+                 model, arm, drafts, look, tag, stem):
+    """One round of one arm over the sets, in pieces; its result, with "missing" when a piece failed every try."""
+    pieces = []  # (set, [(prompt index, prompt)]) of at most `chunk` prompts each
+    for wname in sets:
+        if look and lookup_sets is not None and wname not in lookup_sets:
+            continue
+        ps = list(enumerate(workload_prompts(wname, per_category, set_prompts)))
+        c = max(1, chunk)
+        pieces += [(wname, ps[k:k + c]) for k in range(0, len(ps), c)]
+    runs, traces, idles, failed, retried = [], [], [], None, 0
+    cool = Cooling(policy)
+    settle(ph.dev, ph.pause)
+    cool.since = 0  # settled just before the first recording
+    for wname, piece in pieces:
+        for attempt in range(retries + 1):
+            got, why = workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool)
+            if got:
+                break
+            log(f"workload energy {tag} {wname} {piece[0][0]}-{piece[-1][0]}: {why}"
+                + (f"; again ({attempt + 1} of {retries})" if attempt < retries else ""))
+            if attempt < retries:
+                retried += 1
+                settle(ph.dev, ph.pause)
+                cool.since = 0
+        if not got:
+            failed = f"{wname} prompts {piece[0][0]}-{piece[-1][0]}: {why}"
+            break
+        pr, trace, idle = got
+        runs += pr
+        traces.append(str(trace.relative_to(out)))
+        if idle is not None:
+            idles.append(idle)
+        # every recording's numbers on disk as soon as they are read
+        (out / "energy" / f"workloads_{stem}.runs.json").write_text(json.dumps(
+            {"arm": arm, "runs": runs, "traces": traces, "idle_pct_per_hr": idles}, indent=1))
+    if failed:
+        log(f"workload energy {tag}: {failed}")
+        return {"missing": f"a recording failed after {retries + 1} tries: {failed}", "traces": traces, "retried": retried}
+    idle = statistics.mean(idles) if idles else None
+    a = {"drafts": drafts, "lookup": look, "file": "dense" if model == DENSE else "model",
+         "traces": traces, "retried": retried, "samples": sum(r["samples"] for r in runs),
+         "thermal": [runs[0]["thermal"][0], runs[-1]["thermal"][1]], "sets": {},
+         "brightness_set": runs[0].get("brightness_set")}
+    if any(x["state"] != "unplugged" for r in runs for x in r["battery"]):
+        a["missing"] = EXTERNAL_POWER
+    a["settle_policy"] = policy
+    for wname in sets:
+        rs = [r for r in runs if r["set"] == wname]
+        if not rs:
+            continue
+        pct_s = sec = 0.0
+        for r in rs:
+            if r["pct"] is None:
+                continue
+            pct_s, sec = pct_s + r["pct"] * r["window_s"], sec + r["window_s"]
+        n = sum(r["n_gen"] for r in rs)
+        d, acc = sum(r["drafts"] for r in rs), sum(r["accepted"] for r in rs)
+        x = a["sets"][wname] = {"prompts": len(rs), "tokens": n, "seconds": sec, "drafts": d, "accepted": acc,
+                                "tps": n / sum(r["n_gen"] / r["tps"] for r in rs), "runs": rs}
+        if sec and n and "missing" not in a:
+            x["pct_per_1k_tokens"] = pct_s / 3600 / n * 1000
+            if wh:
+                x["J_per_token"] = pct_s / 100 * wh / n
+                if idle is not None:
+                    x["J_per_token_above_idle"] = (pct_s - idle * sec) / 100 * wh / n
+    if wh and idle is not None:
+        a["idle_W"] = idle / 100 * wh
+    log(f"workload energy {tag}: " + (a["missing"] if "missing" in a else ", ".join(
+        f"{w} {v['tps']:.1f} tok/s" + (f" {v['J_per_token']:.3f} J/token" if "J_per_token" in v else "")
+        for w, v in a["sets"].items())) + (f" ({retried} piece(s) run again)" if retried else ""))
+    return a
 
 
 def workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool):
@@ -926,7 +1045,8 @@ def workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool):
             cool.after(info)
             runs.append({"set": wname, "prompt": i, **st, "time_end": info["time_end"],
                          "thermal": [info["thermal_start"], info["thermal_end"]],
-                         "battery": [info["battery_start"], info["battery_end"]]})
+                         "battery": [info["battery_start"], info["battery_end"]],
+                         "brightness_set": info.get("brightness_set")})
         time.sleep(3)
     except Exception as ex:
         failed = f"a job failed: {str(ex).splitlines()[0][:300]}"
@@ -956,7 +1076,9 @@ def workload_energy_table(we):
     names = list(we["sets"])
     L = [f"## Energy on the prompt sets (whole phone, display on; {we['method']}; battery {we.get('battery_wh')} Wh)", "",
          f"Each set's prompts ({', '.join(f'{n} {k}' for k, n in we['sets'].items())}) through the chat template, "
-         f"thinking off, greedy, {we['tokens']} tokens; J per generated token over each prompt's prefill and decode.", "",
+         f"thinking off, greedy, {we['tokens']} tokens; J per generated token over each prompt's prefill and decode"
+         + (f"; mean of {we['repeats']} rounds in one sitting, their range in brackets" if we.get("repeats", 1) > 1 else "")
+         + ".", "",
          "| Arm | " + " | ".join(f"{w} tok/s | {w} J/token" for w in names) + " | coding J/token, pooled | Thermal |",
          "|---|" + "---|---|" * len(names) + "---|---|"]
     for arm, a in we["arms"].items():
@@ -966,7 +1088,7 @@ def workload_energy_table(we):
         cells = []
         for w in names:
             x = a["sets"].get(w) or {}
-            cells += [f"{x['tps']:.1f}" if x else "-", f"{x['J_per_token']:.3f}" if "J_per_token" in x else "-"]
+            cells += [f"{x['tps']:.1f}" if x else "-", spread(x, "J_per_token", 3) if "J_per_token" in x else "-"]
         xs = [a["sets"].get(w) or {} for w in ("copy_heavy", "agentic")]
         if all("J_per_token" in x for x in xs):  # coding, pooled: copy-heavy and coding-agent, energy over tokens
             a["coding_J_per_token"] = sum(x["J_per_token"] * x["tokens"] for x in xs) / sum(x["tokens"] for x in xs)
@@ -998,11 +1120,13 @@ def energy_table(en):
             L.append(f"| {side} | {e['tps']:.1f} | missing: {e['missing']} | | | | | | {' → '.join(e['thermal'])} |")
             continue
         f = lambda v, p: "–" if v is None else f"{v:.{p}f}"  # noqa: E731
-        L.append(f"| {side} | {e['tps']:.1f}{mark(e['thermal'])} | {f(e.get('pct_per_1k_tokens'), 3)} | {f(e.get('W'), 2)} | "
-                 f"{f(e.get('idle_W'), 2)} | {f(e.get('J_per_token'), 3)} | {f(e.get('J_per_token_above_idle'), 3)} | "
-                 f"{f(e['brightness'], 0)}% | "
+        L.append(f"| {side} | {e['tps']:.1f}{mark(e['thermal'])} | {spread(e, 'pct_per_1k_tokens', 3)} | {f(e.get('W'), 2)} | "
+                 f"{f(e.get('idle_W'), 2)} | {spread(e, 'J_per_token', 3)} | {spread(e, 'J_per_token_above_idle', 3)} | "
+                 f"{f(e.get('brightness'), 0)}% | "
                  f"{' → '.join(e['thermal'])} |")
-    L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone.", ""]
+    L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone."
+          + (f" Mean of {en['repeats']} rounds in one sitting, the order alternating; their range in brackets."
+             if en.get("repeats", 1) > 1 else ""), ""]
     if any("*" in l for l in L[4:]):
         L += [footnote(), ""]
     return "\n".join(L)
@@ -1266,7 +1390,19 @@ def main():
                          "context, so it pays where answers copy it; 'all' for every set)")
     ap.add_argument("--energy-chunk", type=int, default=ENERGY_CHUNK,
                     help="workload_energy: prompts per Power Profiler recording (over Wi-Fi, recordings past about "
-                         "5 minutes drop, so keep pieces short); a dropped piece is run again once")
+                         "5 minutes drop, so keep pieces short)")
+    ap.add_argument("--energy-retries", type=int, default=ENERGY_RETRIES,
+                    help="energy and workload_energy: times a dropped recording is run again before it is marked missing")
+    ap.add_argument("--energy-repeats", type=int, default=1,
+                    help="energy and workload_energy: run every arm N times in this sitting (the order alternating "
+                         "round by round) and report the mean and the range")
+    ap.add_argument("--energy-files", default=None,
+                    help="energy and workload_energy: model, dense or model,dense (default: model, and dense with "
+                         "--dense); rerun one file's arms without rerunning the other's")
+    ap.add_argument("--brightness", type=float, default=0.5,
+                    help="energy and workload_energy: the display brightness (0 to 1) the app sets for every job, "
+                         "since whole-phone power includes the display; turn Auto-Brightness off "
+                         "(Settings > Accessibility > Display & Text Size); a negative value leaves it as it is")
     ap.add_argument("--set-prompts", type=int, default=0,
                     help="workloads and workload_energy: the first N copy-heavy and coding-agent prompts; 0 all")
     ap.add_argument("--workload-sets", default=None,
@@ -1304,6 +1440,15 @@ def main():
         sys.exit("--settle is nominal or idle:SECONDS")
     if "dense" in a.only.split(",") and not a.dense:
         sys.exit("--only dense needs --dense, the Mac's copy of the WTG1_0 file (dense)")
+    energy_files = tuple(filter(None, (a.energy_files or ("model,dense" if a.dense else "model")).split(",")))
+    if not energy_files or set(energy_files) - {"model", "dense"}:
+        sys.exit("--energy-files is model, dense or model,dense")
+    if "dense" in energy_files and not a.dense:
+        sys.exit("--energy-files dense needs --dense, the Mac's copy of the WTG1_0 file (dense) that is on the phone")
+    if a.energy_repeats < 1 or a.energy_retries < 0:
+        sys.exit("--energy-repeats is 1 or more and --energy-retries 0 or more")
+    if a.brightness > 1:
+        sys.exit("--brightness is between 0 and 1 (a negative value leaves the phone's as it is)")
     if "memory" in a.only.split(",") and not a.vision:
         sys.exit("memory needs --vision: the Mac's copy of the vision whittlebin on the phone (or pushed with --push-model)")
     dev = a.device or find_iphone()
@@ -1392,10 +1537,20 @@ def main():
             sys.exit(f"energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports no "
                      "battery drain then, so unplug it first")
         power_preflight(ph, out)
-        res["energy"] = energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf), dense=bool(a.dense))
-        res.pop("energy_skipped", None)
-        missing += sum("missing" in res["energy"][k] for k in ("whittle", "llama", "dense") if k in res["energy"])
-        save()
+        old_en = res.get("energy") or {}
+        sides = ("whittle", "llama", "dense")
+
+        def save_energy(en):  # after every recording: this run's sides over the earlier run's
+            joined = merge_measured({k: v for k, v in old_en.items() if k in sides}, {k: v for k, v in en.items() if k in sides}) \
+                if old_en.get("tokens") == en["tokens"] else {k: v for k, v in en.items() if k in sides}
+            res["energy"] = {**{k: v for k, v in en.items() if k not in sides}, **joined}
+            res.pop("energy_skipped", None)
+            save()
+        energy_env(ph, a.brightness)
+        save_energy(energy(ph, out, a.battery_wh, a.energy_tokens, gguf=bool(a.gguf), files=energy_files,
+                           retries=a.energy_retries, repeats=a.energy_repeats, checkpoint=save_energy))
+        ph.env = dict(env)
+        missing += sum("missing" in res["energy"][k] for k in sides if k in res["energy"])
     if "workload_energy" in only:
         if res["phone"]["battery"]["state"] != "unplugged":
             sys.exit(f"workload_energy: the phone is on external power ({res['phone']['battery']['state']}); iOS reports "
@@ -1404,16 +1559,22 @@ def main():
         # energy's own defaults: 8 coding prompts (4 copy-heavy, 4 coding-agent) against 8 everyday ones, since
         # drafting's gains differ by kind of text (everyday chat is the headline), unless the flags say otherwise
         e_sets = a.workload_sets if a.workload_sets_given else "copy_heavy,everyday,agentic"
-        we = workload_energy(ph, out, a.battery_wh, [w for w in e_sets.split(",") if w],
-                             parse_arms(a.workload_arms), a.everyday_per_category or 1, a.set_prompts or 4, dense=bool(a.dense),
-                             policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets,
-                             chunk=a.energy_chunk)
         old = res.get("workload_energy") or {}
-        if old and old.get("sets") == we["sets"]:  # a later run of other arms on the same sets joins the earlier ones
-            we["arms"] = {**old.get("arms", {}), **we["arms"]}
-        res["workload_energy"] = we
+
+        def save_we(we):  # after every arm: a later run of other arms on the same sets joins the earlier ones
+            j = dict(we)
+            if old and old.get("sets") == we["sets"]:
+                j["arms"] = merge_measured(old.get("arms", {}), we["arms"])
+            res["workload_energy"] = j
+            save()
+        energy_env(ph, a.brightness)
+        save_we(workload_energy(ph, out, a.battery_wh, [w for w in e_sets.split(",") if w],
+                                parse_arms(a.workload_arms), a.everyday_per_category or 1, a.set_prompts or 4,
+                                files=energy_files, policy=a.settle_policy or "adaptive:4", lookup_sets=lookup_sets,
+                                chunk=a.energy_chunk, retries=a.energy_retries, repeats=a.energy_repeats,
+                                checkpoint=save_we))
+        ph.env = dict(env)
         missing += sum("missing" in x for x in res["workload_energy"]["arms"].values())
-        save()
     if "memory" in only:
         v = Path(a.vision).expanduser()
         res["memory"] = {"vision": {"file": v.name, "sha256": db.sha256(v), "bytes": v.stat().st_size},
