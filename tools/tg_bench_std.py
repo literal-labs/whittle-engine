@@ -157,9 +157,12 @@ def macmon_version():
 
 
 class Power:
-    """macmon pipe sampler (W): each sample (time, CPU + GPU + ANE, gpu_power, GPU temp, GPU MHz, cpu_power, DRAM).
-    The chip's power is summed from macmon's parts, not read from its all_power: macmon 0.8 makes all_power
-    CPU + GPU + ANE, 0.12 adds DRAM to it. DRAM is ram_power + gpu_ram_power, apart."""
+    """macmon pipe sampler (W): each sample (time, CPU + GPU + ANE, gpu_power, GPU temp, GPU MHz, cpu_power, DRAM,
+    DCS, system, DC in, SoC). The chip's power is summed from macmon's parts, not read from its all_power: macmon
+    0.8 makes all_power CPU + GPU + ANE, 0.12 adds DRAM and the rest of the SoC to it. DRAM is ram_power +
+    gpu_ram_power, apart. macmon 0.12 also reports dcs_power (the memory controller and fabric, which scales with
+    memory traffic), sys_power (the whole Mac), dc_in_power (the power supply's input) and, as all_power or
+    chip_power, the whole SoC; on 0.8 those four are None."""
 
     def __init__(self, interval_ms=200):
         self.p = subprocess.Popen(["macmon", "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
@@ -174,14 +177,28 @@ class Power:
                 d = json.loads(line)
                 chip = d["cpu_power"] + d["gpu_power"] + d.get("ane_power", 0.0)
                 dram = d.get("ram_power", 0.0) + d.get("gpu_ram_power", 0.0)
+                new = "sys_power" in d  # macmon 0.12: all_power is then the whole SoC
                 self.samples.append((time.time(), chip, d["gpu_power"], d["temp"]["gpu_temp_avg"],
-                                     d["gpu_freq_mhz"], d["cpu_power"], dram))
+                                     d["gpu_freq_mhz"], d["cpu_power"], dram, d.get("dcs_power"), d.get("sys_power"),
+                                     d.get("dc_in_power"), d.get("chip_power", d.get("all_power")) if new else None))
             except (ValueError, KeyError):
                 pass
 
     def window(self, t0, t1):
         s = [x for x in self.samples if t0 <= x[0] <= t1]
         return s
+
+
+EXTRA = (("dcs_w", 7), ("sys_w", 8), ("dc_in_w", 9), ("soc_w", 10))  # macmon 0.12 only
+
+
+def extra_w(samples):
+    """Mean DCS, system, DC-in and SoC power (W) over samples; None for a field macmon did not report."""
+    out = {}
+    for k, i in EXTRA:
+        v = [x[i] for x in samples if len(x) > i and isinstance(x[i], (int, float))]
+        out[k] = statistics.mean(v) if v else None
+    return out
 
     def close(self):
         self.p.terminate()
@@ -211,9 +228,11 @@ def idle(power):
         w = sorted(x[1] for x in power.window(t, time.time()))
         if not w:
             return {"w": float("nan"), "min": None, "max": None, "samples": 0}
-        ram = [x[6] for x in power.window(t, time.time())]
+        win = power.window(t, time.time())
+        ram = [x[6] for x in win]
         base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1,
-                "ram_w": statistics.median(ram) if ram else None}  # DRAM idle, for the with-DRAM net figures
+                "ram_w": statistics.median(ram) if ram else None,  # DRAM idle, for the with-DRAM net figures
+                **{"idle_" + k: v for k, v in extra_w(win).items()}}
         if base["w"] > IDLE_MAX_W:
             base["top"] = top_processes()
             log(f"busy: the most CPU now: {', '.join(base['top'])}")
@@ -264,7 +283,17 @@ def energy(arm, power, N=1024):
     dec = [x for x in s if x[0] >= t1 - N / rate]
     w = statistics.mean(x[1] for x in dec) if dec else float("nan")
     ram = statistics.mean(x[6] for x in dec) if dec else float("nan")
-    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w, "ram_w": ram,
+    ex = extra_w(dec)
+    wider = {}
+    if ex["dcs_w"] is not None:
+        wider["mwh_per_tok_with_dram_dcs"] = (w + ram + ex["dcs_w"]) / rate / 3.6
+    if ex["sys_w"] is not None:
+        wider["mwh_per_tok_system"] = ex["sys_w"] / rate / 3.6
+        if base.get("idle_sys_w") is not None:
+            wider["mwh_per_tok_system_net"] = (ex["sys_w"] - base["idle_sys_w"]) / rate / 3.6
+    if ex["dc_in_w"] is not None:
+        wider["mwh_per_tok_wall"] = ex["dc_in_w"] / rate / 3.6
+    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w, "ram_w": ram, **ex, **wider,
             "mwh_per_tok_with_dram": (w + ram) / rate / 3.6,
             "mwh_per_tok_total": w / rate / 3.6, "mwh_per_tok_net": (w - idle_w) / rate / 3.6,
             "mwh_per_tok": (w - idle_w) / rate / 3.6,  # = net; the key earlier result files use

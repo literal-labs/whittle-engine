@@ -243,8 +243,18 @@ def bench(model, arm, power, full, smoke, b):
         if w:
             watts = statistics.mean(s[1] for s in w)
             ram = statistics.mean(s[6] for s in w)  # macmon's DRAM (ram_power + gpu_ram_power), apart from the chip
+            ex = bs.extra_w(w)  # macmon 0.12: DCS, the whole Mac, the power supply's input, the SoC
+            wider = {}
+            if ex["dcs_w"] is not None:
+                wider["j_per_tok_with_dram_dcs"] = (watts + ram + ex["dcs_w"]) / r["tg_tps"]
+            if ex["sys_w"] is not None:
+                wider["j_per_tok_system"] = ex["sys_w"] / r["tg_tps"]
+                if base.get("idle_sys_w") is not None:
+                    wider["j_per_tok_system_net"] = (ex["sys_w"] - base["idle_sys_w"]) / r["tg_tps"]
+            if ex["dc_in_w"] is not None:
+                wider["j_per_tok_wall"] = ex["dc_in_w"] / r["tg_tps"]
             b["energy"] = {"tps": r["tg_tps"], "all_w": watts, "idle_w": base["w"], "j_per_tok": watts / r["tg_tps"],
-                           "ram_w": ram, "j_per_tok_with_dram": (watts + ram) / r["tg_tps"],
+                           "ram_w": ram, "j_per_tok_with_dram": (watts + ram) / r["tg_tps"], **ex, **wider,
                            "gpu_mhz": statistics.mean(s[4] for s in w), "busy": base["w"] > dbm.IDLE_MAX_W}
             log(f"  {arm} energy: {r['tg_tps']:.1f} tok/s at {watts:.2f} W + DRAM {ram:.2f} W (idle {base['w']:.2f} W): "
                 f"{b['energy']['j_per_tok_with_dram']:.3f} J/token with DRAM, {b['energy']['j_per_tok']:.3f} without")

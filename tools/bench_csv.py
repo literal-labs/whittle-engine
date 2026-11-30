@@ -226,6 +226,15 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                                            f"(ram_power + gpu_ram_power) {en['ram_w']:.2f} W; not wall "
                                                            f"power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                            f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
+                for sfx, key, what in ((", with DRAM and DCS", "mwh_per_tok_with_dram_dcs",
+                                        "CPU + GPU + ANE + DRAM + DCS (the memory controller and fabric)"),
+                                       (", system power", "mwh_per_tok_system", "macmon sys_power, the whole Mac")):
+                    if en.get(key) is not None:  # macmon 0.12
+                        rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + sfx,
+                                               "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
+                                               "value": en[key] * 3.6,
+                                               "source": src + f", macmon 0.12 {what}; not wall power; no idle "
+                                                               f"subtracted, over {en['tps']:.1f} tok/s"})
             if name == "whittle" and not busy:
                 gb = model_gb(res, folder)
                 peak = x.get("peak_bytes") or {}
@@ -294,7 +303,14 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                f"the whole request from macmon, median of {len(a['reps'])} requests at {a['tps']:.1f} tok/s; {name}" + par)
         for basis, key, net, what in (("CPU and GPU only", "j_cpu_gpu", "j_cpu_gpu_net", "macmon cpu_power + gpu_power"),
                                       ("with DRAM", "j_dram", "j_dram_net",
-                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power")):
+                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power"),
+                                      ("with DRAM and DCS", "j_dram_dcs", "j_dram_dcs_net",
+                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power + dcs_power "
+                                       "(the memory controller and fabric; macmon 0.12)"),
+                                      ("system power", "j_system", "j_system_net",
+                                       "macmon sys_power, the whole Mac (macmon 0.12)"),
+                                      ("power supply input", "j_wall", "j_wall_net",
+                                       "macmon dc_in_power, the power supply's input (macmon 0.12)")):
             if key not in a:
                 continue
             rows["energy"].append({**base(), "setting": f"{setting}, {basis}", "decoding": dec,
@@ -603,6 +619,14 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
                                                  f"{en['all_w']:.2f} W plus DRAM (ram_power + gpu_ram_power) "
                                                  f"{en['ram_w']:.2f} W (not wall power; no idle subtracted, idle "
                                                  f"{en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
+            for sfx, key, what in ((", with DRAM and DCS", "j_per_tok_with_dram_dcs",
+                                    "CPU + GPU + ANE + DRAM + DCS (the memory controller and fabric)"),
+                                   (", system power", "j_per_tok_system", "macmon sys_power, the whole Mac")):
+                if en.get(key) is not None:  # macmon 0.12
+                    rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf + sfx,
+                                           "decoding": "plain", "sampler": "", "basis": "", "value": en[key],
+                                           "source": f"{src}: 1-token prompt, 1,024-token decode, macmon 0.12 {what}; "
+                                                     f"not wall power; no idle subtracted, over {en['tps']:.1f} tok/s"})
         mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []
         if (b.get("depth") or {}).get(4096) or (b.get("depth") or {}).get("4096"):
             mem.append(("4k", (b["depth"].get(4096) or b["depth"].get("4096")), "4,096-token prompt, 128-token decode"))

@@ -717,6 +717,7 @@ def workloads(arms, out, power, budget):
         t_idle = time.time()
         time.sleep(bs.IDLE_S)
         idle_cg, idle_all = window_w(power, t_idle, time.time()) if power else (None, None)
+        idle_x = idle_extra(power, t_idle, time.time(), idle_all)
         with backend(arm, out) as s:
             s.ask(WORKLOADS["everyday"][0], 16)  # warm-up
             sets = {}
@@ -734,6 +735,7 @@ def workloads(arms, out, power, budget):
                     e.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
                     if idle_cg is not None:
                         e.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
+                    e.update(wider_j(power, t0, t1, n, idle_x))
                 short = [p["prompt"] for p in per if p["n"] != WORKLOAD_TOKENS]
                 if short:
                     sets[wname]["short"] = short
@@ -787,6 +789,33 @@ def window_w(power, t0, t1):
     return statistics.mean(x[5] + x[2] for x in s), statistics.mean(x[1] + x[6] for x in s)
 
 
+def wider_j(power, t0, t1, n, idle):
+    """J per token on the wider bases macmon 0.12 reports, each total and net of the idle window's: with DRAM and
+    DCS (the memory controller and fabric), the whole Mac (sys_power) and the power supply's input (dc_in_power).
+    Empty on macmon 0.8, which reports none of them."""
+    s = power.window(t0, t1) if power else []
+    if not s or not n:
+        return {}
+    ex, dur, out = bs.extra_w(s), t1 - t0, {}
+    cg_dram = statistics.mean(x[1] + x[6] for x in s)
+    for key, w, iw in (("j_dram_dcs", None if ex["dcs_w"] is None else cg_dram + ex["dcs_w"],
+                        None if idle.get("dcs_w") is None or idle.get("with_dram_w") is None
+                        else idle["with_dram_w"] + idle["dcs_w"]),
+                       ("j_system", ex["sys_w"], idle.get("sys_w")), ("j_wall", ex["dc_in_w"], idle.get("dc_in_w"))):
+        if w is None:
+            continue
+        out[key] = w * dur / n
+        if iw is not None:
+            out[key + "_net"] = (w - iw) * dur / n
+    return out
+
+
+def idle_extra(power, t0, t1, with_dram):
+    """The idle window's wider-basis watts (see wider_j)."""
+    ex = bs.extra_w(power.window(t0, t1)) if power else {}
+    return {"with_dram_w": with_dram, **ex}
+
+
 def request_energy(arms, out, power, budget):
     """Joules per generated token of one request (REQUEST_PROMPT_TOKENS in, REQUEST_TOKENS out, warm), over the
     whole request, REQUEST_REPS times; CPU + GPU, and with DRAM, each total and net of the arm's idle draw."""
@@ -799,6 +828,7 @@ def request_energy(arms, out, power, budget):
         t_idle = time.time()
         time.sleep(bs.IDLE_S)
         idle_cg, idle_all = window_w(power, t_idle, time.time())
+        idle_x = idle_extra(power, t_idle, time.time(), idle_all)
         with Server(cmd, out, name) as s:
             text, n_prompt = request_prompt(s.url)
             body = dict(model="m", prompt=text, max_tokens=REQUEST_TOKENS, ignore_eos=True, temperature=0.0, top_k=1,
@@ -818,13 +848,15 @@ def request_energy(arms, out, power, budget):
                     r.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
                     if idle_cg is not None:
                         r.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
+                    r.update(wider_j(power, t0, t1, n, idle_x))
                 reps.append(r)
                 log(f"request {name}: {r['s']:.2f} s, {r['tps']:.1f} tok/s"
                     + (f", CPU+GPU {cg:.2f} W, {r['j_cpu_gpu']:.3f} J/token" if cg is not None else ""))
         a = res[name] = {"family": fam, "mtp": k, "engine": engine, "idle": base, "busy": busy, "prompt": text,
                          "prompt_tokens": n_prompt, "tokens": REQUEST_TOKENS, "reps": reps,
                          "idle_cpu_gpu_w": idle_cg, "idle_with_dram_w": idle_all}
-        for key in ("tps", "j_cpu_gpu", "j_dram", "j_cpu_gpu_net", "j_dram_net", "cpu_gpu_w", "dram_w"):
+        for key in ("tps", "j_cpu_gpu", "j_dram", "j_cpu_gpu_net", "j_dram_net", "cpu_gpu_w", "dram_w",
+                    "j_dram_dcs", "j_dram_dcs_net", "j_system", "j_system_net", "j_wall", "j_wall_net"):
             v = [r[key] for r in reps if key in r]
             if v:
                 a[key] = statistics.median(v)
