@@ -29,7 +29,7 @@ that it prefills in mlx-swift-lm's 512-token steps, as a Swift app does (mlx-lm 
 
 Results land in mlx_bench_<Mac>_<date>/ (..._swift/ for MLX Swift): mlx_bench.json, summary.md, and csv/
 (tools/bench_csv.py's columns, so rows from the engine's, the port's and this bench append to one table; the
-settings end in ", MLX" and ", MLX stock", or ", MLX Swift" and ", MLX Swift stock"). Send the whole folder back.
+settings end in ", MLX" and ", MLX stock", or ", MLX Swift" and ", MLX Swift stock").
 """
 
 import argparse
@@ -488,7 +488,7 @@ def main():
     text = summary(res)
     (out / "summary.md").write_text(text)
     print(text)
-    log(f"wrote {path}, {out / 'summary.md'} and {d}. Send the whole {out} folder back.")
+    log(f"wrote {path}, {out / 'summary.md'} and {d}. Everything is in {out}.")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ there already, then runs, every timed job from iOS's nominal thermal state:
      (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it. A run without energy says so in
      summary.md; measure it on its own later, into the same folder, with the phone unplugged:
        python3 ios/iphone_bench.py --energy-only --out iphone_bench_<phone>_<date>
-Everything lands in iphone_bench_<phone>_<date>/ in this repo (or --out); send that folder back.
+Everything lands in iphone_bench_<phone>_<date>/ in this repo (or --out).
 
 It drives ios/ios_bench.py, which has every option for doing these steps by hand.
 """
@@ -276,7 +276,7 @@ def main():
                     skipped(ib, out, f"the energy step failed (exit code {code}; most often the phone was still on "
                                      "its charger, as iOS then reports no battery drain)")
                 print("   You can plug the phone back in.")
-    print(f"\nDone. Send back the whole folder: {out}\n  ({out / 'summary.md'} is the readable result; "
+    print(f"\nDone. Results are in {out}\n  ({out / 'summary.md'} is the readable result; "
           f"{out / 'csv'} has every number as a CSV row, and the phone's spec in device.csv)")
 
 
