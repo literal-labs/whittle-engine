@@ -136,9 +136,10 @@ run the tests and send a change.
 
 ## Licence
 
-The engine's code is under the Apache License 2.0 ([LICENSE](LICENSE)). Parts derived from llama.cpp,
-and the MLX Swift model adapted from mlx-swift-lm, are under their MIT licences; [NOTICE](NOTICE) lists
-them with the other third-party code.
+The engine and the Whittle 9B model are licensed under the
+[Literal Labs Non-Production Licence (version 1.0)](LICENSE.md): you may use them for research,
+testing, non-commercial development and internal evaluation, but not in production or for commercial
+gain. For any other use, contact [service@literal-labs.ai](mailto:service@literal-labs.ai).
 
-The Whittle 9B model weights are not covered by this licence. They are under the
-[Literal Labs Non-Production Licence](https://www.literal-labs.ai/about/non-production-licence.html).
+Parts derived from llama.cpp, and the MLX Swift model adapted from mlx-swift-lm, remain under their MIT
+licences; [NOTICE](NOTICE) lists them with the other third-party code.

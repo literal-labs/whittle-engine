@@ -1,4 +1,4 @@
-// Copyright (c) Literal Labs. Apache-2.0.
+// Copyright (c) Literal Labs. Literal Labs Non-Production Licence (version 1.0); see LICENSE.md.
 //
 // One measurement of an MLX pack on MLX Swift, the counterpart of mlx_bench.py's child: load the
 // pack, a warm-up (64-token prompt, 16 tokens), then each prompt in turn, timed as mlx-lm's
