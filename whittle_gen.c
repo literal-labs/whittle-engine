@@ -44,6 +44,12 @@ void whittle_sampler_card(whittle_sampler *smp) {
     smp->repetition_penalty = 1.0f;
 }
 
+void whittle_sampler_card_no_think(whittle_sampler *smp) {
+    whittle_sampler_card(smp);
+    smp->temperature = 0.7f;
+    smp->top_p = 0.8f;
+}
+
 void whittle_sampler_greedy(whittle_sampler *smp) {
     memset(smp, 0, sizeof *smp);
     smp->top_p = 1.0f;

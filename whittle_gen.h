@@ -31,6 +31,9 @@ typedef struct {
  * Practices", as the trainer's sampler holds it and the trainer's harness times decode under):
  * temperature 1.0, top_p 0.95, top_k 20, presence_penalty 1.5. */
 void whittle_sampler_card(whittle_sampler *smp);
+/* The card's non-thinking sampler (thinking off): temperature 0.7, top_p 0.8, top_k 20,
+ * presence_penalty 1.5. */
+void whittle_sampler_card_no_think(whittle_sampler *smp);
 void whittle_sampler_greedy(whittle_sampler *smp);
 
 typedef struct {

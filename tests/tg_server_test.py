@@ -3,7 +3,10 @@
 
 1. The native chat template equals HF's apply_chat_template on the model's own
    chat_template.jinja, text and token ids, over a spread of conversations.
-2. A stock OpenAI client (``openai`` with base_url) completes chat (streaming and not), plain
+2. The defaults are Qwen3.5-9B's model card: GET /v1/config says so, and a request with no sampler
+   or thinking fields runs with thinking on, no budget, the card's thinking sampler for both phases
+   and no system prompt; thinking off runs the card's non-thinking sampler; request fields override.
+3. A stock OpenAI client (``openai`` with base_url) completes chat (streaming and not), plain
    completions (streaming and not), honours stop strings and max_tokens, and gets tool calls back.
 
 Usage: tg_server_test.py <tokenizer dir> [base_url]   (default http://127.0.0.1:8080/v1)
@@ -73,6 +76,56 @@ def post(path, body):
         return json.loads(r.read())
 
 
+CARD_THINK = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
+CARD_NO_THINK = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
+
+
+def get(path):
+    with urllib.request.urlopen(BASE + path) as r:
+        return json.loads(r.read())
+
+
+def close(a, b):
+    return a is not None and all(abs(a[k] - v) < 1e-6 for k, v in b.items())
+
+
+def check_defaults():
+    """The model card's settings by default (config and what a bare request ran with); fields override."""
+    ok = {}
+    c = get("/config")
+    ok["config"] = (c.get("reasoning_effort") == "max" and c["efforts"]["max"] == -1 and c.get("system_prompt") == ""
+                    and close(c.get("thinking"), CARD_THINK) and close(c.get("answer"), CARD_THINK)
+                    and close(c.get("non_thinking"), CARD_NO_THINK) and list(c.get("presets", {}))[:1] == ["card"]
+                    and c["presets"]["assistant"].get("reasoning_effort") == "auto" and "auto_efforts" in c
+                    and "Whittle" in c["presets"]["assistant"].get("system_prompt", ""))
+    print(f"  /v1/config: reasoning_effort={c.get('reasoning_effort')!r} system_prompt={c.get('system_prompt')!r} "
+          f"answer={c.get('answer')} non_thinking={c.get('non_thinking')} presets={list(c.get('presets', {}))}")
+    hi = [{"role": "user", "content": "Say hi."}]
+    bare = post("/chat/completions", {"messages": hi, "max_tokens": 48, "seed": 1})
+    t = bare["timings"]
+    print(f"  bare request: effort={t.get('effort')} budget={t.get('thinking_budget')} thinking={t.get('sampler_thinking')} "
+          f"answer={t.get('sampler_answer')}")
+    ok["bare"] = (t.get("effort") == "max" and t.get("thinking_budget") == -1 and close(t.get("sampler_thinking"), CARD_THINK)
+                  and close(t.get("sampler_answer"), CARD_THINK))
+    # no system prompt added: the bare request's prompt is exactly its own message, rendered with thinking on
+    n_own = len(post("/render", {"messages": hi})["tokens"])
+    ok["no_system"] = bare["usage"]["prompt_tokens"] == n_own
+    print(f"  bare request prompt: {bare['usage']['prompt_tokens']} tokens, its message alone {n_own}")
+    t = post("/chat/completions", {"messages": hi, "max_tokens": 16, "seed": 1, "chat_template_kwargs": {"enable_thinking": False}})["timings"]
+    print(f"  thinking off: effort={t.get('effort')} answer={t.get('sampler_answer')}")
+    ok["no_think"] = "sampler_thinking" not in t and close(t.get("sampler_answer"), CARD_NO_THINK)
+    t = post("/chat/completions", {"messages": hi, "max_tokens": 16, "seed": 1, "reasoning_effort": "off", "temperature": 0.2,
+                                   "answer": {"min_p": 0.05}})["timings"]
+    ok["override"] = t.get("effort") == "off" and close(t.get("sampler_answer"), dict(CARD_NO_THINK, temperature=0.2, min_p=0.05))
+    t = post("/chat/completions", {"messages": hi, "max_tokens": 16, "seed": 1, "reasoning_effort": "low",
+                                   "thinking": {"temperature": 0.6}})["timings"]
+    ok["override_think"] = (t.get("effort") == "low" and t.get("thinking_budget") == 256
+                            and close(t.get("sampler_thinking"), dict(CARD_THINK, temperature=0.6)) and close(t.get("sampler_answer"), CARD_THINK))
+    for k, v in ok.items():
+        print(f"  defaults {k}: {'ok' if v else 'FAIL'}")
+    return all(ok.values())
+
+
 def check_template(tok):
     ok = 0
     for i, conv in enumerate(CONVERSATIONS):
@@ -101,6 +154,8 @@ def main():
     results = {}
     print("chat template vs HF apply_chat_template:")
     results["template"] = check_template(tok)
+    print("defaults (Qwen3.5-9B's model card):")
+    results["defaults"] = check_defaults()
 
     client = OpenAI(base_url=BASE, api_key="none")
     model = client.models.list().data[0].id
@@ -111,16 +166,16 @@ def main():
     print(f"chat (no stream, no thinking): {r.choices[0].message.content!r} finish={r.choices[0].finish_reason} usage={r.usage}")
     results["chat"] = "paris" in (r.choices[0].message.content or "").lower() and r.usage.completion_tokens > 0
 
-    # thinking on request (the default is reasoning_effort "auto", which skips it for a sum like this)
+    # thinking with a budget (the default is thinking with none)
     r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is 17 * 3? Reply with the number only."}],
                                        max_tokens=3000, temperature=0, extra_body={"reasoning_effort": "low"})
     rc = getattr(r.choices[0].message, "reasoning_content", None) or (r.choices[0].message.model_extra or {}).get("reasoning_content")
     print(f"chat (thinking): content={r.choices[0].message.content!r} reasoning={(rc or '')[:80]!r}... finish={r.choices[0].finish_reason}")
     results["thinking"] = "51" in (r.choices[0].message.content or "") and bool(rc)
 
-    # the default, auto: the right answer either way
+    # auto (the Assistant preset's effort): the right answer whether it thinks or not
     r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is 17 * 3? Reply with the number only."}],
-                                       max_tokens=3000, temperature=0)
+                                       max_tokens=3000, temperature=0, extra_body={"reasoning_effort": "auto"})
     print(f"chat (auto): content={r.choices[0].message.content!r} finish={r.choices[0].finish_reason}")
     results["auto"] = "51" in (r.choices[0].message.content or "")
 
@@ -160,7 +215,7 @@ def main():
 
     r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Write a haiku about the sea."}],
                                        max_tokens=200, extra_body={"chat_template_kwargs": {"enable_thinking": False}})
-    print(f"sampled (the model's default sampler): {r.choices[0].message.content!r}")
+    print(f"sampled (the card's non-thinking sampler): {r.choices[0].message.content!r}")
     results["sampled"] = bool(r.choices[0].message.content)
 
     print("\nRESULTS: " + ", ".join(f"{k} {'ok' if v else 'FAIL'}" for k, v in results.items()))

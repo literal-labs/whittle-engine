@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Adversarial probes against a live tg_server: the cases a benchmark misses, each judged on the reply.
 
-  tg_probe.py [--base http://127.0.0.1:8080/v1] [--out probes.jsonl]
+  tg_probe.py [--base http://127.0.0.1:8080/v1] [--out probes.jsonl] [--preset assistant]
+
+Each probe runs under a preset from GET /v1/config (default: assistant, the tuned chat the probes were
+written against; --preset "" for the server's own defaults, Qwen3.5-9B's model card), its fields under the
+probe's own.
 
 Every probe prints PASS/FAIL with a reason; the full replies go to --out for inspection. Checks are
 deliberately about behaviour a user would see as broken: no answer, a leaked control token, an error
@@ -13,6 +17,7 @@ import os
 import re
 import sys
 import threading
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tg_eval import stream_chat  # noqa: E402
@@ -39,12 +44,12 @@ PROBES = [
      lambda r: re.search(r"\b15\b", r["content"]) is not None, "counts 15 ERROR lines in a ~12k-token paste"),
     ("long_essay", [U("Write a 1500-word essay on the history of rivers in Britain, in plain paragraphs.")], {"max_tokens": 4096},
      lambda r: words(r["content"]) > 400 and r["content"].rstrip()[-1:] in ".!?", "a long essay ends on a complete sentence (the model loops past ~600 words; the guard trims)"),
-    ("preset_precise", [U("What is the boiling point of water at sea level in Celsius?")], {"reasoning_effort": "medium", "answer": {"temperature": 0.3, "top_p": 0.8}},
+    ("preset_precise", [U("What is the boiling point of water at sea level in Celsius?")], {"reasoning_effort": "medium", "answer": {"temperature": 0.3, "top_p": 0.8, "min_p": 0.05, "presence_penalty": 0.5}},
      lambda r: "100" in r["content"], "precise preset answers"),
-    ("preset_creative", [U("Write a two-line poem about tea.")], {"reasoning_effort": "off", "answer": {"temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.5}},
+    ("preset_creative", [U("Write a two-line poem about tea.")], {"reasoning_effort": "off", "answer": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.05, "presence_penalty": 0.5}},
      lambda r: 1 <= len([l for l in r["content"].split("\n") if l.strip()]) <= 4, "creative preset answers briefly"),
     ("preset_code", [U("Write a Python function add(a, b).")], {"reasoning_effort": "medium", "thinking": {"temperature": 0.6, "presence_penalty": 0.0},
-                                                                "answer": {"temperature": 0.6, "top_p": 0.95, "presence_penalty": 0.0}},
+                                                                "answer": {"temperature": 0.6, "top_p": 0.95, "min_p": 0.05, "presence_penalty": 0.0}},
      lambda r: "def add" in r["content"], "code preset shows code"),
     ("code_brackets", [U("With python, show code that prints merge([10], [20, 5]) where merge concatenates two lists.")], {"builtin_tools": T},
      lambda r: "[10]" in r["content"], "list literals in code survive the citation filter (it once dropped [10])"),
@@ -76,8 +81,12 @@ PROBES = [
 ]
 
 
+PRESET = {}
+
+
 def run_one(base, name, msgs, extra, check, why, out, lock):
     body = dict(messages=msgs, stream=True, stream_options={"include_usage": True})
+    body.update(PRESET)
     body.update(extra)
     try:
         r = stream_chat(base, body)
@@ -98,7 +107,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8080/v1")
     ap.add_argument("--out", default="probes.jsonl")
+    ap.add_argument("--preset", default="assistant")
     a = ap.parse_args()
+    if a.preset:
+        with urllib.request.urlopen(a.base + "/config") as r:
+            PRESET.update(json.loads(r.read())["presets"][a.preset])
+        PRESET.pop("label", None)
     lock = threading.Lock()
     passed = 0
     with open(a.out, "w") as out:
