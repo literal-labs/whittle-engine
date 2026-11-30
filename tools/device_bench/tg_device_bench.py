@@ -31,6 +31,12 @@ What it runs, in order (--only picks a subset):
   an MLX folder on MLX Swift instead (mlx_swift/'s whittle-mlx-bench, plain decoding), metered the same way:
     ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-swift \
         --model <MLX folder> --model-id <model column> --energy-sets --out <dir>
+  --backend llama-server runs a GGUF on a llama.cpp llama-server (PrismML's for PQ2_0) with --server-arms of plain,
+  mtp1-3, mtp2_lookup, mtp3_lookup and ngram; --backend mlx-lm an MLX folder on mlx-lm in this process:
+    python3 tools/device_bench/tg_device_bench.py --backend llama-server --server <llama.cpp>/build/bin/llama-server \
+        --server-arms plain,mtp1,mtp2,mtp3 --model <GGUF> --model-id <model column> --energy-sets --out <dir>
+    ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-lm \
+        --model <MLX folder> --model-id <model column> --energy-sets --out <dir>
 - request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
   prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
@@ -623,6 +629,10 @@ class TgServerPrompts:
     that text: the chat endpoint's answer safeguards (a stray </think>, loop detection) could end a reply early."""
     TIMED_BY = ("tg_server", "the server's timings")
 
+    @staticmethod
+    def arms(ctx):
+        return served_arms(ctx)
+
     def __init__(self, arm, out):
         self.server = Server(arm[3], out, arm[0])
 
@@ -653,6 +663,24 @@ class MlxSwiftPrompts:
     steps, and stamps each prompt's start, first token and end. Models mlx-swift-lm registers run as they are
     (Ternary Bonsai 2's MLX release: its prism_hadamard_qwen35), Whittle's folder with its WhittleQwen35."""
     TIMED_BY = ("MLX Swift (whittle-mlx-bench --prompts)", "whittle-mlx-bench's timings")
+
+    @staticmethod
+    def arms(ctx):
+        return mlx_swift_arms(ctx)
+
+    @staticmethod
+    def check(model, a):
+        import mlx_bench
+        if not (model and model.is_dir()):
+            return "--backend mlx-swift: --model is an MLX folder"
+        if not mlx_bench.SWIFT_BIN.exists():
+            return f"{mlx_bench.SWIFT_BIN} not found: run tools/mlx_bench/setup.sh --swift (needs Xcode)"
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            return ("--backend mlx-swift applies the folder's chat template with transformers: run this with the "
+                    "venv's python from tools/mlx_bench/setup.sh")
+        return None
 
     def __init__(self, arm, out):
         self.model, self.logpath = arm[2], out / f"mlx_swift_{arm[0]}.log"
@@ -687,7 +715,127 @@ class MlxSwiftPrompts:
                 "accepted": 0, "prefill_s": r["ttft_s"], "t0": r["t_start"], "t1": r["t_end"]}
 
 
-BACKENDS = {"tg_server": TgServerPrompts, "mlx-swift": MlxSwiftPrompts}
+class LlamaServerPrompts:
+    """A GGUF on a llama.cpp llama-server (PrismML's fork for its PQ2_0 files and their MTP head; --server): each
+    prompt through the server's chat template (thinking off), greedy (temperature 0, top-k 1), end of sequence
+    ignored, prompt cache off, one slot. The arms are LLAMA_ARMS (--server-arms): plain, MTP with 1-3 drafts, MTP
+    with prompt lookup (the fork's ngram-simple) and ngram-simple alone."""
+    TIMED_BY = ("llama.cpp llama-server", "the server's timings")
+
+    @staticmethod
+    def arms(ctx):
+        v = subprocess.run([ctx["server"], "--version"], capture_output=True, text=True)
+        ver = next((x.split(":", 1)[1].strip() for x in (v.stderr + v.stdout).splitlines() if x.startswith("version:")),
+                   "version unknown")
+        out = []
+        for name in ctx["server_arms"]:
+            flags, k, look = LLAMA_ARMS[name]
+            cmd = [ctx["server"], "-m", str(ctx["model"]), "-ngl", "99", "-fa", "on", "-c", "8192", "-np", "1", *flags]
+            out.append((f"llama_{name}", "llama", ctx["model"], cmd, k, f"llama-server ({ver}), Metal"
+                        + (f", MTP {k} draft{'s' if k > 1 else ''}" if k else "")
+                        + ((" + " if k else ", ") + "prompt lookup (ngram-simple)" if look else ""), look))
+        return out
+
+    @staticmethod
+    def check(model, a):
+        if not (model and model.is_file()):
+            return "--backend llama-server: --model is a GGUF file"
+        if not (a.server and Path(a.server).exists()):
+            return "--backend llama-server needs --server <llama.cpp>/build/bin/llama-server"
+        bad = [x for x in a.server_arms.split(",") if x not in LLAMA_ARMS]
+        return f"--server-arms: {', '.join(bad)} not in {', '.join(LLAMA_ARMS)}" if bad else None
+
+    def __init__(self, arm, out):
+        self.server = Server(arm[3], out, arm[0])
+
+    def __enter__(self):
+        self.url = self.server.__enter__().url
+        return self
+
+    def __exit__(self, *_):
+        self.server.__exit__()
+
+    def ask(self, prompt, n):
+        t0 = time.time()
+        t = post(self.url, "/v1/chat/completions", dict(
+            messages=[{"role": "user", "content": prompt}], max_tokens=n, temperature=0.0, top_k=1, seed=0,
+            ignore_eos=True, cache_prompt=False, chat_template_kwargs={"enable_thinking": False}))["timings"]
+        return {"prompt_n": t.get("prompt_n"), "n": t["predicted_n"], "ms": t["predicted_ms"],
+                "drafts": t.get("draft_n") or 0, "accepted": t.get("draft_n_accepted") or 0, "t0": t0, "t1": time.time()}
+
+
+_MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0"]
+_MTP_LOOKUP = ["--spec-type", "draft-mtp,ngram-simple", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0"]
+LLAMA_ARMS = {  # name: (llama-server flags, MTP drafts, prompt lookup as bench_csv's [M, K] or None)
+    "plain": ([], 0, None),
+    "mtp1": ([*_MTP, "--spec-draft-n-max", "1"], 1, None),
+    "mtp2": ([*_MTP, "--spec-draft-n-max", "2"], 2, None),
+    "mtp3": ([*_MTP, "--spec-draft-n-max", "3"], 3, None),
+    "mtp2_lookup": ([*_MTP_LOOKUP, "--spec-draft-n-max", "2"], 2, ["ngram-simple", 0]),
+    "mtp3_lookup": ([*_MTP_LOOKUP, "--spec-draft-n-max", "3"], 3, ["ngram-simple", 0]),
+    "ngram": (["--spec-type", "ngram-simple"], 0, ["ngram-simple", 0]),
+}
+
+
+class MlxLmPrompts:
+    """An MLX folder on Python's mlx-lm, in this process (run this script with the venv's python from
+    tools/mlx_bench/setup.sh): the model loaded once, outside every set's window; each prompt through the folder's
+    chat template (thinking off), stream_generate greedy with end of sequence suppressed (as mlx_bench.py's runs),
+    timed here from the first token to the last."""
+    TIMED_BY = ("mlx-lm stream_generate, in process", "first token to last, timed in process")
+
+    @staticmethod
+    def arms(ctx):
+        import mlx.core as mx
+        import mlx_lm
+        return [("mlx_lm", "mlx_lm", ctx["model"], None, 0, f"mlx {mx.__version__}, mlx-lm {mlx_lm.__version__}, "
+                 f"stream_generate", None)]
+
+    @staticmethod
+    def check(model, a):
+        if not (model and model.is_dir()):
+            return "--backend mlx-lm: --model is an MLX folder"
+        try:
+            import mlx_lm  # noqa: F401
+        except ImportError:
+            return "--backend mlx-lm needs mlx-lm: run this with the venv's python from tools/mlx_bench/setup.sh"
+        return None
+
+    def __init__(self, arm, out):
+        self.model = arm[2]
+
+    def __enter__(self):
+        import mlx.core as mx
+        from mlx_lm import load
+        from mlx_lm.sample_utils import make_sampler
+
+        self.mx = mx
+        self.m, self.tok = load(str(self.model))
+        self.sampler = make_sampler(0.0)
+        eos = mx.array(sorted(set(getattr(self.tok, "eos_token_ids", None) or [self.tok.eos_token_id])))
+        self.no_eos = lambda tokens, logits: logits.at[..., eos].add(-mx.inf)
+        return self
+
+    def __exit__(self, *_):
+        self.m = None
+
+    def ask(self, prompt, n):
+        from mlx_lm import stream_generate
+
+        ids = self.tok.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True,
+                                           enable_thinking=False)
+        t0, p0 = time.time(), time.perf_counter()
+        first = last = r = None
+        for r in stream_generate(self.m, self.tok, ids, max_tokens=n, sampler=self.sampler,
+                                 logits_processors=[self.no_eos]):
+            last = time.perf_counter()
+            first = first or last
+        return {"prompt_n": r.prompt_tokens, "n": r.generation_tokens, "ms": (last - first) * 1e3, "drafts": 0,
+                "accepted": 0, "prefill_s": first - p0, "t0": t0, "t1": time.time()}
+
+
+BACKENDS = {"tg_server": TgServerPrompts, "mlx-swift": MlxSwiftPrompts, "llama-server": LlamaServerPrompts,
+            "mlx-lm": MlxLmPrompts}
 BACKEND = "tg_server"  # --backend
 
 
@@ -903,7 +1051,11 @@ def main(families=("whittle",), prog=None):
                     help="workloads: what runs the prompt sets. tg_server (default) serves --model; mlx-swift runs an MLX "
                          "folder (--model) on MLX Swift, plain decoding: mlx_swift/'s whittle-mlx-bench, built by "
                          "tools/mlx_bench/setup.sh --swift, and this script run with that venv's python (the folder's "
-                         "tokenizer applies its chat template); workloads only")
+                         "tokenizer applies its chat template); llama-server runs a GGUF (--model) on a llama.cpp "
+                         "llama-server (--server, --server-arms); mlx-lm runs an MLX folder on mlx-lm in process (the "
+                         "venv's python); workloads only")
+    ap.add_argument("--server", help="--backend llama-server: the llama-server binary (PrismML's llama.cpp for PQ2_0)")
+    ap.add_argument("--server-arms", default="plain", help=f"--backend llama-server: comma list of {','.join(LLAMA_ARMS)}")
     ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
                     help=f"the CSVs' model column (default {bench_csv.MODEL_ID}; bonsai2-ternary-9b for Ternary Bonsai 2)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
@@ -927,20 +1079,13 @@ def main(families=("whittle",), prog=None):
     global BACKEND
     BACKEND = a.backend
     if BACKEND != "tg_server":  # another runtime: the prompt sets only (parity, served, request and bench are tg_server's)
-        import mlx_bench
         if a.only == steps:
             only = {"workloads"}
         if only != {"workloads"}:
             sys.exit(f"--backend {BACKEND} runs the workloads step only (--only workloads)")
-        if not (model and model.is_dir()):
-            sys.exit(f"--backend {BACKEND}: --model is an MLX folder")
-        if not mlx_bench.SWIFT_BIN.exists():
-            sys.exit(f"{mlx_bench.SWIFT_BIN} not found: run tools/mlx_bench/setup.sh --swift (needs Xcode)")
-        try:
-            import transformers  # noqa: F401
-        except ImportError:
-            sys.exit("--backend mlx-swift applies the folder's chat template with transformers: run this with the "
-                     "venv's python from tools/mlx_bench/setup.sh")
+        why = BACKENDS[BACKEND].check(model, a)
+        if why:
+            sys.exit(why)
     elif model:
         for b in ("tg_cli", "tg_server"):
             if not (bin_dir / b).exists():
@@ -1008,7 +1153,8 @@ def main(families=("whittle",), prog=None):
         res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": size}
         res["files"]["whittle"] = {"file": model.name, "gb": size / 1e9}
     ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families,
-           "lookup": (a.lookup, a.lookup_draft), "dense": dense}
+           "lookup": (a.lookup, a.lookup_draft), "dense": dense,
+           "server": a.server, "server_arms": a.server_arms.split(",")}
 
     def save():
         path.write_text(json.dumps(res, indent=1, default=str))
@@ -1063,8 +1209,7 @@ def main(families=("whittle",), prog=None):
             continue
         power = bs.POWER = bs.Power()
         try:
-            arms = fn([x for x in (served_arms(ctx) if BACKEND == "tg_server" else mlx_swift_arms(ctx)) if pick(x)],
-                      out, power, budget)
+            arms = fn([x for x in BACKENDS[BACKEND].arms(ctx) if pick(x)], out, power, budget)
             for x in arms.values():
                 x["when"] = run["when"]
             res.setdefault(step, {}).update(arms)
