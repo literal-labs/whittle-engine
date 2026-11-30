@@ -43,9 +43,9 @@ if [ -n "$SWIFT" ]; then
   echo "built mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"
 fi
 echo
-echo "Ready. Download the whittle-9b-mlx folder into $WHITTLE_MODELS and check it:"
-echo "  hf download literal-labs/whittle-9b --include 'whittle-9b-mlx/*' --local-dir $WHITTLE_MODELS"
-echo "  (cd $WHITTLE_MODELS/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS)"
+echo "Ready. Whittle 9B is gated: open https://huggingface.co/literal-labs/whittle-9b-mlx, accept the licence,"
+echo "log in once with hf auth login, then download the MLX folder:"
+echo "  hf download literal-labs/whittle-9b-mlx --local-dir $WHITTLE_MODELS/whittle-9b-mlx"
 echo "then:"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model $WHITTLE_MODELS/whittle-9b-mlx --smoke    # minutes"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model $WHITTLE_MODELS/whittle-9b-mlx            # on mains, 5-10 min on an M5"

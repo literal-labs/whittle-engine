@@ -80,7 +80,8 @@ python3 ios/iphone_bench.py --energy-only --out <the run's folder>
 `ios/iphone_setup.sh --with-llama-cpp` also builds
 [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS. It clones
 the fork into `~/.whittle/src/`, or `--with-llama-cpp=DIR` builds a checkout you already have. With
-`whittle-9b-WTG2_0.gguf` in `~/models/whittle/` too, `iphone_bench.py` links `llama-bench` into the
+`whittle-9b-WTG2_0.gguf` (from literal-labs/whittle-9b-gguf; see
+[Model files](model-files.md#files-for-other-runtimes)) in `~/models/whittle/` too, `iphone_bench.py` links `llama-bench` into the
 app and adds a step: tg128, pp512, time to first token, decode at 4k and peak memory on llama.cpp, each
 from the nominal thermal state, shown beside the engine's results in `summary.md`. `--no-llama` skips it.
 

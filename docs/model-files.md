@@ -1,38 +1,70 @@
 # Model files
 
-Whittle 9B, a ternary vision-language model, and its extra files are on [Hugging Face](https://huggingface.co/literal-labs/whittle-9b). The
-engine needs only the first file below. The rest are optional.
+Whittle 9B is a ternary vision-language model. It is published on Hugging Face in three repositories:
+
+| Repository | For | Files |
+|---|---|---|
+| [literal-labs/whittle-9b](https://huggingface.co/literal-labs/whittle-9b) | this engine and [whittle-web](https://github.com/literal-labs/whittle-web) | `.whittlebin` files and `SHA256SUMS` |
+| [literal-labs/whittle-9b-gguf](https://huggingface.co/literal-labs/whittle-9b-gguf) | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) | the GGUF, the vision tower as `mmproj` files, and `SHA256SUMS` |
+| [literal-labs/whittle-9b-mlx](https://huggingface.co/literal-labs/whittle-9b-mlx) | MLX (see [MLX](mlx.md)) | the MLX folder, text only |
 
 The tools look for models in `~/models/whittle/` by default, so the guides put them there. Set
 `WHITTLE_MODELS` to use another folder (see [Where files go](settings.md#where-files-go)).
 
-Download the files you want with the Hugging Face CLI, for example the engine's model, the vision tower
-and the checksums:
+## Download
+
+Whittle 9B is gated: open its [Hugging Face page](https://huggingface.co/literal-labs/whittle-9b), accept
+the licence, then log in once with `hf auth login`.
+
+Then download the files you want with the Hugging Face CLI. For example, the engine's model, the vision
+tower and the checksums:
 
 ```sh
 hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin whittle-9b-vision.whittlebin SHA256SUMS --local-dir ~/models/whittle
 ```
 
+The engine needs one of the two model files. The rest are optional.
+
 | File | Size | For | sha256 |
 |---|---|---|---|
-| `whittle-9b-WTG2_0.whittlebin` | 2.47 GB | this engine, on a Mac or an iPhone | `e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969` |
-| `whittle-9b-WTG1_0.whittlebin` | 2.08 GB | the same weights packed tighter, for this engine (optional and experimental; [see below](#the-wtg1_0-file)) | `3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7` |
+| `whittle-9b-WTG2_0.whittlebin` | 2.47 GB | this engine; prefills faster and uses less energy on a Mac | `e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969` |
+| `whittle-9b-WTG1_0.whittlebin` | 2.08 GB | this engine; the smallest file, decodes faster, and the better choice on an iPhone or when memory is tight ([see below](#the-wtg1_0-file)) | `3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7` |
 | `whittle-9b-vision.whittlebin` | 0.91 GB | images on this engine (optional; see [Images](images.md)). Qwen3.5-9B's vision tower in bf16 | `953270e0b35983e3b99d8e24e384659b93f2b6c3b2ef2035b07fae2850802fcd` |
-| `whittle-9b-WTG2_0.gguf` | 2.53 GB | [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) (optional) | `d3e817ae860c8cd877e34a308bb149be36cc2cca26a105c1e449a1aff32d4a77` |
-| `whittle-9b-mlx/` (a folder) | 2.66 GB | MLX through stock `mlx-lm` (optional; see [MLX](mlx.md)) | `model.safetensors`: `a1e171e0d16573382d0197b6f44e2e090e292baa82131d36b657074171f7eecb` |
 
-Check what you downloaded against the `SHA256SUMS` files published beside them. `--ignore-missing`
-skips the optional files you left out, and the MLX folder has its own list:
+Check what you downloaded against `SHA256SUMS`. `--ignore-missing` skips the files you left out:
 
 ```sh
 cd ~/models/whittle && shasum -a 256 -c --ignore-missing SHA256SUMS
-cd ~/models/whittle/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS
 ```
 
-The model page also has the vision tower as `mmproj` GGUF files, for images on whittle-llama.cpp
-(`--mmproj`) and for the llama-server comparison in `tools/vision_bench.py`. This engine does not use
-them. [whittle-llama.cpp's README](https://github.com/literal-labs/whittle-llama.cpp#the-model) lists
-them with their checksums.
+## Files for other runtimes
+
+These are optional, for comparing the engine with other runtimes.
+
+| Repository | File | Size | For |
+|---|---|---|---|
+| literal-labs/whittle-9b-gguf | `whittle-9b-WTG2_0.gguf` | 2.53 GB | whittle-llama.cpp, and the llama.cpp step of the [iPhone bench](iphone.md) |
+| literal-labs/whittle-9b-gguf | `mmproj-whittle-9b-bf16.gguf` | 0.92 GB | images on whittle-llama.cpp (`--mmproj`), and the llama-server comparison in `tools/vision_bench.py` |
+| literal-labs/whittle-9b-gguf | `mmproj-whittle-9b-q8_0.gguf` | 0.62 GB | the same vision tower, 8-bit |
+| literal-labs/whittle-9b-mlx | the MLX folder | 2.64 GB | stock `mlx-lm` and MLX Swift (see [MLX](mlx.md)) |
+
+Download the GGUF beside the `.whittlebin` files, where the iPhone bench looks for it, and check it. The
+GGUF repository has its own `SHA256SUMS`, so this checks the one file by its hash rather than download a
+second `SHA256SUMS` over the first:
+
+```sh
+hf download literal-labs/whittle-9b-gguf whittle-9b-WTG2_0.gguf --local-dir ~/models/whittle
+cd ~/models/whittle && echo "d3e817ae860c8cd877e34a308bb149be36cc2cca26a105c1e449a1aff32d4a77  whittle-9b-WTG2_0.gguf" | shasum -a 256 -c -
+```
+
+The MLX folder goes in its own folder:
+
+```sh
+hf download literal-labs/whittle-9b-mlx --local-dir ~/models/whittle/whittle-9b-mlx
+```
+
+The engine does not use the `mmproj` files.
+[whittle-llama.cpp's README](https://github.com/literal-labs/whittle-llama.cpp#the-model) has more on them.
 
 ## The two ternary formats
 
@@ -48,7 +80,7 @@ accept either name.
 
 ## The WTG1_0 file
 
-The WTG1_0 file is experimental (whittlebin version 2). You can download it, or make it from the WTG2_0
+The WTG1_0 file is whittlebin version 2. You can download it, or make it from the WTG2_0
 file. The script repacks every ternary linear layer to dense trits without losing anything:
 
 ```sh

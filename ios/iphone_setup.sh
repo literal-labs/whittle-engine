@@ -69,7 +69,7 @@ if [ -n "$LLAMA" ]; then
     cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl; } > "$LOG" 2>&1 ||
     { tail -30 "$LOG"; echo "the iOS build of $LLAMA failed; the whole log is $LOG"; exit 1; }
   ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
-  ls "$MD"/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG2_0.gguf, from https://huggingface.co/literal-labs/whittle-9b) in $MD."
+  ls "$MD"/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG2_0.gguf, from https://huggingface.co/literal-labs/whittle-9b-gguf) in $MD."
 fi
 
 # the WTG2_0 file (whittle-9b.whittlebin in downloads from before the formats were named), not WTG1_0 or vision
