@@ -1,6 +1,6 @@
 /* tg_server — an OpenAI-compatible HTTP server over whittle_engine.h + whittle_gen.h.
  *
- *   tg_server <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]
+ *   tg_server <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 98304] [--cpu]
  *             [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]
  *             [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]
  *
@@ -763,32 +763,35 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
 /* ------------------------------------------------------------- server -- */
 
 /* The single source of defaults: GET /v1/config serves it (the UI builds its settings from it) and
- * every key is also a request field that overrides it. The defaults are Qwen3.5-9B's model card:
- * thinking on with no budget, the card's thinking-mode sampler (temperature 1.0, top_p 0.95, top_k 20,
- * min_p 0, presence_penalty 1.5) for the thinking and the answer alike, and no system prompt (nor
- * no_tools_system's note; tools_system comes only with built-in tools a request turns on).
+ * every key is also a request field that overrides it. The defaults are Qwen3.5-9B's model card's:
+ * thinking on, the card's thinking-mode sampler (temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+ * presence_penalty 1.5) for the thinking and the answer alike, and no system prompt (nor
+ * no_tools_system's note; tools_system comes only with built-in tools a request turns on), with the
+ * thinking at the medium effort (the card sets no budget; "max" runs without one).
  * Sampling: the top-level fields apply to the whole reply; "thinking" and "answer" hold each phase's
  * own, the presence penalty's seen-set starting over at </think>. A reply without thinking starts its
  * answer from "non_thinking" (the card's non-thinking sampler: 0.7, 0.8, 20, 0, 1.5), with the
  * request's top-level fields and "answer" on top. Thinking: reasoning_effort names a budget in
- * "efforts" (thinking_budget sets one directly; 0 is no thinking, -1 no limit); "auto" picks one per
- * request from auto_efforts. "presets" are the UI's opt-in bundles of these fields; the server applies
- * none of them itself. When thinking reaches its budget, or the loop
- * detector sees loop_restarts restarts ("Wait", "Actually", ...) within loop_window tokens or one
- * line loop_line_repeats times, early_stop_text closes it (Qwen's own words for this) and the answer
- * follows (early_stop_text_tools when built-in tools are on: Qwen's words would steer it away from
- * calling one). max_tokens caps the whole reply, thinking included, as OpenAI's does; thinking is closed
- * early enough to leave the answer room, so a reply never ends mid-thought. */
+ * "efforts" (thinking_budget sets one directly; 0 is no thinking, -1 no limit). Medium and high are
+ * alloy's long (48k) and extended (80k) eval tiers less its 2,048-token answer reserve; low is 8,192, a
+ * quick think that covers most chat turns (the chat eval's 90th percentile is 5,860 tokens). "presets"
+ * are the UI's opt-in bundles of these fields; the server applies none of them itself. When thinking
+ * reaches its budget, or the loop detector sees loop_restarts restarts ("Wait", "Actually", ...) within
+ * loop_window tokens or one line loop_line_repeats times, early_stop_text closes it (Qwen's own words
+ * for this) and the answer follows (early_stop_text_tools when built-in tools are on: Qwen's words
+ * would steer it away from calling one). max_tokens caps the whole reply, thinking included, as
+ * OpenAI's does. Left null, it is the effort's tier: the thinking budget plus answer_reserve (4096 with
+ * thinking off, the context with no thinking limit). Thinking is closed answer_reserve tokens before
+ * the cap (a quarter of it at most), so a reply never ends mid-thought. */
 static const char *DEFAULTS_JSON =
-    "{\"reasoning_effort\":\"max\",\"auto_efforts\":{\"code\":\"off\",\"math\":\"off\",\"format\":\"low\",\"multiturn\":\"low\","
-    "\"creative\":\"off\",\"fact\":\"off\",\"ambiguous\":\"off\",\"default\":\"low\"},\"efforts\":{\"off\":0,\"low\":256,\"medium\":2048,\"high\":8192,\"max\":-1},"
+    "{\"reasoning_effort\":\"medium\",\"efforts\":{\"off\":0,\"low\":8192,\"medium\":47104,\"high\":79872,\"max\":-1},"
     "\"thinking\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
     "\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
     "\"non_thinking\":{\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
     "\"penalty_protect\":true,\"loop_restarts\":8,\"loop_window\":512,\"loop_line_repeats\":3,\"answer_repeat_window\":64,"
     "\"early_stop_text\":\"\\n\\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\\n</think>\\n\\n\","
     "\"early_stop_text_tools\":\"\\n\\nConsidering the limited time by the user, I have to act now: I will call a tool if I still need facts, otherwise I will answer directly.\\n</think>\\n\\n\","
-    "\"max_tokens\":4096,"
+    "\"max_tokens\":null,\"answer_reserve\":2048,"
     "\"builtin_tools\":[],\"tool_rounds\":4,\"search_provider\":\"tavily\",\"search_results\":5,\"search_daily_max\":150,\"tool_cache_s\":1800,\"fetch_chars\":6000,"
     "\"no_tools_system\":\"\","
     "\"python_followup\":\"(Now give your final answer: show the code you ran in a ```python block, then what it printed.)\","
@@ -799,14 +802,14 @@ static const char *DEFAULTS_JSON =
     "tool, run code you write to check it before you answer, and still show the code itself.\","
     "\"system_prompt\":\"\","
     "\"presets\":{"
-    "\"card\":{\"label\":\"Model card\",\"reasoning_effort\":\"max\"},"
-    "\"assistant\":{\"label\":\"Assistant\",\"reasoning_effort\":\"auto\","
+    "\"card\":{\"label\":\"Model card\",\"reasoning_effort\":\"medium\"},"
+    "\"assistant\":{\"label\":\"Assistant\",\"reasoning_effort\":\"medium\","
     "\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.05,\"presence_penalty\":0.5,\"repetition_penalty\":1.0},"
     "\"system_prompt\":\"You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\\n\\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \\\"tell me about\\\" or \\\"explain\\\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\\n\\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\\n\\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\\n\\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\\n\\n(Reference, for questions about dates or recent events only: today is {date}.)\","
     "\"no_tools_system\":\"Web search is off for this chat. If asked to search, browse or look something up online, start with: "
     "\\\"Web search is off; turn it on with the Tools button.\\\" Then answer from memory if you can, noting that it may be out of date.\"},"
-    "\"balanced\":{\"label\":\"Balanced\",\"reasoning_effort\":\"auto\"},"
-    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"medium\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"min_p\":0.05,\"presence_penalty\":0.5}},"
+    "\"balanced\":{\"label\":\"Balanced\",\"reasoning_effort\":\"medium\"},"
+    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"high\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"min_p\":0.05,\"presence_penalty\":0.5}},"
     "\"creative\":{\"label\":\"Creative\",\"reasoning_effort\":\"off\",\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.5}},"
     "\"code\":{\"label\":\"Code\",\"reasoning_effort\":\"medium\",\"thinking\":{\"temperature\":0.6,\"presence_penalty\":0.0},\"answer\":{\"temperature\":0.6,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.0}}}}";
 
@@ -825,6 +828,7 @@ typedef struct {
     const char *allow_hosts[8]; /* --allow-host: further names Host may carry */
     int n_allow;
     int default_thinking;
+    char *think_effort;      /* the effort a request that turns thinking on gets: the default one, even under --default-thinking off */
     tg_json *defaults;       /* DEFAULTS_JSON (or --config): every request field's default */
     uint32_t *exempt_base;   /* tokens no penalty applies to: those without a letter or digit */
     int n_vocab;
@@ -1497,8 +1501,7 @@ static int find_arith(const char *s, char *out, size_t cap) {
     return 0;
 }
 
-/* What kind of request the last user message is, for reasoning_effort "auto": code, math, format,
- * multiturn, creative, fact, ambiguous or default. Plain keyword rules, checked in that order. */
+/* Whether s holds one of words as a whole word (case ignored). */
 static int has_word(const char *s, const char *const *words) {
     for (int i = 0; words[i]; i++) {
         const char *p = s;
@@ -1510,50 +1513,6 @@ static int has_word(const char *s, const char *const *words) {
         }
     }
     return 0;
-}
-static const char *request_kind(const tg_json *msgs) {
-    if (!msgs || msgs->type != TG_JS_ARR || !msgs->n) return "default";
-    const char *t = jstr(msgs->kids[msgs->n - 1], "content");
-    if (!t) return "default";
-    int turns = 0;
-    for (int i = 0; i < msgs->n; i++) turns += jstr(msgs->kids[i], "role") && !strcmp(jstr(msgs->kids[i], "role"), "assistant");
-    static const char *code[] = {"function", "code", "python", "javascript", "typescript", "script", "program", "implement", "class",
-                                 "bug", "regex", "sql", "algorithm", "compile", "refactor", "unit test", NULL};
-    static const char *math[] = {"calculate", "compute", "how many", "how much", "percent", "convert", "area", "average", "speed",
-                                 "factorial", "square root", "divided", "multiply", "sum of", "probability", "equation", "solve", NULL};
-    static const char *fmt[] = {"sentence", "sentences", "exactly", "only", "bullet", "bullets", "list", "json", "table",
-                                "nothing else", "capital letters", "all caps", "translate", "backwards", "comma-separated", "words", NULL};
-    static const char *creative[] = {"story", "poem", "haiku", "limerick", "song", "lyrics", "slogan", "names", "imagine",
-                                     "describe", "creative", "joke", NULL};
-    static const char *fact[] = {"who", "what", "when", "where", "which", "how tall", "how old", "tell me about", "capital",
-                                 "history", NULL};
-    char arith[256];
-    if (has_word(t, code) || strstr(t, "```")) return "code";
-    if (find_arith(t, arith, sizeof arith) || has_word(t, math)) return "math";
-    if (has_word(t, fmt)) return "format";
-    if (turns) return "multiturn";
-    if (has_word(t, creative)) return "creative";
-    int words = 0;
-    for (const char *p = t; *p; p++) words += (p == t || isspace((unsigned char)p[-1])) && !isspace((unsigned char)*p);
-    if (has_word(t, fact) && words <= 25) return "fact";
-    if (words <= 4) return "ambiguous";
-    return "default";
-}
-
-/* Whether the last user message is a factual question worth looking up first: the "fact" kind, or a
- * "how many/how much/what is the speed of" question with no numbers in it (auto routes those to math,
- * but there is nothing to compute: "How many bones are in the adult human body?"). */
-static int fact_question(const tg_json *msgs) {
-    const char *kind = request_kind(msgs);
-    if (!strcmp(kind, "fact")) return 1;
-    if (strcmp(kind, "math")) return 0;
-    const char *t = jstr(msgs->kids[msgs->n - 1], "content");
-    static const char *ask[] = {"how many", "how much", "what", "which", NULL};
-    static const char *work[] = {"calculate", "compute", "convert", "solve", "average", "probability", "equation", NULL};
-    if (!t || strpbrk(t, "0123456789") || !has_word(t, ask) || has_word(t, work)) return 0;
-    int words = 0;
-    for (const char *p = t; *p; p++) words += (p == t || isspace((unsigned char)p[-1])) && !isspace((unsigned char)*p);
-    return words <= 20 && strchr(t, '?') != NULL;
 }
 
 /* A bare nudge to go online with no subject of its own ("use internet", "search the web", "look it up"):
@@ -1746,6 +1705,7 @@ static int gen_feed(gen_req *g, const char *text, int32_t last, int32_t **out) {
 typedef struct {
     whittle_sampler think, answer;
     int budget;        /* thinking tokens; -1 no limit */
+    int reserve;       /* answer_reserve: the answer's room when thinking runs to the cap */
     const char *early_stop;
 } gen_plan;
 
@@ -1765,8 +1725,9 @@ static int gen_turn(gen_req *g, int32_t *feed, int nfeed, const gen_plan *pl, in
     memset(g->rep_key, 0, sizeof g->rep_key);
     if (g->thinking) {
         /* max_tokens caps the whole reply, so thinking closes in time to leave the answer room: at
-         * the budget, or max_tokens less a reserve (a quarter, up to 256), whichever comes first */
-        const int reserve = max_tokens / 4 < 256 ? max_tokens / 4 : 256, room = max_tokens - reserve > 1 ? max_tokens - reserve : 1;
+         * the budget, or max_tokens less the reserve (answer_reserve, a quarter of it at most),
+         * whichever comes first */
+        const int reserve = max_tokens / 4 < pl->reserve ? max_tokens / 4 : pl->reserve, room = max_tokens - reserve > 1 ? max_tokens - reserve : 1;
         g->phase = 0;
         g->budget = pl->budget > 0 && pl->budget < room ? pl->budget : room;
         /* on_token closes thinking at the budget; the call itself may run to `room` so a tool call
@@ -1960,6 +1921,19 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
     free(imgs);
 }
 
+/* The reply's token cap: max_completion_tokens, else max_tokens (the request's, else the server's
+ * --config), else the effort's tier: its thinking budget plus answer_reserve, as alloy's evals size a
+ * turn (medium: 47,104 + 2,048 = 49,152). 4096 with thinking off, the context with no thinking limit. */
+static int reply_cap(const server *sv, const tg_json *req, int thinking, int budget) {
+    double d;
+    if (jhas_num(req, "max_completion_tokens", &d)) return (int)d;
+    const tg_json *m = opt(sv, req, "max_tokens");
+    if (m && m->type == TG_JS_NUM) return (int)m->num;
+    if (!thinking) return 4096;
+    if (budget < 0) return sv->ctx;
+    return budget + (int)opt_num(sv, req, "answer_reserve", 2048);
+}
+
 static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int chat, req_images *imgs) {
     char err[512] = {0};
     sbuf prompt = {0};
@@ -1970,20 +1944,8 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     int budget = -1, thinking = sv->default_thinking;
     const char *effort = jstr(req, "reasoning_effort");
     if (kw && jhas_num(kw, "enable_thinking", &d)) thinking = d != 0;
-    if (!effort && thinking && sv->default_thinking) {
-        effort = opt_str(sv, NULL, "reasoning_effort");
-        /* a client that asks for thinking (enable_thinking: true) gets it, not auto's choice */
-        if (effort && !strcmp(effort, "auto") && kw && jhas_num(kw, "enable_thinking", &d) && d != 0) effort = "low";
-    }
-    /* "auto": the request's kind picks the effort (auto_efforts maps kinds to efforts, from the eval) */
-    const char *auto_kind = NULL, *auto_effort = NULL;
-    if (effort && !strcmp(effort, "auto")) {
-        auto_kind = chat ? request_kind(tg_json_get(req, "messages")) : "default";
-        const tg_json *map = opt(sv, req, "auto_efforts");
-        const char *pick = jstr(map, auto_kind);
-        if (!pick) pick = jstr(map, "default");
-        effort = auto_effort = pick ? pick : "low";
-    }
+    /* thinking on with no effort named: the default effort (under --default-thinking off, the one it replaced) */
+    if (!effort && thinking) effort = sv->think_effort;
     if (effort) {
         /* OpenAI's "xhigh" is this server's "max" (no limit) unless the efforts map names it */
         if (!strcmp(effort, "xhigh") && !tg_json_get(efforts, "xhigh")) effort = "max";
@@ -2009,6 +1971,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         send_error(fd, 400, "thinking_budget_tokens must be a number", "invalid_request_error");
         return;
     }
+    int max_tokens = reply_cap(sv, req, chat && thinking, budget); /* raw completions have no thinking phase */
     /* built-in tools: run by the server's own loop; the client's tools pass through as before */
     const tg_json *bt = opt(sv, req, "builtin_tools");
     sbuf tools_json = {0};
@@ -2066,16 +2029,6 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
                     hit = fact_q = fl > 2;
                     name = "web_search";
                 }
-            }
-            if (k == 2 && !hit && !pre_calls && fact_question(msgs) && strlen(text) < sizeof found) {
-                /* a factual question with tools on: look it up first, so the answer rests on a source */
-                snprintf(found, sizeof found, "%s", text);
-                size_t fl = strlen(found);
-                while (fl && strchr("?.! \n", found[fl - 1])) found[--fl] = 0;
-                hit = fl > 2;
-                fact_q = hit;
-                /* a question, not a title: web search finds its answer where Wikipedia's title search cannot */
-                if (hit && has[tt_index("web_search")]) name = "web_search";
             }
             if (!hit || (!has[tt_index(name)] && !fact_q)) continue;
             if (!has[tt_index(name)]) continue;
@@ -2168,8 +2121,9 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         /* the client's own turns, without the pre-tools': what its next request starts with */
         if (msgs_pre && !bad) render_chat(tg_json_get(req, "messages"), tools, 1, thinking, extra.p, &client_prompt, err, sizeof err, NULL);
         /* a conversation longer than the context loses its oldest turns (never the system message or
-         * the last one), so it keeps working rather than failing */
-        const int want = (int)opt_num(sv, req, "max_tokens", 4096), room = want < 2048 ? want : 2048;
+         * the last one), so it keeps working rather than failing; it keeps the reply's cap free, up to
+         * half the context, so a long chat does not shrink the thinking budget */
+        const int room = max_tokens < sv->ctx / 2 ? max_tokens : sv->ctx / 2;
         const int first = r0 && !strcmp(r0, "system") ? 1 : 0;
         while (!bad && msgs && msgs->type == TG_JS_ARR && count_tokens(sv, &prompt) + imgs_extra(imgs) + room + 8 >= sv->ctx) {
             int keep_from = first + trimmed + 1;
@@ -2231,8 +2185,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     /* with tools on, closing the thinking must leave the model free to call one */
     pl.early_stop = opt_str(sv, req, n_builtin ? "early_stop_text_tools" : "early_stop_text");
     if (!pl.early_stop) pl.early_stop = "\n</think>\n\n";
-    int max_tokens = (int)opt_num(sv, req, "max_tokens", 4096);
-    if (jhas_num(req, "max_completion_tokens", &d)) max_tokens = (int)d;
+    pl.reserve = (int)opt_num(sv, req, "answer_reserve", 2048);
     if (jhas_num(req, "n", &d) && d != 1) { req_fail(fd, opened, "only n = 1 is supported"); sb_free(&prompt); sb_free(&client_prompt); sb_free(&trace); return; }
     gen_req g;
     memset(&g, 0, sizeof g);
@@ -2278,7 +2231,12 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     }
     if (n <= 0) { req_fail(fd, opened, n == 0 ? "empty prompt" : err); free(ids); free(prompt_text); sb_free(&trace); return; }
     if (n + 8 >= sv->ctx) { req_fail(fd, opened, "prompt is longer than the context"); free(ids); free(prompt_text); sb_free(&trace); return; }
-    if (max_tokens > sv->ctx - n - 8) max_tokens = sv->ctx - n - 8;
+    if (max_tokens > sv->ctx - n - 8) {
+        /* said, not silent: a cut cap is a smaller thinking budget */
+        fprintf(stderr, "[tg_server] context: the reply's cap of %d tokens cut to %d (%d prompt tokens, --ctx %d)\n",
+                max_tokens, sv->ctx - n - 8, n, sv->ctx);
+        max_tokens = sv->ctx - n - 8;
+    }
     if (max_tokens < 1) max_tokens = 1;
     g.max_tokens = max_tokens;
     /* the penalties spare punctuation and the prompt's own tokens */
@@ -2535,11 +2493,11 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     /* what the debug view shows: prefix reuse, how thinking ended, tool time, guards */
     char dbg[768];
     int dn = snprintf(dbg, sizeof dbg, ",\"prefix_hit\":%d,\"prefix_load_ms\":%.1f,\"think_close\":\"%s\",\"tool_ms\":%.0f,\"tool_rounds\":%d,"
-                              "\"answer_looped\":%d,\"pre_tools\":%d,\"trimmed_messages\":%d,\"auto_kind\":\"%s\",\"auto_effort\":\"%s\",\"stray_think\":%d", pc_hit, t_load * 1e3, g.think_close ? g.think_close : "off",
-             tool_ms, rounds, g.answer_looped, pre_calls, trimmed, auto_kind ? auto_kind : "",
-             auto_effort ? auto_effort : "", g.stray_think);
-    /* what the request ran with: the effort that set the budget, the budget, and each phase's sampler */
-    dn += snprintf(dbg + dn, sizeof dbg - (size_t)dn, ",\"effort\":\"%s\",\"thinking_budget\":%d", chat ? eff_name : "off", thinking ? pl.budget : 0);
+                              "\"answer_looped\":%d,\"pre_tools\":%d,\"trimmed_messages\":%d,\"stray_think\":%d", pc_hit, t_load * 1e3, g.think_close ? g.think_close : "off",
+             tool_ms, rounds, g.answer_looped, pre_calls, trimmed, g.stray_think);
+    /* what the request ran with: the effort that set the budget, the budget, the reply's cap, and each phase's sampler */
+    dn += snprintf(dbg + dn, sizeof dbg - (size_t)dn, ",\"effort\":\"%s\",\"thinking_budget\":%d,\"max_tokens\":%d", chat ? eff_name : "off",
+                   thinking ? pl.budget : 0, max_tokens);
     const whittle_sampler *ph[2] = {&pl.think, &pl.answer};
     for (int k = thinking ? 0 : 1; k < 2; k++) /* without thinking, only the answer's */
         dn += snprintf(dbg + dn, sizeof dbg - (size_t)dn,
@@ -3040,7 +2998,7 @@ static int parse_pixels(const char *flag, const char *v, int *out) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--cpu]\n"
+                "usage: %s <model.whittlebin> [--host 127.0.0.1] [--port 8080] [--ctx 98304] [--cpu]\n"
                 "          [--mtp-greedy K] [--mtp-sampled K] [--lookup M] [--lookup-draft K] [--name NAME] [--api-key KEY]\n"
                 "          [--reasoning separate|raw] [--default-thinking on|off] [--cors-origin ORIGIN]\n"
                 "          [--allow-host NAME] [--vision model-vision.whittlebin] [--vision-precision f32|bf16]\n"
@@ -3053,7 +3011,8 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *path = argv[1], *host = "127.0.0.1", *name = NULL, *keys_path = NULL, *config_path = NULL, *vision_path = NULL, *vision_prec = NULL;
     int img_max_px = 0, img_min_px = 0; /* --image-max-pixels / --image-min-pixels: 0 keeps the vision file's */
-    int port = 8080, ctx = 32768, cpu = 0;
+    /* 96k: the high effort's 80k reply beside a 16k prompt (an 8-bit KV cache of 1.8 GiB) */
+    int port = 8080, ctx = 98304, cpu = 0;
     server *sv = &g_srv;
     /* -1: the device's default (whittle_engine_mtp_default: 2 drafts from Apple9 GPUs on, 1 before) */
     sv->mtp_greedy = -1;
@@ -3112,9 +3071,20 @@ int main(int argc, char **argv) {
         }
         tg_json_free(c);
     }
+    {
+        const char *e = opt_str(sv, NULL, "reasoning_effort");
+        sv->think_effort = e ? strdup(e) : NULL;
+    }
     if (!sv->default_thinking) { /* --default-thinking off: the default effort is "off" */
         for (int j = 0; j < sv->defaults->n; j++)
             if (!strcmp(sv->defaults->keys[j], "reasoning_effort")) { free(sv->defaults->kids[j]->str); sv->defaults->kids[j]->str = strdup("off"); }
+    }
+    if (sv->think_effort) { /* a context too small for the default effort's reply cuts every long one: say so now */
+        const tg_json *e = tg_json_get(tg_json_get(sv->defaults, "efforts"), sv->think_effort);
+        const int reply = e && e->type == TG_JS_NUM && e->num > 0 ? (int)e->num + (int)opt_num(sv, NULL, "answer_reserve", 2048) : 0;
+        if (reply && reply + 16384 > ctx)
+            fprintf(stderr, "[tg_server] --ctx %d cannot hold the %s effort's %d-token reply beside a 16k prompt: "
+                            "long replies will be cut to fit (--ctx %d holds it)\n", ctx, sv->think_effort, reply, reply + 16384);
     }
     tt_load_keys(keys_path);
     char err[512];

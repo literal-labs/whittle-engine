@@ -44,7 +44,7 @@ PROBES = [
      lambda r: re.search(r"\b15\b", r["content"]) is not None, "counts 15 ERROR lines in a ~12k-token paste"),
     ("long_essay", [U("Write a 1500-word essay on the history of rivers in Britain, in plain paragraphs.")], {"max_tokens": 4096},
      lambda r: words(r["content"]) > 400 and r["content"].rstrip()[-1:] in ".!?", "a long essay ends on a complete sentence (the model loops past ~600 words; the guard trims)"),
-    ("preset_precise", [U("What is the boiling point of water at sea level in Celsius?")], {"reasoning_effort": "medium", "answer": {"temperature": 0.3, "top_p": 0.8, "min_p": 0.05, "presence_penalty": 0.5}},
+    ("preset_precise", [U("What is the boiling point of water at sea level in Celsius?")], {"reasoning_effort": "high", "answer": {"temperature": 0.3, "top_p": 0.8, "min_p": 0.05, "presence_penalty": 0.5}},
      lambda r: "100" in r["content"], "precise preset answers"),
     ("preset_creative", [U("Write a two-line poem about tea.")], {"reasoning_effort": "off", "answer": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.05, "presence_penalty": 0.5}},
      lambda r: 1 <= len([l for l in r["content"].split("\n") if l.strip()]) <= 4, "creative preset answers briefly"),

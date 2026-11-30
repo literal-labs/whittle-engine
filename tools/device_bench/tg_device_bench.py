@@ -491,9 +491,10 @@ def free_port():
 
 # The served protocol beyond SAMPLERS' fields, so it does not follow tg_server's defaults (until 30 Nov, what
 # they gave these requests): per phase, thinking min_p 0 / presence 1.5, answer min_p 0.05 / presence 0.5; and
-# with thinking on, the 256-token "low" budget
+# with thinking on, a 256-token budget (the "low" effort's until 30 Nov, set by number so it stays put)
 SERVED_PHASES = dict(thinking={"min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
                      answer={"min_p": 0.05, "presence_penalty": 0.5, "repetition_penalty": 1.0})
+SERVED_THINK = 256
 
 
 def request(url, prompt, think, samp, power, whittle=False):
@@ -506,7 +507,7 @@ def request(url, prompt, think, samp, power, whittle=False):
     if whittle:
         body.update(SERVED_PHASES)
         if think:
-            body["reasoning_effort"] = "low"
+            body["thinking_budget"] = SERVED_THINK
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     t0 = time.time()

@@ -29,7 +29,7 @@ cache, so every runtime prefills the same tokens.
 The mlx mode takes any folder mlx-vlm loads, whittle-9b-mlx with its vision tower among them.
 
 e.g.
-  tools/vision_bench.py --name whittle server -- ./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin
+  tools/vision_bench.py --name whittle server -- ./tg_server whittle-9b-WTG2_0.whittlebin --vision whittle-9b-vision.whittlebin --ctx 32768
   tools/vision_bench.py --name whittle_wtg server -- llama-server -m whittle-9b-WTG2_0.gguf \\
       --mmproj mmproj-whittle-9b-bf16.gguf -ngl 99 -fa on -c 8192 -np 1 --no-webui --jinja
 

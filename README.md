@@ -122,10 +122,10 @@ on 127.0.0.1, and a server opened to the network (`--host`, which requires `--ap
 key on every request, including the one for the page, and a browser opening the page cannot send it. The iPhone app has no chat
 screen (see [iPhone](#iphone)). The page has:
 
-- **Thinking effort** (Auto, Off, Low, Medium, High, Max; Max, thinking with no budget, is the default, and Auto
-  thinks only when the question needs it) and **presets** that set it with the sampler: Model card (the
-  default; see [Sampling](#sampling)), Assistant (a tuned chat: Auto effort, a cooler answer and the Whittle
-  system prompt), Balanced, Precise, Creative and Code.
+- **Thinking effort** (Off, Low, Medium, High, Max; Medium is the default, and Max thinks with no budget)
+  and **presets** that set it with the sampler: Model card (the default; see [Sampling](#sampling)),
+  Assistant (a tuned chat: a cooler answer and the Whittle system prompt), Balanced, Precise, Creative
+  and Code.
 - **Tools**, which the model calls on its own: Wikipedia, web search, read a page (a URL's text),
   calculator, and Python (off by default; it runs in a macOS sandbox with no network, no files outside a
   scratch folder and 10 s of CPU). Answers that used a lookup cite their sources as numbered links.
@@ -148,15 +148,14 @@ only if it asks for them (`builtin_tools`). MTP is on by default, at a draft cou
 (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
 `--api-key`; from another device, use an API client with the key.
 
-An API request gets Qwen3.5-9B's model-card behaviour wherever it doesn't set its own: thinking on with
-no budget (`"reasoning_effort": "max"`), the card's sampling (see [Sampling](#sampling)) and no system
-prompt. Every field of `GET /v1/config` is a default a request can override, or the whole server can
-(`--config file.json`, or `--default-thinking off`). Its `presets` are the page's opt-in bundles of those
-fields, applied by the page, not the server; an API client sends a preset's fields itself, e.g.
-Assistant's: `"reasoning_effort": "auto"` (a budget picked from the kind of request, no thinking for code,
-maths, facts and creative writing), its `answer` sampler and its `system_prompt`.
+An API request gets Qwen3.5-9B's model-card behaviour wherever it doesn't set its own: thinking on, at
+the `medium` effort, the card's sampling (see [Sampling](#sampling)) and no system prompt. Every field of
+`GET /v1/config` is a default a request can override, or the whole server can (`--config file.json`, or
+`--default-thinking off`). Its `presets` are the page's opt-in bundles of those fields, applied by the
+page, not the server; an API client sends a preset's fields itself, e.g. Assistant's: its `answer`
+sampler and its `system_prompt`.
 
-A request sets thinking with `reasoning_effort` (`off`, `low`, `medium`, `high`, `max`, `auto`;
+A request sets thinking with `reasoning_effort` (`off`, `low`, `medium`, `high`, `max`;
 `none` and `minimal` turn it off, and `xhigh` is `max`, no limit), with
 `"chat_template_kwargs": {"enable_thinking": false}` (off), or with a budget in tokens,
 `thinking_budget` or `thinking_budget_tokens` (the same field under the name other runtimes use; `0`
@@ -164,6 +163,24 @@ turns thinking off). The budget wins over the effort, and a request giving the t
 different values is refused. Several system messages at the start of a conversation are joined into
 one, in order, separated by a blank line (Hugging Face's Qwen template refuses them). A system message
 anywhere else is still refused.
+
+Medium and high are the thinking budgets of two of the training evals' output tiers (long and
+extended), each less a 2,048-token answer reserve; low is a quick think of 8,192 tokens, above most
+chat turns' whole reply (90% of them are under 5,860 tokens):
+
+| Effort | Thinking budget | Reply cap when `max_tokens` is not set |
+|---|---|---|
+| `off` | none | 4,096 |
+| `low` | 8,192 | 10,240 |
+| `medium` (the default) | 47,104 | 49,152 |
+| `high` | 79,872 | 81,920 |
+| `max` | no limit | the context |
+
+Thinking closes 2,048 tokens before the cap (`answer_reserve`, a quarter of the cap at most), so a reply
+never ends mid-thought; most close on their own long before. The server's context is 96k by default
+(`--ctx 98304`): the high effort's reply beside a 16k prompt, with an 8-bit KV cache of 1.8 GiB. On an
+8 GB Mac start it with `--ctx 65536`, which holds medium. A reply whose cap does not fit beside its
+prompt is cut to fit, and the server's log says so.
 
 ### Sampling
 
@@ -179,7 +196,7 @@ sample with the thinking-mode settings.
 
 | Runtime | Default | Thinking off |
 |---|---|---|
-| `tg_server` (API and page) | thinking, no budget; `thinking`, `answer` = the card's thinking settings | `"reasoning_effort": "off"` or `"chat_template_kwargs": {"enable_thinking": false}`: `non_thinking` |
+| `tg_server` (API and page) | thinking at the medium effort; `thinking`, `answer` = the card's thinking settings | `"reasoning_effort": "off"` or `"chat_template_kwargs": {"enable_thinking": false}`: `non_thinking` |
 | `tg_cli` | thinking, the card's thinking settings | `--no-think`: the card's non-thinking settings |
 | GGUF (llama.cpp) | its metadata: temperature, top-p, top-k | `--chat-template-kwargs '{"enable_thinking":false}'` and the row above |
 | MLX folder | `generation_config.json`: temperature, top-p, top-k; mlx-lm still samples greedily unless given them | `enable_thinking=False` in the chat template |
@@ -193,8 +210,8 @@ thinking off and greedy) and do not follow these defaults.
 `tg_server` samples a reply's thinking and its answer apart (a request may give each its own, as
 `thinking` and `answer`; the top-level fields set both), and guards both against loops (a restarted
 think, a line or a passage repeated). The page's presets are opt-in on top of the card: Assistant is a
-tuned chat (Auto effort; answer 0.3, 0.8, top-k 20, min-p 0.05, presence 0.5; the Whittle
-system prompt), and Balanced (Auto effort), Precise, Creative and Code set an effort and a sampler.
+tuned chat (medium effort; answer 0.3, 0.8, top-k 20, min-p 0.05, presence 0.5; the Whittle
+system prompt), and Balanced (medium), Precise (high), Creative and Code set an effort and a sampler.
 
 To check the server and the UI against a running `tg_server`. They need, beyond the build:
 `pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2, which its chat

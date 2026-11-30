@@ -18,8 +18,8 @@ else
   if pgrep -x tg_server >/dev/null || pgrep -x tg_cli >/dev/null; then
     echo "another tg_server or tg_cli is running; stop it first"; exit 1
   fi
-  # the model file plus about 1.5 GB for a 16k context
-  need=$(( $(stat -f %z "$MODEL") / 1048576 + 1536 ))
+  # the model file plus about 3 GB for a 96k context (the 8-bit KV cache is 1.8 GiB of it)
+  need=$(( $(stat -f %z "$MODEL") / 1048576 + 3072 ))
   free=$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/{gsub("%","",$2); print $2}')
   total=$(( $(sysctl -n hw.memsize) / 1048576 ))
   if [ -n "$free" ] && [ $(( total * free / 100 )) -lt "$need" ]; then
@@ -30,9 +30,9 @@ else
   BASE=${BASE%-WTG2_0}; BASE=${BASE%-WTG1_0}  # whittle-9b-WTG2_0.whittlebin's tower is whittle-9b-vision.whittlebin
   VISION=$BASE-vision.whittlebin  # images, when the vision tower sits beside the model
   if [ -f "$VISION" ]; then
-    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 --vision "$VISION" >"$LOG" 2>&1 &
+    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 98304 --vision "$VISION" >"$LOG" 2>&1 &
   else
-    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 16384 >"$LOG" 2>&1 &
+    nohup ./tg_server "$MODEL" --port "$PORT" --ctx 98304 >"$LOG" 2>&1 &
   fi
   printf "starting tg_server (log: %s)" "$LOG"
   i=0
