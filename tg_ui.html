@@ -1878,7 +1878,7 @@ Promise.all([
   if (!cfg.ctx && m0) cfg.ctx = m0.max_model_len;
   if (!c) cfg.tools_available = FALLBACK.tools_available;
   if (!(cfg.presets || {})[S.preset]) S.preset = Object.keys(cfg.presets || {})[0] || "";
-  $("model").innerHTML = esc(prettyModel()) + (buildId() ? ` <span class="buildchip" title="Internal build ${esc(modelId)}">${esc(buildId())}</span>` : "");
+  $("model").innerHTML = esc(prettyModel()) + (buildId() ? ` <span class="buildchip" title="Build ${esc(modelId)}">${esc(buildId())}</span>` : "");
   document.title = prettyModel();
   fetch("/v1/stats").then((r) => r.json()).then((st) => { if (st.requests && st.decode_tok_s) { LIVE_TPS = st.decode_tok_s; if (!current || !current.messages.length) render(); } }).catch(() => {});
   $("foot").innerHTML = `${esc(modelId)}<br>${cfg.ctx ? cfg.ctx.toLocaleString() + " token context · " : ""}served locally${c ? "" : " · older server (no /v1/config)"}`;

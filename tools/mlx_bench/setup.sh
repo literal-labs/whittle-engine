@@ -38,11 +38,11 @@ if [ -n "$SWIFT" ]; then
   echo "building mlx_swift/ (MLX Swift and its Metal kernels: a few minutes; log in mlx_swift/build.log) ..."
   (cd mlx_swift && xcodebuild -scheme whittle-mlx-bench -destination 'platform=macOS,arch=arm64' -configuration Release \
       -derivedDataPath .build -skipMacroValidation -skipPackagePluginValidation build > build.log 2>&1) \
-    || { tail -30 mlx_swift/build.log; echo "the MLX Swift build failed: send mlx_swift/build.log"; exit 1; }
+    || { tail -30 mlx_swift/build.log; echo "the MLX Swift build failed: see mlx_swift/build.log"; exit 1; }
   echo "built mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"
 fi
 echo
-echo "Ready. Put the whittle-9b-mlx folder (from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO)"
+echo "Ready. Put the whittle-9b-mlx folder (from https://huggingface.co/literal-labs/whittle-9b)"
 echo "in ~/whittle-bench/models/ and check it (cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS), then:"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke    # minutes"
 echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, 5-10 min on an M5"

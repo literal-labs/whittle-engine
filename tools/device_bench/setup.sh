@@ -13,6 +13,6 @@ command -v python3 >/dev/null || { echo "needs python3 (it comes with the comman
 make -j"$(sysctl -n hw.ncpu)" tg_cli tg_server
 mkdir -p "$HOME/whittle-bench/models"
 echo
-echo "Ready. Put the model (whittle-9b-WTG2_0.whittlebin, from https://drive.google.com/drive/folders/17Owy1jgfvVtwyjFA9EaP9sbIVvAhDzlO) in ~/whittle-bench/models/, then:"
+echo "Ready. Put the model (whittle-9b-WTG2_0.whittlebin, from https://huggingface.co/literal-labs/whittle-9b) in ~/whittle-bench/models/, then:"
 echo "  python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --only parity   # check: two minutes, no numbers"
 echo "  python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --lookup 8      # measure: on mains, 25-35 min on an M5"
