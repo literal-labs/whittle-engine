@@ -31,7 +31,7 @@ What it runs, in order (--only picks a subset):
   (--arms) are by default the protocol's: plain, MTP 1, and MTP 2 with prompt lookup 8; --all-drafting runs
   MTP off, 1 and 2, each with lookup too (--lookup M, default 8); --no-drafting plain alone. --backend
   mlx-swift runs them on an MLX folder on MLX Swift instead (mlx_swift/'s whittle-mlx-bench, plain decoding):
-    ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-swift \
+    ~/.whittle/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-swift \
         --model <MLX folder> --model-id <model column> --out <dir>
   --backend llama-server runs a GGUF on a llama.cpp llama-server (PrismML's for PQ2_0, or whittle-llama.cpp's for
   a WTG2_0 GGUF) with --server-arms of plain, mtp1-3, mtp2_lookup, mtp3_lookup and ngram, by default the
@@ -39,7 +39,7 @@ What it runs, in order (--only picks a subset):
   for all); --backend mlx-lm an MLX folder on mlx-lm in this process:
     python3 tools/device_bench/tg_device_bench.py --backend llama-server --server <llama.cpp>/build/bin/llama-server \
         --model <GGUF> --model-id <model column> --out <dir>
-    ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-lm \
+    ~/.whittle/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-lm \
         --model <MLX folder> --model-id <model column> --out <dir>
 - request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
   prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
@@ -1061,9 +1061,9 @@ def request_energy(arms, out, power, budget):
 
 
 def latest_out(device, smoke=False):
-    """The newest device_bench_<device>_* directory here, for the optional scripts to add to. Smoke runs
+    """The newest results/device_bench_<device>_* directory here, for the optional scripts to add to. Smoke runs
     have their own (..._smoke)."""
-    c = sorted((d for d in Path(".").glob(f"device_bench_{device.replace(' ', '_')}_*")
+    c = sorted((d for d in Path("results").glob(f"device_bench_{device.replace(' ', '_')}_*")
                 if d.name.endswith("_smoke") == smoke), key=lambda d: d.stat().st_mtime)
     return c[-1] if c else None
 
@@ -1075,7 +1075,7 @@ def main(families=("whittle",), prog=None):
         ap.add_argument("--model", required=True, help="the .whittlebin (with --backend mlx-swift, an MLX folder)")
         ap.add_argument("--make-ref", action="store_true", help="write this Mac's parity as the reference")
     ap.add_argument("--bin-dir", default=str(REPO), help="where tg_cli and tg_server are (default: repo root)")
-    ap.add_argument("--out", help="result directory (default: device_bench_<Mac>_<date>, with --smoke ..._smoke; an existing one is added to)")
+    ap.add_argument("--out", help="result directory (default: results/device_bench_<Mac>_<date>, with --smoke ..._smoke; an existing one is added to)")
     steps = "parity,served,workloads,request,bench" if "whittle" in families else "served,bench"
     ap.add_argument("--only", default=steps, help=f"comma list of {steps}")
     ap.add_argument("--full", action="store_true", help="bench with the MLPerf pairs, 64k depth, 16k/32k TTFT "
@@ -1182,7 +1182,7 @@ def main(families=("whittle",), prog=None):
     elif "whittle" not in families and latest_out(m["device"], a.smoke):
         out = latest_out(m["device"], a.smoke)
     else:
-        out = Path(f"device_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{mode_slug()}"
+        out = Path("results", f"device_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{mode_slug()}"
                    + ("_smoke" if a.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     path = out / "device_bench.json"

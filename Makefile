@@ -68,9 +68,10 @@ GEN_SRC := whittle_gen.c
 
 tg: tg_cli tg_server
 
-# The chat UI in the browser, starting tg_server if it is not running (WHITTLE_MODEL=... for another model).
+# The chat UI in the browser, starting tg_server if it is not running (MODEL=path/to/model.whittlebin for
+# another model; the default is in $WHITTLE_MODELS, ~/models/whittle).
 demo: tg_server
-	./tools/tg_demo_up.sh
+	MODEL="$(MODEL)" ./tools/tg_demo_up.sh
 
 tg_cli: tg_cli.c whittle_gen.h $(GEN_SRC) whittle_engine.c whittle_engine.h $(BPE_SRC) $(BPE_HDR) $(METAL_OBJ)
 	$(CC) $(CFLAGS) -o $@ tg_cli.c $(GEN_SRC) whittle_engine.c $(BPE_SRC) $(METAL_OBJ) -lm $(METAL_LD)

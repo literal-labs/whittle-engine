@@ -15,7 +15,7 @@ targets iOS 17 or later. Phones with less memory are untested.
   certificate (Manage Certificates... > + > Apple Development). A free Apple ID works. Apps it signs stop
   opening after 7 days, and the bench reinstalls the app when that happens.
 - Install [Homebrew](https://brew.sh), run `ios/iphone_setup.sh`, and put the model in
-  `~/whittle-bench/models/` (see [Model files](model-files.md)).
+  `~/models/whittle/` (see [Model files](model-files.md)).
 
 ## 2. Prepare the phone (once)
 
@@ -54,7 +54,7 @@ The run covers:
 - chat prompts with MTP off, 1 draft and 2 drafts;
 - the per-stage decode profile;
 - the app's memory with the vision tower beside the model, if `whittle-9b-vision.whittlebin` is in
-  `~/whittle-bench/models/` (`--no-vision` skips it; see [Images](images.md#memory-on-an-iphone));
+  `~/models/whittle/` (`--no-vision` skips it; see [Images](images.md#memory-on-an-iphone));
 - with the WTG1_0 file beside the model, a check that it decodes the model's tokens exactly, and the same
   measurements on it, energy included (about 30 minutes more; `--no-dense` skips it).
 
@@ -79,14 +79,14 @@ python3 ios/iphone_bench.py --energy-only --out <the run's folder>
 
 `ios/iphone_setup.sh --with-llama-cpp` also builds
 [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `llama-bench` for iOS. It clones
-the fork into `~/whittle-bench`, or `--with-llama-cpp=DIR` builds a checkout you already have. With
-`whittle-9b-WTG2_0.gguf` in `~/whittle-bench/models/` too, `iphone_bench.py` links `llama-bench` into the
+the fork into `~/.whittle/src/`, or `--with-llama-cpp=DIR` builds a checkout you already have. With
+`whittle-9b-WTG2_0.gguf` in `~/models/whittle/` too, `iphone_bench.py` links `llama-bench` into the
 app and adds a step: tg128, pp512, time to first token, decode at 4k and peak memory on llama.cpp, each
 from the nominal thermal state, shown beside the engine's results in `summary.md`. `--no-llama` skips it.
 
 ## Results
 
-Results land in `iphone_bench_<phone>_<date>/`. `summary.md` is the readable report and `csv/` has every
+Results land in `results/iphone_bench_<phone>_<date>/` in this repository. `summary.md` is the readable report and `csv/` has every
 number as a row (see [Results as CSV](benchmarks.md#results-as-csv)). `--by "Your Name"` sets who ran it;
 the default is `git config user.name`, or else the Mac account's full name.
 

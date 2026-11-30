@@ -11,7 +11,7 @@ WHITTLE_KV=f16 ./tg_cli model.whittlebin --metal --chat --no-think -p "..."
 ```
 
 Replace `model.whittlebin` with the path to your model, for example
-`~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin` (see [Model files](model-files.md)).
+`~/models/whittle/whittle-9b-WTG2_0.whittlebin` (see [Model files](model-files.md)).
 
 By default `tg_cli` thinks before it answers, as Qwen3.5-9B's model card recommends, and the thinking
 counts towards `-n`. With a small `-n` you may see only the start of the thinking and no answer. Use

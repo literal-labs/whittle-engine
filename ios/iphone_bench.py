@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Measure Whittle on a tester's iPhone in one command (after ios/iphone_setup.sh).
+"""Measure Whittle on your iPhone in one command (after ios/iphone_setup.sh).
 
-    python3 ios/iphone_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin
+    python3 ios/iphone_bench.py --model $WHITTLE_MODELS/whittle-9b-WTG2_0.whittlebin
     python3 ios/iphone_bench.py --model ... --smoke                 # parity only, ~5 min, battery fine
     python3 ios/iphone_bench.py --model ... --battery-wh 16.56      # the battery's capacity, for joules a token
 
@@ -11,18 +11,18 @@ there already, then runs, every timed job from iOS's nominal thermal state:
   1. parity: Whittle's output on this phone against the reference Mac's, bit for bit
   2. Whittle's own bench (decode, prefill, time to first token; decode at 4k, 16k and 32k with the
      16-bit KV cache and the 8-bit one, the default) and chat prompts with MTP 0/1/2
-  3. the per-stage decode profile, and with a vision model in ~/whittle-bench/models: the app's
+  3. the per-stage decode profile, and with a vision model in $WHITTLE_MODELS: the app's
      memory against iOS's limit with the vision tower, at 8k and 32k context
   4. with the WTG1_0 file (dense; whittle-9b-WTG1_0.whittlebin) beside the model: its output against the model's
      token for token, then the same bench and chat prompts on it (--no-dense skips it)
   5. with whittle-llama.cpp set up (iphone_setup.sh --with-llama-cpp) and a GGUF of the model in
-     ~/whittle-bench/models: the same bench's measures on llama.cpp, from the same app
+     $WHITTLE_MODELS: the same bench's measures on llama.cpp, from the same app
   6. energy a token (whole phone, Instruments; the WTG1_0 file's too), both ways: when the rest is done it asks you to unplug the
      phone and press Enter. Battery percent per 1,000 tokens always; joules too with the battery's capacity
      (--battery-wh; known for the iPhone 17 Pro). --no-energy skips it. A run without energy says so in
      summary.md; measure it on its own later, into the same folder, with the phone unplugged:
-       python3 ios/iphone_bench.py --energy-only --out iphone_bench_<phone>_<date>
-Everything lands in iphone_bench_<phone>_<date>/ in this repo (or --out).
+       python3 ios/iphone_bench.py --energy-only --out results/iphone_bench_<phone>_<date>
+Everything lands in results/iphone_bench_<phone>_<date>/ in this repo (or --out).
 
 It drives ios/ios_bench.py, which has every option for doing these steps by hand.
 """
@@ -42,7 +42,10 @@ BATTERY_WH = {"iPhone18,1": 16.56}  # iPhone 17 Pro
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-ROOT = Path(os.environ.get("WHITTLE_BENCH_DIR", Path.home() / "whittle-bench"))
+sys.path.insert(0, str(REPO / "tools"))
+import whittle_paths  # noqa: E402
+
+MODELS = whittle_paths.models()
 
 
 # Release files by their format's name, then by the name they had before the formats were named (the same files).
@@ -52,13 +55,13 @@ GGUF_NAMES = ("whittle-9b-WTG2_0.gguf", "whittle-9b-WTG.gguf")
 
 
 def default_file(names, pattern):
-    """The first of ~/whittle-bench/models/<names> that is there, else the first file matching pattern that is not a
+    """The first of $WHITTLE_MODELS/<names> that is there, else the first file matching pattern that is not a
     WTG1_0 (dense), vision, Qwen or Bonsai file; None if neither."""
     for name in names:
-        if (ROOT / "models" / name).exists():
-            return ROOT / "models" / name
+        if (MODELS / name).exists():
+            return MODELS / name
     skip = ("-dense", "wtg1_0", "vision", "mmproj", "qwen", "bonsai")
-    return next((p for p in sorted((ROOT / "models").glob(pattern)) if not any(k in p.name.lower() for k in skip)), None)
+    return next((p for p in sorted(MODELS.glob(pattern)) if not any(k in p.name.lower() for k in skip)), None)
 
 
 def team_id():
@@ -154,27 +157,27 @@ def step(title, args, env):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default=str(default_file(MODEL_NAMES, "*.whittlebin") or ROOT / "models" / MODEL_NAMES[0]))
+    ap.add_argument("--model", default=str(default_file(MODEL_NAMES, "*.whittlebin") or MODELS / MODEL_NAMES[0]))
     ap.add_argument("--smoke", action="store_true", help="parity only (about 5 min; battery is fine)")
     ap.add_argument("--battery-wh", type=float, help="the phone's battery capacity in Wh, for joules a token (default: "
                                                      "known for the iPhone 17 Pro; otherwise battery percent only)")
     ap.add_argument("--no-energy", action="store_true", help="skip the energy step (it needs the phone unplugged)")
     ap.add_argument("--energy-only", action="store_true",
                     help="only the energy step, the phone unplugged, added to an earlier run's folder (--out)")
-    ap.add_argument("--out", help="the result folder (default iphone_bench_<phone>_<date>/; an existing one is added to)")
+    ap.add_argument("--out", help="the result folder (default results/iphone_bench_<phone>_<date>/; an existing one is added to)")
     ap.add_argument("--skip-build", action="store_true", help="the app is already installed from this tree")
     ap.add_argument("--device", help="devicectl identifier, when more than one iPhone is connected")
     ap.add_argument("--by", help="your name, for the CSVs' by column (default: git config user.name)")
-    ap.add_argument("--llama-cpp", default=str(ROOT / "whittle-llama.cpp"),
+    ap.add_argument("--llama-cpp", default=str(whittle_paths.home() / "src" / "whittle-llama.cpp"),
                     help="the whittle-llama.cpp checkout iphone_setup.sh --with-llama-cpp built for iOS")
     ap.add_argument("--gguf", default=str(default_file(GGUF_NAMES, "*WTG*.gguf") or ""),
-                    help="the model as a GGUF, for the llama.cpp step (default: the one in ~/whittle-bench/models)")
+                    help="the model as a GGUF, for the llama.cpp step (default: the one in $WHITTLE_MODELS)")
     ap.add_argument("--gguf-model-id", help="the GGUF's model column in the CSVs, when it isn't Whittle, Qwen3.5-9B or "
                                             "Ternary Bonsai 2 9B (those are read from the file)")
     ap.add_argument("--no-llama", action="store_true", help="skip llama.cpp even if it is set up")
     ap.add_argument("--quick", action="store_true", help="decode at 4k only, not 16k and 32k (saves about 10 minutes)")
-    ap.add_argument("--vision", default=str(next(iter(sorted(ROOT.glob("models/*vision*.whittlebin"))), "")),
-                    help="the vision model, for the memory step (default: the one in ~/whittle-bench/models, if any)")
+    ap.add_argument("--vision", default=str(next(iter(sorted(MODELS.glob("*vision*.whittlebin"))), "")),
+                    help="the vision model, for the memory step (default: the one in $WHITTLE_MODELS, if any)")
     ap.add_argument("--no-vision", action="store_true", help="skip the memory step even with a vision model")
     ap.add_argument("--no-dense", action="store_true", help="skip the WTG1_0 file (dense) even if it is beside the model")
     ap.add_argument("--workloads", action="store_true", help="also the copy-heavy and everyday prompt sets with MTP 0 / 1 / 2 "
@@ -199,7 +202,7 @@ def main():
     gguf = Path(a.gguf).expanduser() if a.gguf else None
     use_llama = not a.no_llama and not a.smoke and llama_ios.exists() and gguf is not None and gguf.exists()
     if not a.no_llama and llama_ios.exists() and not use_llama and not a.smoke:
-        print(f"   whittle-llama.cpp is built but there is no GGUF ({a.gguf or 'none in ' + str(ROOT / 'models')}): "
+        print(f"   whittle-llama.cpp is built but there is no GGUF ({a.gguf or 'none in ' + str(MODELS)}): "
               "skipping llama.cpp")
     if not a.skip_build:
         print("\n== building and installing the WhittleBench app (a few minutes the first time)", flush=True)
@@ -225,7 +228,7 @@ def main():
             ib.push(dev, Path(t) / "sum", f"Documents/{name}.sha256")
 
     out = Path(a.out).expanduser().resolve() if a.out else \
-        REPO / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
+        REPO / "results" / f"iphone_bench_{(info['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}"
     if a.energy_only and a.no_energy:
         sys.exit("--energy-only and --no-energy ask for opposite things")
     common = ["--model", str(model), "--device", dev, "--out", str(out)] + (["--by", a.by] if a.by else [])

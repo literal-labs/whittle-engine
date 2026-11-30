@@ -15,14 +15,14 @@ operations only (`WHITTLE_MLX_STOCK=1`), which is the like-for-like comparison w
 needs Python 3.11 or newer; `setup.sh` finds one or tells you to `brew install python@3.12`.
 
 ```sh
-# Once: creates ~/whittle-bench/venv-mlx with mlx 0.32.4 and mlx-lm 0.32.2, and installs macmon
+# Once: creates ~/.whittle/venv-mlx with mlx 0.32.4 and mlx-lm 0.32.2, and installs macmon
 tools/mlx_bench/setup.sh
 
 # A quick check, in minutes
-~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke
+~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx --smoke
 
 # The measurement: 5 to 10 minutes on an M5, on mains power
-~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx
+~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx
 ```
 
 It checks parity first: the argmax over the engine's fixed text and a greedy chat reply, against the
@@ -31,7 +31,7 @@ than bit for bit.
 
 Then, for each version and in a fresh process each time, it measures tg128, time to first token from 128
 to 4k tokens (pp512 comes from the 512-token prompt), decode at 4k (`--full` adds 16k and 32k), peak memory,
-and energy per token with `macmon`. Results land in `mlx_bench_<Mac>_<date>/`, with settings ending in
+and energy per token with `macmon`. Results land in `results/mlx_bench_<Mac>_<date>/`, with settings ending in
 `, MLX` and `, MLX stock` (see [Results as CSV](benchmarks.md#results-as-csv)).
 
 ## MLX Swift
@@ -45,13 +45,13 @@ full Xcode app.
 # Once: the venv as above, then builds mlx_swift/ (a few minutes)
 tools/mlx_bench/setup.sh --swift
 
-~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift --smoke
-~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift
+~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx --runtime swift --smoke
+~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx --runtime swift
 ```
 
 Every measurement runs mlx-lm's `stream_generate` loop in Swift with the same prompts. The one difference
 is that the prompt prefills in `mlx-swift-lm`'s 512-token steps, as a Swift app does, where mlx-lm uses
-2,048. Results land in `mlx_bench_<Mac>_<date>_swift/`, with settings ending in `, MLX Swift` and
+2,048. Results land in `results/mlx_bench_<Mac>_<date>_swift/`, with settings ending in `, MLX Swift` and
 `, MLX Swift stock`.
 
 ### Use the model in your app
@@ -82,7 +82,7 @@ same with or without it.
 # Once: the venv as above, plus mlx-vlm 0.7.8
 tools/mlx_bench/setup.sh --vision
 
-~/whittle-bench/venv-mlx/bin/python tools/vision_bench.py --name whittle_mlx mlx ~/whittle-bench/models/whittle-9b-mlx
+~/.whittle/venv-mlx/bin/python tools/vision_bench.py --name whittle_mlx mlx ~/models/whittle/whittle-9b-mlx
 ```
 
 `tools/vision_bench.py` then times an image on mlx-vlm as it does on `tg_server`, with the same prompts

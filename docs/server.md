@@ -5,9 +5,9 @@
 ## Start it
 
 The quickest way is `make demo`. It starts `tg_server` on
-`~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin` unless a server is already running, then opens
-http://127.0.0.1:8080 in your browser. Set `WHITTLE_MODEL` to use another file and `WHITTLE_PORT` to use
-another port. If `whittle-9b-vision.whittlebin` sits beside the model, `make demo` turns images on (see
+`~/models/whittle/whittle-9b-WTG2_0.whittlebin` unless a server is already running, then opens
+http://127.0.0.1:8080 in your browser. `make demo MODEL=path/to/model.whittlebin` uses another file, and
+`WHITTLE_PORT=8081 make demo` another port. If `whittle-9b-vision.whittlebin` sits beside the model, `make demo` turns images on (see
 [Images](images.md)). It checks first that there is free memory for the model file and about 3 GB more
 for a 96k context. `pkill -x tg_server` stops it.
 
@@ -156,10 +156,11 @@ loops: a restarted think, or a line or passage repeated. [Sampling](sampling.md)
 
 Two scripts check a running `tg_server`. The first needs `pip install openai transformers jinja2`
 (transformers 5 does not install jinja2, which its chat template needs). The second needs Node 22 or
-newer (`brew install node`) and Google Chrome.
+newer (`brew install node`) and Google Chrome or Chromium. It uses `--chrome PATH` if you give it, then
+`CHROME_BIN`, then the macOS app, then `google-chrome` or `chromium` on your PATH.
 
 ```sh
-python3 tests/tg_server_test.py ~/whittle-bench/models/whittle-9b-mlx
+python3 tests/tg_server_test.py ~/models/whittle/whittle-9b-mlx
 node tests/tg_ui_e2e.mjs
 ```
 

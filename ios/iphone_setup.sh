@@ -1,13 +1,13 @@
 #!/bin/bash
-# One-time setup on the Mac a tester's iPhone plugs into, for ios/iphone_bench.py (a few minutes):
+# One-time setup on the Mac an iPhone plugs into, for ios/iphone_bench.py (a few minutes):
 #   - checks for Xcode (the full app, not just the command-line tools) and an Apple developer
 #     account signed in to it (a free personal team works), and finds that team's id
 #   - installs xcodegen with Homebrew
 #   - with --with-llama-cpp, builds whittle-llama.cpp's llama-bench for iOS (Metal), so the phone also runs
 #     the same model as a GGUF on llama.cpp, from the same app
 #
-#   ios/iphone_setup.sh                              # into ~/whittle-bench (shared with tools/device_bench)
-#   ios/iphone_setup.sh --with-llama-cpp             # clones whittle-llama.cpp into ~/whittle-bench
+#   ios/iphone_setup.sh                              # models in $WHITTLE_MODELS (default ~/models/whittle)
+#   ios/iphone_setup.sh --with-llama-cpp             # clones whittle-llama.cpp into $WHITTLE_HOME/src (~/.whittle/src)
 #   ios/iphone_setup.sh --with-llama-cpp=DIR         # or builds the git checkout in DIR (any llama.cpp tree with
 #                                                    # llama-bench, e.g. another fork to bench its own files)
 #
@@ -15,16 +15,17 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
-ROOT=${WHITTLE_BENCH_DIR:-$HOME/whittle-bench}
+. "$REPO/tools/whittle_paths.sh"
+MD=$WHITTLE_MODELS
 LLAMA_REPO=${WHITTLE_LLAMA_REPO:-https://github.com/literal-labs/whittle-llama.cpp.git}
 LLAMA=""
 LLAMA_GIVEN=0
 for arg in "$@"; do case $arg in
-  --with-llama-cpp) LLAMA="$ROOT/whittle-llama.cpp" ;;
+  --with-llama-cpp) LLAMA="$WHITTLE_HOME/src/whittle-llama.cpp" ;;
   --with-llama-cpp=*) LLAMA="${arg#*=}"; LLAMA="${LLAMA/#\~/$HOME}"; LLAMA_GIVEN=1 ;;
   *) echo "unknown argument $arg"; exit 2 ;;
 esac; done
-mkdir -p "$ROOT/models"
+mkdir -p "$MD"
 
 [ "$(uname -m)" = arm64 ] || { echo "needs an Apple-silicon Mac"; exit 1; }
 xcodebuild -version >/dev/null 2>&1 || {
@@ -68,13 +69,13 @@ if [ -n "$LLAMA" ]; then
     cmake --build "$LLAMA/build-ios-metal" -j --target llama-bench-impl; } > "$LOG" 2>&1 ||
     { tail -30 "$LOG"; echo "the iOS build of $LLAMA failed; the whole log is $LOG"; exit 1; }
   ls "$LLAMA/build-ios-metal/tools/llama-bench/libllama-bench-impl.a"
-  ls "$ROOT"/models/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG2_0.gguf, from https://huggingface.co/literal-labs/whittle-9b) in $ROOT/models."
+  ls "$MD"/*.gguf >/dev/null 2>&1 || echo "Put the model as a GGUF (whittle-9b-WTG2_0.gguf, from https://huggingface.co/literal-labs/whittle-9b) in $MD."
 fi
 
 # the WTG2_0 file (whittle-9b.whittlebin in downloads from before the formats were named), not WTG1_0 or vision
-W=$(ls "$ROOT"/models/whittle-9b-WTG2_0.whittlebin 2>/dev/null || ls "$ROOT"/models/whittle-9b.whittlebin 2>/dev/null ||
-    ls "$ROOT"/models/*.whittlebin 2>/dev/null | grep -v -i -e -dense -e wtg1_0 -e vision | head -1 || true)
+W=$(ls "$MD"/whittle-9b-WTG2_0.whittlebin 2>/dev/null || ls "$MD"/whittle-9b.whittlebin 2>/dev/null ||
+    ls "$MD"/*.whittlebin 2>/dev/null | grep -v -i -e -dense -e wtg1_0 -e vision | head -1 || true)
 echo
-[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b-WTG2_0.whittlebin, from https://huggingface.co/literal-labs/whittle-9b) in $ROOT/models."; W="$ROOT/models/whittle-9b-WTG2_0.whittlebin"; }
+[ -n "$W" ] || { echo "Now put the Whittle model (whittle-9b-WTG2_0.whittlebin, from https://huggingface.co/literal-labs/whittle-9b) in $MD."; W="$MD/whittle-9b-WTG2_0.whittlebin"; }
 echo "Next, with the iPhone plugged in by cable, unlocked, and prepared as in the README:"
 echo "  python3 $HERE/iphone_bench.py --model $W"

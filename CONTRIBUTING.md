@@ -39,14 +39,14 @@ The first build fetches and builds libjpeg-turbo and libpng into `build/deps/` w
 
 ## Test
 
-With a model in `~/whittle-bench/models/`, these are the checks to run before sending a change:
+With a model in `~/models/whittle/`, these are the checks to run before sending a change:
 
 ```sh
 # The engine against the reference: about two minutes
-python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --only parity
+python3 tools/device_bench/tg_device_bench.py --model ~/models/whittle/whittle-9b-WTG2_0.whittlebin --only parity
 
 # With tg_server running (make demo): the API and the chat UI
-python3 tests/tg_server_test.py ~/whittle-bench/models/whittle-9b-mlx
+python3 tests/tg_server_test.py ~/models/whittle/whittle-9b-mlx
 node tests/tg_ui_e2e.mjs
 ```
 
