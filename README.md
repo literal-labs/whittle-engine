@@ -75,6 +75,8 @@ make demo
 http://127.0.0.1:8080. It needs free memory for the model file and about 3 GB more. `pkill -x tg_server`
 stops it.
 
+<p align="center"><img src="docs/assets/chat-ui.png" width="800" alt="The chat UI on a Mac: Whittle 9B answers why the sky is blue and sunsets are red, at 74 tokens a second with the first token in under a second, on-device"></p>
+
 The chat UI's tools are on by default, and their lookups leave your Mac. The model can search the web,
 read Wikipedia and web pages, and send what you ask to those sites. The model itself always runs locally.
 The tools button by the message box turns them all off.
