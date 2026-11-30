@@ -1,6 +1,8 @@
 /* tg_cli — generate, time and dump with whittle_engine + whittle_gen from the command line.
  *
  *   tg_cli <model.whittlebin> -p "prompt" [-n 64] [--metal] [--mtp K] [--temp T] [--seed S] [--chat]
+ *          sampling: Qwen3.5-9B's model card (--no-think: its non-thinking settings) unless a flag
+ *          sets it: --temp / --top-p / --top-k build on greedy (--card: on the card), --greedy is greedy
  *          [--lookup M] [--lookup-draft K]   prompt lookup: draft from an M-token match in the context
  *   tg_cli <model.whittlebin> --ids 1,2,3 --dump logits.f32   every position's logits (vocab order)
  *   tg_cli <model.whittlebin> --ids 1,2,3 -n 16 --greedy-ids  greedy continuation printed as ids
@@ -41,7 +43,7 @@ static int parse_ids(const char *s, int32_t *out, int cap) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.whittlebin> [-p prompt | --ids a,b,c] [-n N] [--metal] [--mtp K]\n"
-                        "       [--temp T] [--top-p P] [--top-k K] [--seed S] [--chat] [--no-think]\n"
+                        "       [--temp T] [--top-p P] [--top-k K] [--card | --greedy] [--seed S] [--chat] [--no-think]\n"
                         "       [--dump file.f32] [--greedy-ids] [--threads N] [--ctx N] [--lookup M] [--lookup-draft K]\n"
                         "       [--ignore-eos]\n", argv[0]);
         return 2;
@@ -52,8 +54,13 @@ int main(int argc, char **argv) {
     int draws = 0, reps = 3, n_new = 32, metal = 0, mtp = 0, chat = 0, think = 1, greedy_ids = 0, threads = 0, ctx = 8192;
     int ignore_eos = 0; /* generate all -n tokens past end of sequence, for fixed-length benchmarks */
     whittle_lookup lookup = {.min_match = 0, .max_draft = 6};
+    /* the sampler: the model card's unless a flag sets one; --temp / --top-p / --top-k build on greedy
+     * (as they always have, so a bench's explicit sampler is unchanged) or on the card with --card */
+    int base = 0; /* 0: the card's (thinking or not, by --no-think), 1: greedy, 2: the card's thinking */
+    float o_temp = -1, o_top_p = -1;
+    int o_top_k = -1, seed_set = 0;
+    unsigned long long seed = 0;
     whittle_sampler smp;
-    whittle_sampler_greedy(&smp);
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -64,11 +71,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mtp") && v) { mtp = atoi(v); i++; }
         else if (!strcmp(a, "--lookup") && v) { lookup.min_match = atoi(v); i++; }
         else if (!strcmp(a, "--lookup-draft") && v) { lookup.max_draft = atoi(v); i++; }
-        else if (!strcmp(a, "--temp") && v) { smp.temperature = (float)atof(v); i++; }
-        else if (!strcmp(a, "--top-p") && v) { smp.top_p = (float)atof(v); i++; }
-        else if (!strcmp(a, "--top-k") && v) { smp.top_k = atoi(v); i++; }
-        else if (!strcmp(a, "--seed") && v) { smp.seed = strtoull(v, NULL, 10); i++; }
-        else if (!strcmp(a, "--card")) whittle_sampler_card(&smp);
+        else if (!strcmp(a, "--temp") && v) { o_temp = (float)atof(v); i++; }
+        else if (!strcmp(a, "--top-p") && v) { o_top_p = (float)atof(v); i++; }
+        else if (!strcmp(a, "--top-k") && v) { o_top_k = atoi(v); i++; }
+        else if (!strcmp(a, "--seed") && v) { seed = strtoull(v, NULL, 10); seed_set = 1; i++; }
+        else if (!strcmp(a, "--card")) base = 2;
+        else if (!strcmp(a, "--greedy")) base = 1;
         else if (!strcmp(a, "--chat")) chat = 1;
         else if (!strcmp(a, "--no-think")) think = 0;
         else if (!strcmp(a, "--dump") && v) { dump = v; i++; }
@@ -82,6 +90,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--seed0") && v) { seed0 = strtoull(v, NULL, 10); i++; }
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
+    /* --greedy-ids (a parity check) and an explicit --temp / --top-p / --top-k start from greedy */
+    if (!base && (greedy_ids || o_temp >= 0 || o_top_p >= 0 || o_top_k >= 0)) base = 1;
+    if (base == 1) whittle_sampler_greedy(&smp);
+    else if (base == 2 || think) whittle_sampler_card(&smp);
+    else whittle_sampler_card_no_think(&smp);
+    if (o_temp >= 0) smp.temperature = o_temp;
+    if (o_top_p >= 0) smp.top_p = o_top_p;
+    if (o_top_k >= 0) smp.top_k = o_top_k;
+    if (seed_set) smp.seed = seed;
     smp.ignore_eos = ignore_eos;
     char err[512];
     whittle_engine_options opts;

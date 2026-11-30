@@ -92,8 +92,10 @@ You need a Whittle model file (`.whittlebin`; see [Model files](#model-files)).
 WHITTLE_KV=f16 ./tg_cli model.whittlebin --metal --chat -p "..."   # 16-bit KV cache (8-bit is the default)
 ```
 
-`tg_cli` with no arguments lists its options: sampling (`--temp`, `--top-p`, `--top-k`, `--seed`),
-`--no-think`, `--dump` (every position's logits), `--greedy-ids` and `--time` (the standard
+`tg_cli` thinks and samples with Qwen3.5-9B's model-card settings unless told otherwise (see
+[Sampling](#sampling)). With no arguments it lists its options: `--no-think`, sampling (`--temp`, `--top-p`,
+`--top-k`, which start from greedy, as the benches use them; `--card` to start from the card instead;
+`--greedy`; `--seed`), `--dump` (every position's logits), `--greedy-ids` and `--time` (the standard
 on-device measures: `prompt:P` for time to first token, `decode:D:N` for decode after a D-token
 context).
 
@@ -120,8 +122,10 @@ on 127.0.0.1, and a server opened to the network (`--host`, which requires `--ap
 key on every request, including the one for the page, and a browser opening the page cannot send it. The iPhone app has no chat
 screen (see [iPhone](#iphone)). The page has:
 
-- **Thinking effort** (Auto, Off, Low, Medium, High; Auto thinks only when the question needs it) and
-  **presets** (Balanced, Precise, Creative, Code) that set it with the sampler.
+- **Thinking effort** (Auto, Off, Low, Medium, High, Max; Max, thinking with no budget, is the default, and Auto
+  thinks only when the question needs it) and **presets** that set it with the sampler: Model card (the
+  default; see [Sampling](#sampling)), Assistant (a tuned chat: Auto effort, a cooler answer and the Whittle
+  system prompt), Balanced, Precise, Creative and Code.
 - **Tools**, which the model calls on its own: Wikipedia, web search, read a page (a URL's text),
   calculator, and Python (off by default; it runs in a macOS sandbox with no network, no files outside a
   scratch folder and 10 s of CPU). Answers that used a lookup cite their sources as numbered links.
@@ -144,14 +148,17 @@ only if it asks for them (`builtin_tools`). MTP is on by default, at a draft cou
 (`--mtp-greedy`, `--mtp-sampled` to change it). A non-loopback `--host` requires
 `--api-key`; from another device, use an API client with the key.
 
-An API request gets the page's defaults wherever it doesn't set its own: the server's system prompt
-when it brings none, and a thinking budget picked from the kind of request (`"reasoning_effort":
-"auto"`, which turns thinking off for code, maths, facts and creative writing). That suits chat; to time
-the server beside another, set them, per request (`"system_prompt": ""`, `"reasoning_effort":
-"medium"`) or for the whole server (`--config file.json`). `GET /v1/config` lists every default.
+An API request gets Qwen3.5-9B's model-card behaviour wherever it doesn't set its own: thinking on with
+no budget (`"reasoning_effort": "max"`), the card's sampling (see [Sampling](#sampling)) and no system
+prompt. Every field of `GET /v1/config` is a default a request can override, or the whole server can
+(`--config file.json`, or `--default-thinking off`). Its `presets` are the page's opt-in bundles of those
+fields, applied by the page, not the server; an API client sends a preset's fields itself, e.g.
+Assistant's: `"reasoning_effort": "auto"` (a budget picked from the kind of request, no thinking for code,
+maths, facts and creative writing), its `answer` sampler and its `system_prompt`.
 
 A request sets thinking with `reasoning_effort` (`off`, `low`, `medium`, `high`, `max`, `auto`;
-`none` and `minimal` turn it off, and `xhigh` is `max`, no limit) or with a budget in tokens,
+`none` and `minimal` turn it off, and `xhigh` is `max`, no limit), with
+`"chat_template_kwargs": {"enable_thinking": false}` (off), or with a budget in tokens,
 `thinking_budget` or `thinking_budget_tokens` (the same field under the name other runtimes use; `0`
 turns thinking off). The budget wins over the effort, and a request giving the two budget fields
 different values is refused. Several system messages at the start of a conversation are joined into
@@ -160,19 +167,34 @@ anywhere else is still refused.
 
 ### Sampling
 
-Whittle 9B samples as its parent's model card says, in every runtime. Greedy decoding in thinking mode
-loops: in a runtime whose default is greedy (`mlx-lm`), set these yourself.
+By default every Whittle runtime does what Qwen3.5-9B's model card recommends: it thinks, samples the
+whole reply (thinking and answer) with the card's thinking-mode settings, and adds no system prompt.
+Turned off per request, thinking gives way to the card's non-thinking settings. The evals we report
+sample with the thinking-mode settings.
 
-| Mode | temperature | top_p | top_k | min_p | presence penalty |
-|---|---|---|---|---|---|
-| Thinking: every eval we report, the GGUF's and the MLX folder's defaults | 1.0 | 0.95 | 20 | 0 | 1.5 |
-| Thinking off | 0.7 | 0.8 | 20 | 0 | 1.5 |
-| `tg_server`, its thinking | 1.0 | 0.95 | 20 | 0 | 1.5 |
-| `tg_server`, its answer after thinking | 0.3 | 0.8 | 20 | 0.05 | 0.5 |
+| Mode | temperature | top_p | top_k | min_p | presence penalty | repetition penalty |
+|---|---|---|---|---|---|---|
+| Thinking (the default) | 1.0 | 0.95 | 20 | 0 | 1.5 | 1.0 |
+| Thinking off | 0.7 | 0.8 | 20 | 0 | 1.5 | 1.0 |
 
-`tg_server` samples a reply's thinking and its answer apart, and guards both against loops (a
-restarted think, a line or a passage repeated). A presence penalty cannot be stored in a GGUF, so
-llama.cpp users pass it themselves (`--presence-penalty 1.5`).
+| Runtime | Default | Thinking off |
+|---|---|---|
+| `tg_server` (API and page) | thinking, no budget; `thinking`, `answer` = the card's thinking settings | `"reasoning_effort": "off"` or `"chat_template_kwargs": {"enable_thinking": false}`: `non_thinking` |
+| `tg_cli` | thinking, the card's thinking settings | `--no-think`: the card's non-thinking settings |
+| GGUF (llama.cpp) | its metadata: temperature, top-p, top-k | `--chat-template-kwargs '{"enable_thinking":false}'` and the row above |
+| MLX folder | `generation_config.json`: temperature, top-p, top-k; mlx-lm still samples greedily unless given them | `enable_thinking=False` in the chat template |
+| MLX Swift | `WhittleMLX.cardParameters()` | `cardParameters(thinking: false)` |
+
+A presence penalty cannot be stored in a GGUF or a `generation_config.json`, so llama.cpp, mlx-lm and
+mlx-swift-lm users pass it themselves (`--presence-penalty 1.5`; `WhittleMLX.cardParameters` includes it).
+Greedy decoding in thinking mode loops. Benchmarks set their own sampler and thinking mode (most run
+thinking off and greedy) and do not follow these defaults.
+
+`tg_server` samples a reply's thinking and its answer apart (a request may give each its own, as
+`thinking` and `answer`; the top-level fields set both), and guards both against loops (a restarted
+think, a line or a passage repeated). The page's presets are opt-in on top of the card: Assistant is a
+tuned chat (Auto effort; answer 0.3, 0.8, top-k 20, min-p 0.05, presence 0.5; the Whittle
+system prompt), and Balanced (Auto effort), Precise, Creative and Code set an effort and a sampler.
 
 To check the server and the UI against a running `tg_server`. They need, beyond the build:
 `pip install openai transformers jinja2` (transformers 5 no longer brings in jinja2, which its chat
@@ -185,7 +207,8 @@ node tests/tg_ui_e2e.mjs                                               # the pag
 ```
 
 The first checks the chat template against Hugging Face's (it needs only the tokenizer and template
-files from the MLX folder) and every endpoint through the `openai` client. The second sends prompts
+files from the MLX folder), the model-card defaults (`GET /v1/config` and what a request without settings
+runs with), and every endpoint through the `openai` client. The second sends prompts
 through the page as a user would and checks what it shows: no leaked markup, tool calls and citations
 linked to their sources, maths, code, tables and lists rendered, no horizontal scroll at phone width.
 It saves screenshots of each reply to `tests/ui_runs/`.
@@ -470,7 +493,8 @@ prefills in `mlx-swift-lm`'s 512-token steps, as a Swift app does (mlx-lm uses 2
 
 To use the model in an app, add `mlx_swift/Sources/WhittleMLX/WhittleQwen35.swift` (or the folder's copy) to a
 target that depends on `mlx-swift-lm`'s `MLXLLM`, call `await WhittleMLX.register()` once, and load the folder
-with `LLMModelFactory.shared.loadContainer(from:using:)`. On the M5 and A19 Pro, mlx-swift 0.33.0 fails to build
+with `LLMModelFactory.shared.loadContainer(from:using:)`; generate with `WhittleMLX.cardParameters()` (the model
+card's sampling, presence penalty included). On the M5 and A19 Pro, mlx-swift 0.33.0 fails to build
 one attention kernel at run time (fixed in MLX by ml-explore/mlx#4903): the Whittle model works around it, and
 other Qwen3.5 models load fine but crash on a prefill step of 1,024 tokens or more, so keep
 `mlx-swift-lm`'s default of 512 for them.

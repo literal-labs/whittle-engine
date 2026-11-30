@@ -763,39 +763,52 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
 /* ------------------------------------------------------------- server -- */
 
 /* The single source of defaults: GET /v1/config serves it (the UI builds its settings from it) and
- * every key is also a request field that overrides it. Sampling: the top-level fields apply to the
- * whole reply; "thinking" and "answer" hold each phase's own, the presence penalty's seen-set
- * starting over at </think>. Thinking: reasoning_effort names a budget in "efforts" (thinking_budget
- * sets one directly; 0 is no thinking, -1 no limit). When thinking reaches its budget, or the loop
+ * every key is also a request field that overrides it. The defaults are Qwen3.5-9B's model card:
+ * thinking on with no budget, the card's thinking-mode sampler (temperature 1.0, top_p 0.95, top_k 20,
+ * min_p 0, presence_penalty 1.5) for the thinking and the answer alike, and no system prompt (nor
+ * no_tools_system's note; tools_system comes only with built-in tools a request turns on).
+ * Sampling: the top-level fields apply to the whole reply; "thinking" and "answer" hold each phase's
+ * own, the presence penalty's seen-set starting over at </think>. A reply without thinking starts its
+ * answer from "non_thinking" (the card's non-thinking sampler: 0.7, 0.8, 20, 0, 1.5), with the
+ * request's top-level fields and "answer" on top. Thinking: reasoning_effort names a budget in
+ * "efforts" (thinking_budget sets one directly; 0 is no thinking, -1 no limit); "auto" picks one per
+ * request from auto_efforts. "presets" are the UI's opt-in bundles of these fields; the server applies
+ * none of them itself. When thinking reaches its budget, or the loop
  * detector sees loop_restarts restarts ("Wait", "Actually", ...) within loop_window tokens or one
  * line loop_line_repeats times, early_stop_text closes it (Qwen's own words for this) and the answer
  * follows (early_stop_text_tools when built-in tools are on: Qwen's words would steer it away from
  * calling one). max_tokens caps the whole reply, thinking included, as OpenAI's does; thinking is closed
  * early enough to leave the answer room, so a reply never ends mid-thought. */
 static const char *DEFAULTS_JSON =
-    "{\"reasoning_effort\":\"auto\",\"auto_efforts\":{\"code\":\"off\",\"math\":\"off\",\"format\":\"low\",\"multiturn\":\"low\","
+    "{\"reasoning_effort\":\"max\",\"auto_efforts\":{\"code\":\"off\",\"math\":\"off\",\"format\":\"low\",\"multiturn\":\"low\","
     "\"creative\":\"off\",\"fact\":\"off\",\"ambiguous\":\"off\",\"default\":\"low\"},\"efforts\":{\"off\":0,\"low\":256,\"medium\":2048,\"high\":8192,\"max\":-1},"
     "\"thinking\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
-    "\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.05,\"presence_penalty\":0.5,\"repetition_penalty\":1.0},"
+    "\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
+    "\"non_thinking\":{\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},"
     "\"penalty_protect\":true,\"loop_restarts\":8,\"loop_window\":512,\"loop_line_repeats\":3,\"answer_repeat_window\":64,"
     "\"early_stop_text\":\"\\n\\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\\n</think>\\n\\n\","
     "\"early_stop_text_tools\":\"\\n\\nConsidering the limited time by the user, I have to act now: I will call a tool if I still need facts, otherwise I will answer directly.\\n</think>\\n\\n\","
     "\"max_tokens\":4096,"
     "\"builtin_tools\":[],\"tool_rounds\":4,\"search_provider\":\"tavily\",\"search_results\":5,\"search_daily_max\":150,\"tool_cache_s\":1800,\"fetch_chars\":6000,"
-    "\"no_tools_system\":\"Web search is off for this chat. If asked to search, browse or look something up online, start with: "
-    "\\\"Web search is off; turn it on with the Tools button.\\\" Then answer from memory if you can, noting that it may be out of date.\","
+    "\"no_tools_system\":\"\","
     "\"python_followup\":\"(Now give your final answer: show the code you ran in a ```python block, then what it printed.)\","
     "\"tools_system\":\"Use the tools for facts you are not sure of, anything recent, and all arithmetic; creative, coding and "
     "opinion requests need none. When you used a tool, base your answer on what it returned and cite it inline as [1], [2] "
     "after the sentence it supports; with no tool results, use no citations. The page lists the sources itself, so do not "
     "write a list of them. If the results do not answer the question, say so. Never invent sources or URLs. With the python "
     "tool, run code you write to check it before you answer, and still show the code itself.\","
-    "\"system_prompt\":\"You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\\n\\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \\\"tell me about\\\" or \\\"explain\\\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\\n\\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\\n\\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\\n\\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\\n\\n(Reference, for questions about dates or recent events only: today is {date}.)\","
+    "\"system_prompt\":\"\","
     "\"presets\":{"
+    "\"card\":{\"label\":\"Model card\",\"reasoning_effort\":\"max\"},"
+    "\"assistant\":{\"label\":\"Assistant\",\"reasoning_effort\":\"auto\","
+    "\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.05,\"presence_penalty\":0.5,\"repetition_penalty\":1.0},"
+    "\"system_prompt\":\"You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\\n\\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \\\"tell me about\\\" or \\\"explain\\\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\\n\\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\\n\\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\\n\\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\\n\\n(Reference, for questions about dates or recent events only: today is {date}.)\","
+    "\"no_tools_system\":\"Web search is off for this chat. If asked to search, browse or look something up online, start with: "
+    "\\\"Web search is off; turn it on with the Tools button.\\\" Then answer from memory if you can, noting that it may be out of date.\"},"
     "\"balanced\":{\"label\":\"Balanced\",\"reasoning_effort\":\"auto\"},"
-    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"medium\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8}},"
-    "\"creative\":{\"label\":\"Creative\",\"reasoning_effort\":\"off\",\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"presence_penalty\":0.5}},"
-    "\"code\":{\"label\":\"Code\",\"reasoning_effort\":\"medium\",\"thinking\":{\"temperature\":0.6,\"presence_penalty\":0.0},\"answer\":{\"temperature\":0.6,\"top_p\":0.95,\"presence_penalty\":0.0}}}}";
+    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"medium\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"min_p\":0.05,\"presence_penalty\":0.5}},"
+    "\"creative\":{\"label\":\"Creative\",\"reasoning_effort\":\"off\",\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.5}},"
+    "\"code\":{\"label\":\"Code\",\"reasoning_effort\":\"medium\",\"thinking\":{\"temperature\":0.6,\"presence_penalty\":0.0},\"answer\":{\"temperature\":0.6,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.0}}}}";
 
 typedef struct {
     whittle_engine *m;
@@ -1990,6 +2003,8 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     }
     if (has_tbt) d = d2;
     if (has_tb || has_tbt) { budget = (int)d; thinking = budget != 0; }
+    /* reported in timings: the effort that set the budget ("thinking_budget" when one was given) */
+    const char *eff_name = has_tb || has_tbt ? "thinking_budget" : effort ? effort : thinking ? "on" : "off";
     if (tg_json_get(req, "thinking_budget_tokens") && !has_tbt) {
         send_error(fd, 400, "thinking_budget_tokens must be a number", "invalid_request_error");
         return;
@@ -2196,7 +2211,8 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     }
     tg_json_free(tools);
     tg_json_free(msgs_pre);
-    /* samplers: the card's, then the defaults' phase, then the request's top level, then its phase */
+    /* samplers: the card's, then the defaults' phase (a chat reply without thinking: non_thinking, the
+     * request's own or the default), then the request's top level, then its phase */
     gen_plan pl;
     whittle_sampler base;
     whittle_sampler_card(&base);
@@ -2206,6 +2222,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     pl.think = pl.answer = base;
     sampler_apply(&pl.think, tg_json_get(sv->defaults, "thinking"));
     sampler_apply(&pl.answer, tg_json_get(sv->defaults, chat ? "answer" : "thinking"));
+    if (chat && !thinking) sampler_apply(&pl.answer, opt(sv, req, "non_thinking"));
     sampler_apply(&pl.think, req);
     sampler_apply(&pl.answer, req);
     sampler_apply(&pl.think, tg_json_get(req, "thinking"));
@@ -2516,11 +2533,19 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         return;
     }
     /* what the debug view shows: prefix reuse, how thinking ended, tool time, guards */
-    char dbg[320];
-    snprintf(dbg, sizeof dbg, ",\"prefix_hit\":%d,\"prefix_load_ms\":%.1f,\"think_close\":\"%s\",\"tool_ms\":%.0f,\"tool_rounds\":%d,"
+    char dbg[768];
+    int dn = snprintf(dbg, sizeof dbg, ",\"prefix_hit\":%d,\"prefix_load_ms\":%.1f,\"think_close\":\"%s\",\"tool_ms\":%.0f,\"tool_rounds\":%d,"
                               "\"answer_looped\":%d,\"pre_tools\":%d,\"trimmed_messages\":%d,\"auto_kind\":\"%s\",\"auto_effort\":\"%s\",\"stray_think\":%d", pc_hit, t_load * 1e3, g.think_close ? g.think_close : "off",
              tool_ms, rounds, g.answer_looped, pre_calls, trimmed, auto_kind ? auto_kind : "",
              auto_effort ? auto_effort : "", g.stray_think);
+    /* what the request ran with: the effort that set the budget, the budget, and each phase's sampler */
+    dn += snprintf(dbg + dn, sizeof dbg - (size_t)dn, ",\"effort\":\"%s\",\"thinking_budget\":%d", chat ? eff_name : "off", thinking ? pl.budget : 0);
+    const whittle_sampler *ph[2] = {&pl.think, &pl.answer};
+    for (int k = thinking ? 0 : 1; k < 2; k++) /* without thinking, only the answer's */
+        dn += snprintf(dbg + dn, sizeof dbg - (size_t)dn,
+                       ",\"sampler_%s\":{\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"presence_penalty\":%g,\"repetition_penalty\":%g}",
+                       k ? "answer" : "thinking", ph[k]->temperature, ph[k]->top_p, ph[k]->top_k, ph[k]->min_p, ph[k]->presence_penalty,
+                       ph[k]->repetition_penalty);
     const int completion_tokens = stats.n_generated;
     const int reasoning_tokens = g.n_think_total;
     const char *finish = (g.finished_eos || g.stopped_by_stop || g.answer_looped || g.stray_think) ? "stop" : "length";

@@ -913,4 +913,15 @@ public enum WhittleMLX {
             return Qwen35Model(try decoder.decode(Qwen35Configuration.self, from: data))
         }
     }
+
+    /// Qwen3.5-9B's model-card sampling, the default in every Whittle runtime: thinking mode
+    /// temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 1.5; `thinking: false`
+    /// gives the card's non-thinking settings (0.7, 0.8, 20, 0, 1.5). The folder's
+    /// generation_config.json gives mlx-swift-lm the first three (`ModelContainer`'s
+    /// `defaultGenerateParameters`) but cannot carry the presence penalty.
+    public static func cardParameters(thinking: Bool = true, maxTokens: Int? = nil) -> GenerateParameters {
+        GenerateParameters(
+            maxTokens: maxTokens, temperature: thinking ? 1.0 : 0.7, topP: thinking ? 0.95 : 0.8,
+            topK: 20, minP: 0, presencePenalty: 1.5)
+    }
 }

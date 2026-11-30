@@ -424,13 +424,24 @@ def free_port():
         return s.getsockname()[1]
 
 
-def request(url, prompt, think, samp, power):
+# The served protocol beyond SAMPLERS' fields, so it does not follow tg_server's defaults (until 30 Nov, what
+# they gave these requests): per phase, thinking min_p 0 / presence 1.5, answer min_p 0.05 / presence 0.5; and
+# with thinking on, the 256-token "low" budget
+SERVED_PHASES = dict(thinking={"min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+                     answer={"min_p": 0.05, "presence_penalty": 0.5, "repetition_penalty": 1.0})
+
+
+def request(url, prompt, think, samp, power, whittle=False):
     # tg_server's demo behaviour off
     body = dict(model="m", messages=[{"role": "user", "content": prompt}], max_tokens=N_SERVED, stream=True,
                 ignore_eos=True, seed=7, stream_options={"include_usage": True},
                 chat_template_kwargs={"enable_thinking": think}, **samp,
                 builtin_tools=[], no_tools_system="", system_prompt="", loop_restarts=0, loop_line_repeats=0,
                 answer_repeat_window=0, penalty_protect=0)
+    if whittle:
+        body.update(SERVED_PHASES)
+        if think:
+            body["reasoning_effort"] = "low"
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     t0 = time.time()
@@ -537,11 +548,11 @@ def served(arms, out, power, budget):
             continue
         with Server(cmd, out, name) as s:
             url = s.url
-            request(url, PROMPTS[0][1], True, SAMPLERS[0][1], None)  # warm-up
+            request(url, PROMPTS[0][1], True, SAMPLERS[0][1], None, fam == "whittle")  # warm-up
             runs = []
             for pname, prompt, think in PROMPTS:
                 for sname, samp in SAMPLERS:
-                    r = request(url, prompt, think, samp, power)
+                    r = request(url, prompt, think, samp, power, fam == "whittle")
                     r.update(prompt=pname, sampler=sname)
                     runs.append(r)
                     pw = f", {r['all_w']:.2f} W, {r['mwh_per_tok'] * 3.6:.3f} J/tok" if "all_w" in r else ""

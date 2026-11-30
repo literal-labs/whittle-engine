@@ -270,6 +270,7 @@ math{font-size:1.07em}
 .check.dim{opacity:.5}
 .pane .seg{font-size:13px}.pane .seg button{font-size:13px;padding:5px 12px}
 .grid{display:grid;grid-template-columns:1fr 92px 92px 28px;gap:6px 8px;align-items:center;font-size:13px;margin-bottom:16px}
+.grid.g3{grid-template-columns:1fr 72px 72px 72px 28px}
 .grid .h{font-size:11.5px;color:var(--faint-text);text-transform:uppercase;letter-spacing:.05em}
 .grid .inp{padding:5px 8px;text-align:right}
 .grid label{display:flex;align-items:center;gap:6px}
@@ -739,18 +740,23 @@ function parseSources(trace) {
 
 /* ---------- configuration: server defaults, the preset, then the user's own changes ---------- */
 const FALLBACK = {
-  reasoning_effort: "low", efforts: { off: 0, low: 256, medium: 2048, high: 8192, max: -1 },
+  reasoning_effort: "max", efforts: { off: 0, low: 256, medium: 2048, high: 8192, max: -1 },
   thinking: { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0 },
-  answer: { temperature: 0.3, top_p: 0.8, top_k: 20, min_p: 0.05, presence_penalty: 0.5, repetition_penalty: 1.0 },
+  answer: { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0 },
+  non_thinking: { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0 },
   penalty_protect: true, loop_restarts: 8, loop_window: 512, loop_line_repeats: 3, answer_repeat_window: 64,
   early_stop_text: "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n",
   early_stop_text_tools: "\n\nConsidering the limited time by the user, I have to act now: I will call a tool if I still need facts, otherwise I will answer directly.\n</think>\n\n",
   max_tokens: 4096, builtin_tools: [], tool_rounds: 4, search_provider: "tavily", search_results: 5, fetch_chars: 6000,
   tools_system: "Use the tools for facts you are not sure of, anything recent, and all arithmetic; creative, coding and opinion requests need none. When you used a tool, base your answer on what it returned and cite it inline as [1], [2] after the sentence it supports; with no tool results, use no citations. The page lists the sources itself, so do not write a list of them. If the results do not answer the question, say so. Never invent sources or URLs. With the python tool, run code you write to check it before you answer, and still show the code itself.",
-  system_prompt: "You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\n\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \"tell me about\" or \"explain\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\n\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\n\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\n\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\n\n(Reference, for questions about dates or recent events only: today is {date}.)",
-  presets: { balanced: { label: "Balanced", reasoning_effort: "low" }, precise: { label: "Precise", reasoning_effort: "medium", answer: { temperature: 0.3, top_p: 0.8 } },
-    creative: { label: "Creative", reasoning_effort: "off", answer: { temperature: 1.0, top_p: 0.95, presence_penalty: 0.5 } },
-    code: { label: "Code", reasoning_effort: "medium", thinking: { temperature: 0.6, presence_penalty: 0.0 }, answer: { temperature: 0.6, top_p: 0.95, presence_penalty: 0.0 } } },
+  system_prompt: "", no_tools_system: "",
+  presets: { card: { label: "Model card", reasoning_effort: "max" },
+    assistant: { label: "Assistant", reasoning_effort: "auto", answer: { temperature: 0.3, top_p: 0.8, top_k: 20, min_p: 0.05, presence_penalty: 0.5, repetition_penalty: 1.0 },
+      system_prompt: "You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\n\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \"tell me about\" or \"explain\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\n\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\n\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\n\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\n\n(Reference, for questions about dates or recent events only: today is {date}.)",
+      no_tools_system: "Web search is off for this chat. If asked to search, browse or look something up online, start with: \"Web search is off; turn it on with the Tools button.\" Then answer from memory if you can, noting that it may be out of date." },
+    balanced: { label: "Balanced", reasoning_effort: "auto" }, precise: { label: "Precise", reasoning_effort: "medium", answer: { temperature: 0.3, top_p: 0.8, min_p: 0.05, presence_penalty: 0.5 } },
+    creative: { label: "Creative", reasoning_effort: "off", answer: { temperature: 1.0, top_p: 0.95, min_p: 0.05, presence_penalty: 0.5 } },
+    code: { label: "Code", reasoning_effort: "medium", thinking: { temperature: 0.6, presence_penalty: 0.0 }, answer: { temperature: 0.6, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 } } },
   model: "whittle", ctx: 0, mtp: null,
   tools_available: { wikipedia: true, fetch_url: true, calculator: true, web_search: { tavily: "keyless", brave: false, exa: false, searxng: false } },
 };
@@ -758,21 +764,25 @@ const TOOLS = { wikipedia: ["Wikipedia", "Encyclopaedia lookups"], web_search: [
 /* tools that reach the internet (python and the calculator run on this machine) */
 const WEB_TOOLS = new Set(["wikipedia", "web_search", "fetch_url"]);
 const PROVIDERS = ["tavily", "brave", "exa", "searxng"];
-const EFFORTS = [["off", "Off"], ["low", "Low"], ["medium", "Med"], ["high", "High"]];
+const EFFORTS = [["off", "Off"], ["low", "Low"], ["medium", "Med"], ["high", "High"], ["max", "Max"]];
 const SAMPLER = [["temperature", "Temperature", 0.05], ["top_p", "Top-p", 0.05], ["top_k", "Top-k", 1], ["min_p", "Min-p", 0.01], ["presence_penalty", "Presence penalty", 0.1], ["repetition_penalty", "Repetition penalty", 0.05]];
-/* sent only when they differ from the server's defaults */
-const SEND_KEYS = ["thinking", "answer", "penalty_protect", "loop_restarts", "loop_window", "loop_line_repeats", "answer_repeat_window", "early_stop_text", "early_stop_text_tools", "max_tokens", "tool_rounds", "search_provider", "search_results", "fetch_chars", "tools_system"];
+/* sent only when they differ from the server's defaults (a sampler whole: see requestFields) */
+const SAMPLER_KEYS = ["thinking", "answer", "non_thinking"];
+const SEND_KEYS = ["thinking", "answer", "non_thinking", "penalty_protect", "loop_restarts", "loop_window", "loop_line_repeats", "answer_repeat_window", "early_stop_text", "early_stop_text_tools", "max_tokens", "tool_rounds", "search_provider", "search_results", "fetch_chars", "tools_system", "no_tools_system"];
 const UI_DEFAULTS = { theme: "system", font: 15, metrics: true, maths: true, thinkOpen: false };
 let cfg = FALLBACK;
 const S = Object.assign({ user: {}, ui: {}, effort: null, toolsOn: true, tools: { wikipedia: true, web_search: true, fetch_url: true, calculator: true, python: false },
-  preset: "balanced", system: null, prompts: {}, promptSel: "" }, store.get("state", {}));
-if (S.v !== 2) { S.toolsOn = true; S.tools = Object.assign({ python: false }, S.tools); S.v = 2; } /* tools default on (8 Nov): settings saved under the old default start on once */
+  preset: "card", system: null, prompts: {}, promptSel: "", v: 3 }, store.get("state", {}));
+if (!(S.v >= 2)) { S.toolsOn = true; S.tools = Object.assign({ python: false }, S.tools); S.v = 2; } /* tools default on (8 Nov): settings saved under the old default start on once */
+/* the model card became the default (30 Nov): settings still on the old default preset move to it once */
+if (S.v === 2) { if (S.preset === "balanced") { S.preset = "card"; if (S.effort === "auto") S.effort = null; } S.v = 3; }
 S.ui = Object.assign({}, UI_DEFAULTS, S.ui);
 const saveState = () => store.set("state", S);
-/* "auto": the server picks off or low per request; the default when /v1/config advertises auto_efforts */
+/* "auto": the server picks off or low per request, offered when /v1/config advertises auto_efforts; the
+ * default is the server's reasoning_effort (the model card's: max, thinking with no limit) */
 const effortList = () => (cfg.auto_efforts ? [["auto", "Auto"], ...EFFORTS] : EFFORTS);
-const curEffort = () => { const e = S.effort || (cfg.auto_efforts ? "auto" : cfg.reasoning_effort) || "low"; return e === "auto" && !cfg.auto_efforts ? cfg.reasoning_effort || "low" : e; };
-const effortTitle = (v) => (v === "auto" ? "Auto: the server chooses no thinking or a short think for each request" : `Thinking budget: ${(effective().efforts || {})[v] ?? "?"} tokens`);
+const curEffort = () => { const e = S.effort || cfg.reasoning_effort || "max"; return e === "auto" && !cfg.auto_efforts ? "max" : e; };
+const effortTitle = (v) => { const b = (effective().efforts || {})[v]; return v === "auto" ? "Auto: the server chooses no thinking or a short think for each request" : b === -1 ? "Thinking with no budget limit (the model card's default)" : `Thinking budget: ${b ?? "?"} tokens`; };
 
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 function merge(a, b) { const o = Object.assign({}, a); for (const k in b) o[k] = isObj(a[k]) && isObj(b[k]) ? merge(a[k], b[k]) : b[k]; return o; }
@@ -787,7 +797,9 @@ function presetPart() { const p = Object.assign({}, (cfg.presets || {})[S.preset
 const baseCfg = () => merge(cfg, presetPart());
 const effective = () => merge(baseCfg(), S.user);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const systemText = () => (S.system == null ? cfg.system_prompt || "" : S.system);
+/* the system prompt: the user's own, else the preset's (Assistant brings one), else the server's (none by default) */
+const defaultSystem = () => baseCfg().system_prompt || "";
+const systemText = () => (S.system == null ? defaultSystem() : S.system);
 function toolAvailable(t) {
   const ta = cfg.tools_available;
   if (!ta) return true;
@@ -804,7 +816,10 @@ const activeTools = () => {
 function requestFields() {
   const e = effective(), b = { reasoning_effort: curEffort(), builtin_tools: activeTools() };
   for (const k of SEND_KEYS) {
-    if (isObj(e[k])) {
+    /* a sampler goes whole once any of it differs: the server starts a reply without thinking from
+     * non_thinking, so a field left out would not mean the default the UI shows */
+    if (SAMPLER_KEYS.includes(k)) { if (isObj(e[k]) && !same(e[k], cfg[k])) b[k] = e[k]; }
+    else if (isObj(e[k])) {
       const d = {};
       for (const s in e[k]) if (!same(e[k][s], (cfg[k] || {})[s])) d[s] = e[k][s];
       if (Object.keys(d).length) b[k] = d;
@@ -1263,7 +1278,8 @@ async function generate() {
   const chat = current;
   const msgs = [];
   const sys = systemText().trim();
-  if (S.system != null && sys && sys !== (cfg.system_prompt || "").trim()) msgs.push({ role: "system", content: sys });
+  /* the server adds its own system prompt when a chat has none: send this one if it differs */
+  if (sys && sys !== (cfg.system_prompt || "").trim()) msgs.push({ role: "system", content: sys });
   const shown = msgs.slice(); /* the debug view's copy: images by key, not their bytes */
   for (const m of chat.messages) {
     if (m.role === "assistant" && !m.content && !m.tool_calls) continue; /* failed or stopped before answering */
@@ -1273,6 +1289,7 @@ async function generate() {
     shown.push(m.role === "user" && m.images && m.images.length ? Object.assign({}, o, { content: await apiContent(m, true) }) : o);
   }
   const fields = requestFields();
+  if (!sys && (cfg.system_prompt || "").trim()) fields.system_prompt = ""; /* cleared here: none from the server either */
   const reply = { role: "assistant", content: "", reasoning: "", trace: [], streaming: true, effort: curEffort(), phase: "wait", thinkMs: 0, thinkChunks: 0,
     request: Object.assign({ messages: msgs.length }, fields), sent: shown };
   chat.messages.push(reply);
@@ -1518,14 +1535,14 @@ function rowReset(paths, label) {
   return b;
 }
 function samplingGrid() {
-  const g = h("div", "grid", `<span class="h">Parameter</span><span class="h" style="text-align:right">Thinking</span><span class="h" style="text-align:right">Answer</span><span></span>`);
+  const g = h("div", "grid g3", `<span class="h">Parameter</span><span class="h" style="text-align:right">Thinking</span><span class="h" style="text-align:right">Answer</span><span class="h" style="text-align:right" title="The whole reply when thinking is off">No think</span><span></span>`);
   for (const [k, l, step] of SAMPLER) {
     g.appendChild(h("span", "", esc(l)));
-    for (const ph of ["thinking", "answer"]) {
+    for (const ph of SAMPLER_KEYS) {
       const lab = h("label"); lab.dataset.lab = ph + "." + k; lab.className = modified(ph + "." + k) ? "mod" : "";
       lab.appendChild(input(ph + "." + k, "num", { step, label: `${l}, ${ph}` })); g.appendChild(lab);
     }
-    g.appendChild(rowReset(["thinking." + k, "answer." + k], l));
+    g.appendChild(rowReset(SAMPLER_KEYS.map((ph) => ph + "." + k), l));
   }
   return g;
 }
@@ -1538,7 +1555,7 @@ function resetPaths(paths) {
 }
 /* Advanced: collapsed sections of the generation knobs */
 const SECTIONS = {
-  sampling: ["Sampling", "How each token is drawn. Thinking and the answer are sampled separately; the presence penalty starts over at the end of thinking.", ["thinking", "answer", "penalty_protect", "seed", "ignore_eos"], () => [
+  sampling: ["Sampling", "How each token is drawn: Qwen3.5-9B’s model-card settings unless a preset or you change them. Thinking and the answer are sampled separately; the presence penalty starts over at the end of thinking. With thinking off, the reply uses the No think column (the card’s non-thinking settings), and a preset’s Answer values on top.", ["thinking", "answer", "non_thinking", "penalty_protect", "seed", "ignore_eos"], () => [
     samplingGrid(),
     field("penalty_protect", "Protect punctuation and digits", "Penalties skip tokens without a letter or digit.", "bool"),
     field("seed", "Seed", "Blank: a fresh random seed each time.", "num", { placeholder: "random" }),
@@ -1579,10 +1596,10 @@ const SECTIONS = {
       field("tools_system", "Tool instructions", "Added to the system prompt when tools are on.", "area", { rows: 5 })];
   }],
 };
-const PRESET_USE = { balanced: "Everyday questions", precise: "Facts, careful reasoning", creative: "Writing and ideas", code: "Programming" };
+const PRESET_USE = { card: "Qwen3.5-9B’s own settings", assistant: "Tuned chat with the Whittle prompt", balanced: "Everyday questions", precise: "Facts, careful reasoning", creative: "Writing and ideas", code: "Programming" };
 function presetDesc(k, p) {
   const e = p.reasoning_effort || cfg.reasoning_effort, t = ((p.answer || {}).temperature ?? (cfg.answer || {}).temperature);
-  return [PRESET_USE[k], e === "off" ? "no thinking" : e + " thinking", t != null ? "temp " + t : ""].filter(Boolean).join(" · ");
+  return [PRESET_USE[k], e === "off" ? "no thinking" : e === "max" ? "full thinking" : e + " thinking", t != null ? "temp " + t : ""].filter(Boolean).join(" · ");
 }
 function generalPane() {
   const out = [h("h3", "", "Preset")];
@@ -1593,7 +1610,7 @@ function generalPane() {
     b.onclick = () => setPreset(k);
     cards.appendChild(b);
   }
-  out.push(cards, h("div", "help", "Sets the thinking effort and sampling; anything you change under Advanced applies on top."));
+  out.push(cards, h("div", "help", "Model card is the default: thinking on, Qwen3.5-9B’s recommended sampling, no system prompt. A preset sets the thinking effort and sampling (Assistant also a system prompt); anything you change under Advanced applies on top."));
   out.push(h("h3", "", "Appearance"),
     field("ui.theme", "Theme", "", "seg", { options: [["system", "System"], ["light", "Light"], ["dark", "Dark"]] }),
     field("ui.font", "Font size", "", "seg", { numeric: true, options: [[13, "Small"], [15, "Default"], [17, "Large"], [19, "Larger"]] }),
@@ -1623,7 +1640,7 @@ function generalPane() {
 }
 function advancedPane() {
   const out = [];
-  if (S.preset !== "balanced" && cfg.presets && cfg.presets[S.preset])
+  if (S.preset !== "card" && cfg.presets && cfg.presets[S.preset])
     out.push(h("div", "note", `The <b>${esc(cfg.presets[S.preset].label || S.preset)}</b> preset is active: its values are the defaults here, and your changes apply on top.`));
   for (const [k, [title, help, paths, build]] of Object.entries(SECTIONS)) {
     const n = paths.filter(modified).length;
@@ -1658,7 +1675,7 @@ function serverPane() {
 }
 function resetAll() {
   for (const k of Object.keys(S)) delete S[k];
-  Object.assign(S, { user: {}, ui: { ...UI_DEFAULTS }, effort: cfg.reasoning_effort, toolsOn: true, v: 2, tools: { wikipedia: true, web_search: true, fetch_url: true, calculator: true, python: false }, preset: "balanced", system: null, prompts: {}, promptSel: "" });
+  Object.assign(S, { user: {}, ui: { ...UI_DEFAULTS }, effort: null, toolsOn: true, tools: { wikipedia: true, web_search: true, fetch_url: true, calculator: true, python: false }, preset: "card", system: null, prompts: {}, promptSel: "", v: 3 });
   saveState(); applyUI(); syncComposer();
 }
 function dataPane() {
@@ -1705,10 +1722,10 @@ function promptPane() {
   const names = Object.keys(S.prompts), out = [];
   const sf = h("div", "field"), sl = sf.appendChild(h("label", "", "Saved prompts")), sel = sf.appendChild(h("select"));
   sl.htmlFor = sel.id = "f-promptSel";
-  sel.innerHTML = `<option value="">Default (from server)</option>` + names.map((n) => `<option${n === S.promptSel ? " selected" : ""}>${esc(n)}</option>`).join("");
+  sel.innerHTML = `<option value="">Default (the preset’s, else none)</option>` + names.map((n) => `<option${n === S.promptSel ? " selected" : ""}>${esc(n)}</option>`).join("");
   sel.onchange = () => { S.promptSel = sel.value; S.system = sel.value ? S.prompts[sel.value] : null; saveState(); renderPane(); };
   out.push(sf);
-  const f = h("div", "field"), lab = f.appendChild(h("label", "", `<span class="${S.system != null && S.system !== cfg.system_prompt ? "mod" : ""}">System prompt</span><span class="def">default from the server</span>`));
+  const f = h("div", "field"), lab = f.appendChild(h("label", "", `<span class="${S.system != null && S.system !== defaultSystem() ? "mod" : ""}">System prompt</span><span class="def">default: the preset’s, else none</span>`));
   const ta = h("textarea"); ta.rows = 10; ta.value = systemText(); lab.htmlFor = ta.id = "f-system"; f.appendChild(ta);
   f.appendChild(h("div", "help", "<code>{date}</code> is filled in by the server. Sent only when it differs from the server’s default."));
   ta.oninput = () => { S.system = ta.value; if (S.promptSel) S.prompts[S.promptSel] = ta.value; saveState(); };
