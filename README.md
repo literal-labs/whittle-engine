@@ -118,7 +118,7 @@ are checked against it.
 - [whittle-web](https://github.com/literal-labs/whittle-web) runs the model in a Chrome tab with WebGPU.
   There is nothing to install.
 - [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) is a fork of llama.cpp that adds
-  Whittle's ternary weight type, for `llama-cli`, `llama-server` and `llama-bench` on CPU and Metal.
+  Whittle 9B's ternary weight type, for `llama-cli`, `llama-server` and `llama-bench` on CPU and Metal.
 - The model also runs on stock `mlx-lm`, MLX Swift and `mlx-vlm` from an MLX folder. See [docs/mlx.md](docs/mlx.md).
 
 The [website docs](https://www.literal-labs.ai/docs/whittle/) compare the three and have a quick start for each.

@@ -36,7 +36,7 @@ them with their checksums.
 
 ## The two ternary formats
 
-Whittle's ternary weights come in two formats:
+Whittle 9B's ternary weights come in two formats:
 
 - WTG2_0 stores each weight as one bit in a P mask and one bit in an N mask, so 2 bits a weight. This is
   the main format, and the one the GGUF uses.
