@@ -1347,7 +1347,7 @@ def main(families=("whittle",), prog=None):
     print(text)
     bench_csv.write(out, a.by, model_id=a.model_id)
     log(f"wrote {path}, {out / 'summary.md'} and {out / 'csv'} (every number as a CSV row, the Mac's spec in "
-        f"device.csv); send the whole {out} directory back")
+        f"device.csv); everything is in {out}")
 
 
 def mtp_default(bin_dir, model):
