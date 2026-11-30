@@ -157,17 +157,18 @@ def median_or_none(xs):
     return statistics.median(xs) if xs else None
 
 
-def energy(r, base_w):
-    """CPU + GPU (+ ANE) joules over the request. macmon stamps each sample at the end of its 200 ms interval, so a
-    request shorter than that (an image prefill on a fast GPU takes about 140 ms) can hold no sample: then the
+def energy(r, idle):
+    """CPU + GPU (+ ANE) joules over the request, gross and net of the idle baseline, and the same with DRAM added
+    (macmon's ram_power + gpu_ram_power, which it reports apart). macmon stamps each sample at the end of its 200 ms
+    interval, so a request shorter than that (an image prefill on a fast GPU takes about 140 ms) can hold no sample: then the
     first sample after it, whose interval covers the request, stands for it."""
-    w = [x[1] for x in power.window(r["t0"], r["t1"])]
-    if not w:
-        w = [x[1] for x in power.window(r["t1"], r["t1"] + 0.25)][:1]
-    if not w:
-        return None, None
+    smp = power.window(r["t0"], r["t1"]) or power.window(r["t1"], r["t1"] + 0.25)[:1]
+    if not smp:
+        return None, None, None, None
     s = r["t1"] - r["t0"]
-    return statistics.mean(w) * s, (statistics.mean(w) - base_w) * s
+    w, ram = statistics.mean(x[1] for x in smp), statistics.mean(x[6] for x in smp)  # chip; DRAM, which macmon reports apart
+    base_w, idle_ram = idle["w"], idle.get("ram_w") or 0.0
+    return w * s, (w - base_w) * s, (w + ram) * s, (w + ram - base_w - idle_ram) * s
 
 
 try:
@@ -186,7 +187,7 @@ try:
         bs.cool(); ask(image(sz, next(seed)), 1)
         runs = [ask(image(sz, next(seed)), 1) for _ in range(REPS)]
         for x in runs:
-            x["gross_j"], x["net_j"] = energy(x, base["w"])
+            x["gross_j"], x["net_j"], x["gross_j_with_dram"], x["net_j_with_dram"] = energy(x, base)
         enc = [x["encode_ms"] for x in runs if x["encode_ms"] is not None]
         res["by_size"][sz] = {
             "runs": runs, "prompt_n": [x["prompt_n"] for x in runs],
@@ -195,7 +196,9 @@ try:
             "image_cost_ms": statistics.median(x["wall_ms"] for x in runs) - res["text_only"]["median_wall_ms"],
             "median_encode_ms": statistics.median(enc) if enc else None,
             "median_gross_j": median_or_none(x["gross_j"] for x in runs),
-            "median_net_j": median_or_none(x["net_j"] for x in runs)}
+            "median_net_j": median_or_none(x["net_j"] for x in runs),
+            "median_gross_j_with_dram": median_or_none(x["gross_j_with_dram"] for x in runs),
+            "median_net_j_with_dram": median_or_none(x["net_j_with_dram"] for x in runs)}
         b = res["by_size"][sz]
         print(name, sz, "ttft", round(b["median_ttft_ms"], 1), "ms, image cost", round(b["image_cost_ms"], 1),
               "ms, encode", b["median_encode_ms"], "prompt_n", b["prompt_n"][0], "J", None if b["median_gross_j"] is None else round(b["median_gross_j"], 2),
