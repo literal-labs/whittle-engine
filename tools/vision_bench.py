@@ -159,7 +159,7 @@ def median_or_none(xs):
 
 def energy(r, idle):
     """CPU + GPU (+ ANE) joules over the request, gross and net of the idle baseline, and the same with DRAM added
-    (macmon's ram_power + gpu_ram_power, which it reports apart). macmon stamps each sample at the end of its 200 ms
+    (macmon's ram_power, which it reports apart). macmon stamps each sample at the end of its 200 ms
     interval, so a request shorter than that (an image prefill on a fast GPU takes about 140 ms) can hold no sample: then the
     first sample after it, whose interval covers the request, stands for it."""
     smp = power.window(r["t0"], r["t1"]) or power.window(r["t1"], r["t1"] + 0.25)[:1]
@@ -212,6 +212,6 @@ try:
 finally:
     if mode == "server":
         srv.terminate(); srv.wait()
-    power.close()
     (O / f"{name}.json").write_text(json.dumps(res, indent=1, default=str))
+    bs.close_power(power)
 print("VISION_DONE", name)

@@ -149,6 +149,54 @@ def model_gb(res, folder):
 # ------------------------------------------------------------------ Mac (tg_device_bench.py)
 
 
+def chip_text(m):
+    """What a Mac result's all_w is. The tools have summed macmon's cpu_power + gpu_power + ane_power since they
+    began recording its version (machine.macmon); before that, all_w was macmon's all_power, which is CPU + GPU +
+    ANE on macmon 0.8 and the whole SoC, DRAM included, on 0.12."""
+    v = (m or {}).get("macmon")
+    if v:
+        return f"CPU + GPU + ANE (macmon {v} cpu_power + gpu_power + ane_power)"
+    return "macmon all_power, version not recorded (CPU + GPU + ANE on macmon 0.8; the whole SoC on macmon 0.12)"
+
+
+def dram_text(m):
+    """DRAM as the run summed it: ram_power alone since the tools record machine.dram_fields; before, ram_power +
+    gpu_ram_power (the latter GPU SRAM per macmon 0.12's docs, and 0 W on M5 chips)."""
+    f = (m or {}).get("dram_fields")
+    return f"DRAM ({f})" if f else "DRAM (ram_power + gpu_ram_power; the latter is GPU SRAM per macmon 0.12, 0 W on M5)"
+
+
+def pw_lines(runs):
+    """Every pmset power line a results folder's runs recorded, at their start and end."""
+    return [x for r in runs for x in (r.get("power"), r.get("power_after"))]
+
+
+def charging_seen(powers):
+    """Whether any pmset power line ("AC Power; 100%; charged; Automatic") says the battery was charging."""
+    return any(re.search(r"; (charging|finishing charge)(;|$)", p or "") for p in powers)
+
+
+def wider_ok(x, powers):
+    """A system or DC-in figure counts only with the battery not charging. Results that check it per window
+    (battery_check, on the record or its reps) leave an invalid figure out themselves; for older ones, every
+    pmset line of the runs must say it was not charging."""
+    checked = "battery_check" in x or any("battery_check" in r for r in x.get("reps") or [])
+    return checked or not charging_seen(powers)
+
+
+def wider_text(m, basis, x=None):
+    """The source text of a wider basis, by the run's macmon version, without claiming wall power."""
+    v = (m or {}).get("macmon") or "0.12"
+    b = ((x or {}).get("display") or (m or {}).get("display") or {}).get("brightness")
+    disp = f"display on at {b:.0%} brightness" if b is not None else "display on, brightness not recorded"
+    return {"dram_dcs": f"CPU + GPU + ANE + {dram_text(m)} + DCS (macmon {v} dcs_power: the memory controller and "
+                        f"fabric)",
+            "system": f"macmon {v} sys_power: the Mac's own system power sensor, {disp}, battery not charging; "
+                      f"measured inside the Mac, so not wall power (the power adapter's losses are left out)",
+            "dc_in": f"macmon {v} dc_in_power: the DC power the Mac draws from its power adapter, battery not "
+                     f"charging, {disp}; not wall (AC) power: the adapter's own conversion losses are left out"}[basis]
+
+
 def mac_rows(res, by, folder, model_id=MODEL_ID):
     m, eng, at = res["machine"], res["engine"], res["date"]
     dev = m["device"]
@@ -213,7 +261,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
             if en and en["idle_w"] <= IDLE_MAX_W:
                 rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                        "sampler": "", "engine": engine, "basis": "", "value": en["mwh_per_tok_total"] * 3.6,
-                                       "source": src + f", macmon CPU + GPU + ANE {en['all_w']:.2f} W (DRAM, "
+                                       "source": src + f", {chip_text(m)} {en['all_w']:.2f} W (DRAM, "
                                                        f"which macmon reports apart, not included"
                                                        + (f": {en['ram_w']:.2f} W more" if en.get("ram_w") is not None else "")
                                                        + f"; not wall power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
@@ -222,19 +270,20 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                     rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + ", with DRAM",
                                            "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
                                            "value": en["mwh_per_tok_with_dram"] * 3.6,
-                                           "source": src + f", macmon CPU + GPU + ANE {en['all_w']:.2f} W plus DRAM "
-                                                           f"(ram_power + gpu_ram_power) {en['ram_w']:.2f} W; not wall "
+                                           "source": src + f", {chip_text(m)} {en['all_w']:.2f} W plus "
+                                                           f"{dram_text(m)} {en['ram_w']:.2f} W; not wall "
                                                            f"power; no idle subtracted, idle {en['idle_w']:.2f} W) over "
                                                            f"{en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
-                for sfx, key, what in ((", with DRAM and DCS", "mwh_per_tok_with_dram_dcs",
-                                        "CPU + GPU + ANE + DRAM + DCS (the memory controller and fabric)"),
-                                       (", system power", "mwh_per_tok_system", "macmon sys_power, the whole Mac")):
-                    if en.get(key) is not None:  # macmon 0.12
-                        rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + sfx,
-                                               "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
-                                               "value": en[key] * 3.6,
-                                               "source": src + f", macmon 0.12 {what}; not wall power; no idle "
-                                                               f"subtracted, over {en['tps']:.1f} tok/s"})
+                for sfx, key, basis in ((", with DRAM and DCS", "mwh_per_tok_with_dram_dcs", "dram_dcs"),
+                                        (", system power", "mwh_per_tok_system", "system"),
+                                        (", power adapter DC input", "mwh_per_tok_dc_in", "dc_in")):
+                    if en.get(key) is None or (basis != "dram_dcs" and not wider_ok(en, pw_lines(runs))):
+                        continue
+                    rows["energy"].append({**base(), "setting": "New chat, 1,024-token decode" + suf + sfx,
+                                           "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
+                                           "value": en[key] * 3.6,
+                                           "source": src + f", {wider_text(m, basis, en)}; no idle subtracted, "
+                                                           f"over {en['tps']:.1f} tok/s"})
             if name == "whittle" and not busy:
                 gb = model_gb(res, folder)
                 peak = x.get("peak_bytes") or {}
@@ -271,7 +320,7 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
         if "mwh_per_tok" in a:
             rows["energy"].append({**base(), "setting": setting, "decoding": dec, "sampler": "", "engine": engine,
                                    "basis": "", "value": a["mwh_per_tok"] * 3.6,
-                                   "source": src + f"; macmon CPU + GPU + ANE {a['all_w']:.2f} W over each reply's decode"})
+                                   "source": src + f"; {chip_text(m)} {a['all_w']:.2f} W over each reply's decode"})
     set_name = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": "coding-agent"}
     for name, a in (res.get("workloads") or {}).items():
         if a.get("busy") or a.get("skipped") or not clean_for(a.get("when")):
@@ -302,16 +351,11 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                f"prompt and {a['tokens']} generated tokens (end of sequence ignored, greedy), the model warm; energy over "
                f"the whole request from macmon, median of {len(a['reps'])} requests at {a['tps']:.1f} tok/s; {name}" + par)
         for basis, key, net, what in (("CPU and GPU only", "j_cpu_gpu", "j_cpu_gpu_net", "macmon cpu_power + gpu_power"),
-                                      ("with DRAM", "j_dram", "j_dram_net",
-                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power"),
-                                      ("with DRAM and DCS", "j_dram_dcs", "j_dram_dcs_net",
-                                       "macmon cpu_power + gpu_power + ane_power + ram_power + gpu_ram_power + dcs_power "
-                                       "(the memory controller and fabric; macmon 0.12)"),
-                                      ("system power", "j_system", "j_system_net",
-                                       "macmon sys_power, the whole Mac (macmon 0.12)"),
-                                      ("power supply input", "j_wall", "j_wall_net",
-                                       "macmon dc_in_power, the power supply's input (macmon 0.12)")):
-            if key not in a:
+                                      ("with DRAM", "j_dram", "j_dram_net", f"CPU + GPU + ANE + {dram_text(m)}"),
+                                      ("with DRAM and DCS", "j_dram_dcs", "j_dram_dcs_net", wider_text(m, "dram_dcs")),
+                                      ("system power", "j_system", "j_system_net", wider_text(m, "system")),
+                                      ("power adapter DC input", "j_dc_in", "j_dc_in_net", wider_text(m, "dc_in"))):
+            if key not in a or (key in ("j_system", "j_dc_in") and not wider_ok(a, pw_lines(runs))):
                 continue
             rows["energy"].append({**base(), "setting": f"{setting}, {basis}", "decoding": dec,
                                    "sampler": "greedy", "engine": a["engine"], "basis": "",
@@ -608,25 +652,26 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
         if en and not en["busy"]:
             rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf, "decoding": "plain",
                                    "sampler": "", "basis": "", "value": en["j_per_tok"],
-                                   "source": f"{src}: 1-token prompt, 1,024-token decode, macmon CPU + GPU + ANE "
+                                   "source": f"{src}: 1-token prompt, 1,024-token decode, {chip_text(m)} "
                                              f"{en['all_w']:.2f} W (without DRAM; not wall power; no idle "
                                              f"subtracted, idle {en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, "
                                              f"GPU {en['gpu_mhz']:.0f} MHz"})
             if en.get("j_per_tok_with_dram") is not None:  # the headline basis: memory traffic is where weights cost
                 rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf + ", with DRAM",
                                        "decoding": "plain", "sampler": "", "basis": "", "value": en["j_per_tok_with_dram"],
-                                       "source": f"{src}: 1-token prompt, 1,024-token decode, macmon CPU + GPU + ANE "
-                                                 f"{en['all_w']:.2f} W plus DRAM (ram_power + gpu_ram_power) "
+                                       "source": f"{src}: 1-token prompt, 1,024-token decode, {chip_text(m)} "
+                                                 f"{en['all_w']:.2f} W plus {dram_text(m)} "
                                                  f"{en['ram_w']:.2f} W (not wall power; no idle subtracted, idle "
                                                  f"{en['idle_w']:.2f} W) over {en['tps']:.1f} tok/s, GPU {en['gpu_mhz']:.0f} MHz"})
-            for sfx, key, what in ((", with DRAM and DCS", "j_per_tok_with_dram_dcs",
-                                    "CPU + GPU + ANE + DRAM + DCS (the memory controller and fabric)"),
-                                   (", system power", "j_per_tok_system", "macmon sys_power, the whole Mac")):
-                if en.get(key) is not None:  # macmon 0.12
-                    rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf + sfx,
-                                           "decoding": "plain", "sampler": "", "basis": "", "value": en[key],
-                                           "source": f"{src}: 1-token prompt, 1,024-token decode, macmon 0.12 {what}; "
-                                                     f"not wall power; no idle subtracted, over {en['tps']:.1f} tok/s"})
+            for sfx, key, basis in ((", with DRAM and DCS", "j_per_tok_with_dram_dcs", "dram_dcs"),
+                                    (", system power", "j_per_tok_system", "system"),
+                                    (", power adapter DC input", "j_per_tok_dc_in", "dc_in")):
+                if en.get(key) is None or (basis != "dram_dcs" and not wider_ok(en, pw_lines(runs))):
+                    continue
+                rows["energy"].append({**base, "setting": "New chat, 1,024-token decode" + suf + sfx,
+                                       "decoding": "plain", "sampler": "", "basis": "", "value": en[key],
+                                       "source": f"{src}: 1-token prompt, 1,024-token decode, {wider_text(m, basis, en)}; "
+                                                 f"no idle subtracted, over {en['tps']:.1f} tok/s"})
         mem = [("New chat", b["tg128"], "1-token prompt, 128-token decode")] if "tg128" in b else []
         if (b.get("depth") or {}).get(4096) or (b.get("depth") or {}).get("4096"):
             mem.append(("4k", (b["depth"].get(4096) or b["depth"].get("4096")), "4,096-token prompt, 128-token decode"))
@@ -659,18 +704,27 @@ def mlx_rows(res, by, folder, model_id=MODEL_ID):
 # ------------------------------------------------------------------ write
 
 
+def load(path):
+    """A results file, with the adapter-input keys of the first wider-basis runs ("wall") under their name now."""
+    def fix(o):
+        if isinstance(o, dict):
+            return {k.replace("_wall", "_dc_in") if k.startswith(("j_", "mwh_")) else k: fix(v) for k, v in o.items()}
+        return [fix(v) for v in o] if isinstance(o, list) else o
+    return fix(json.loads(path.read_text()))
+
+
 def write(folder, by=None, model_id=MODEL_ID, gguf_model_id=None):
     """The CSVs of the results in folder, into folder/csv. Returns that path, or None for a run that gives no rows."""
     folder = Path(folder)
     by = by if by is not None else default_by()
     if (folder / "device_bench.json").exists():
-        res = json.loads((folder / "device_bench.json").read_text())
+        res = load(folder / "device_bench.json")
         rows, clean = mac_rows(res, by, folder, model_id)
     elif (folder / "ios_bench.json").exists():
         res = json.loads((folder / "ios_bench.json").read_text())
         rows, clean = ios_rows(res, by, folder, model_id, gguf_model_id)
     elif (folder / "mlx_bench.json").exists():
-        res = json.loads((folder / "mlx_bench.json").read_text())
+        res = load(folder / "mlx_bench.json")
         rows, clean = mlx_rows(res, by, folder, res.get("model_id") or model_id)
     else:
         sys.exit(f"{folder}: no device_bench.json, ios_bench.json or mlx_bench.json")

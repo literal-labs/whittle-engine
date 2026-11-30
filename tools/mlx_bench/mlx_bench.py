@@ -37,7 +37,6 @@ import datetime
 import json
 import os
 import platform
-import shutil
 import statistics
 import subprocess
 import sys
@@ -242,17 +241,12 @@ def bench(model, arm, power, full, smoke, b):
         w = power.window(r["t_end"] - 1024 / r["tg_tps"], r["t_end"])
         if w:
             watts = statistics.mean(s[1] for s in w)
-            ram = statistics.mean(s[6] for s in w)  # macmon's DRAM (ram_power + gpu_ram_power), apart from the chip
-            ex = bs.extra_w(w)  # macmon 0.12: DCS, the whole Mac, the power supply's input, the SoC
-            wider = {}
-            if ex["dcs_w"] is not None:
-                wider["j_per_tok_with_dram_dcs"] = (watts + ram + ex["dcs_w"]) / r["tg_tps"]
-            if ex["sys_w"] is not None:
-                wider["j_per_tok_system"] = ex["sys_w"] / r["tg_tps"]
-                if base.get("idle_sys_w") is not None:
-                    wider["j_per_tok_system_net"] = (ex["sys_w"] - base["idle_sys_w"]) / r["tg_tps"]
-            if ex["dc_in_w"] is not None:
-                wider["j_per_tok_wall"] = ex["dc_in_w"] / r["tg_tps"]
+            ram = statistics.mean(s[6] for s in w)  # macmon's DRAM (ram_power), apart from the chip
+            ex = bs.extra_w(w)  # DCS, system, DC in, SoC, display, GPU SRAM (see bs.Power)
+            # with DRAM and DCS, system and DC in (the last two only with the battery not charging): J/token
+            idle_x = {k[len("idle_"):]: v for k, v in base.items() if k.startswith("idle_")}
+            wider = {k.replace("j_", "j_per_tok_", 1) if k.startswith("j_") else k: v for k, v in
+                     bs.wider_bases(w, r["tg_tps"], {**idle_x, "with_dram_w": base.get("with_dram_w")}).items()}
             b["energy"] = {"tps": r["tg_tps"], "all_w": watts, "idle_w": base["w"], "j_per_tok": watts / r["tg_tps"],
                            "ram_w": ram, "j_per_tok_with_dram": (watts + ram) / r["tg_tps"], **ex, **wider,
                            "gpu_mhz": statistics.mean(s[4] for s in w), "busy": base["w"] > dbm.IDLE_MAX_W}
@@ -417,7 +411,7 @@ def main():
         sys.exit("Low Power Mode is on (pmset -g: lowpowermode 1), which caps the GPU's clock: turn it off in "
                  "System Settings > Battery > Low Power Mode (Never), or sudo pmset -a lowpowermode 0, "
                  "then run this again (or --allow-low-power)")
-    if "bench" in only and not shutil.which("macmon"):
+    if "bench" in only and not bs.have_macmon():
         if not (a.smoke or a.no_energy):  # energy is part of every measuring run, as in the device bench
             sys.exit("macmon not found: brew install macmon (it reads the chip's energy; --no-energy measures without it)")
         log("macmon not found (brew install macmon): no energy, and no cool-down between measurements")
@@ -466,7 +460,7 @@ def main():
             res["skipped"] = f"doesn't fit: the GPU may use {m['gpu_budget_gb']:.1f} GB"
             log(res["skipped"])
         else:
-            power = bs.Power() if shutil.which("macmon") else None
+            power = bs.Power() if bs.have_macmon() else None
             res["bench"] = {}
             try:
                 for arm in a.arms.split(","):
@@ -481,8 +475,8 @@ def main():
                 res.setdefault("stopped", {})["run"] = "interrupted (Ctrl-C)"
                 log("interrupted: writing what was measured")
             finally:
-                if power:
-                    power.close()
+                save()
+                bs.close_power(power)
     res["runs"][0]["power_after"] = bs.power_source()
     save()
     d = bench_csv.write(out, a.by, model_id=a.model_id)
