@@ -1,4 +1,4 @@
-// Copyright (c) Literal Labs. Apache-2.0.
+// Copyright (c) Literal Labs. Literal Labs Non-Production Licence (version 1.0); see LICENSE.md.
 // Parts are adapted from mlx-swift-lm's Qwen3.5 model (Copyright (c) 2024 ml-explore, MIT licence).
 //
 // MLX Swift model for Whittle's ternary-grouped Qwen3.5 (whittle-9b-mlx): the Swift counterpart of

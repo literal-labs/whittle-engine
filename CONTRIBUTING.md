@@ -65,5 +65,5 @@ if you can, since they take different prefill paths. Say in the pull request whi
    [docs/benchmarks.md](docs/benchmarks.md).
 4. Update the README or the guide in `docs/` that your change affects.
 
-By contributing, you agree that your contribution is licensed under the Apache License 2.0, as the rest of
-the code is.
+By contributing, you agree that your contribution is distributed under this repository's licence,
+the [Literal Labs Non-Production Licence (version 1.0)](LICENSE.md), as the rest of the code is.
