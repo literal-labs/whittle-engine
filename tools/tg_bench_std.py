@@ -151,8 +151,10 @@ def _tps(arm, D, N):
 # ------------------------------------------------------------------ energy
 
 
-# the macmon binary: $MACMON (a pinned copy, e.g. the one tools/mac_energy/setup.sh fetches) or macmon on PATH
-MACMON = os.environ.get("MACMON") or shutil.which("macmon") or "macmon"
+# the macmon binary: $MACMON, else the pinned copy tools/mac_energy/setup.sh fetches, else macmon on PATH
+PINNED_MACMON = os.path.join(os.environ.get("WB") or os.path.expanduser("~/whittle-bench"), "bin", "macmon")
+MACMON = (os.environ.get("MACMON") or (PINNED_MACMON if os.access(PINNED_MACMON, os.X_OK) else None)
+          or shutil.which("macmon") or "macmon")
 
 
 def have_macmon():
