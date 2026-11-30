@@ -1,11 +1,12 @@
 #!/bin/sh
 # Set up this Mac for tools/mlx_bench/mlx_bench.py: a virtual environment with the pinned mlx and mlx-lm,
 # and macmon (power and GPU temperature, from Homebrew). Safe to run again.
-#   tools/mlx_bench/setup.sh [--swift] [--vision] [VENV]      (default ~/whittle-bench/venv-mlx)
+#   tools/mlx_bench/setup.sh [--swift] [--vision] [VENV]      (default $WHITTLE_HOME/venv-mlx, ~/.whittle/venv-mlx)
 # --swift also builds MLX Swift's bench binary (mlx_swift/, for mlx_bench.py --runtime swift): needs Xcode.
 # --vision also installs mlx-vlm, for images on an MLX folder with its vision tower (tools/vision_bench.py ... mlx).
 set -e
 cd "$(dirname "$0")/../.."
+. tools/whittle_paths.sh
 SWIFT=""; VISION=""
 while :; do
   case "$1" in
@@ -14,7 +15,7 @@ while :; do
     *) break ;;
   esac
 done
-VENV="${1:-$HOME/whittle-bench/venv-mlx}"
+VENV="${1:-$WHITTLE_HOME/venv-mlx}"
 
 [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || { echo "needs an Apple-silicon Mac"; exit 1; }
 # mlx-lm 0.32 needs python 3.11 or newer; the Xcode command-line tools' python3 is older
@@ -24,7 +25,7 @@ for p in python3.14 python3.13 python3.12 python3.11 $(ls /opt/homebrew/bin/pyth
 done
 [ -n "$PY" ] || { echo "needs python 3.11 or newer: brew install python@3.12, then run this again"; exit 1; }
 # macmon: the pinned copy tools/mac_energy/setup.sh fetches, else Homebrew's
-if [ -x "${WB:-$HOME/whittle-bench}/bin/macmon" ]; then :
+if [ -x "$WHITTLE_HOME/bin/macmon" ]; then :
 elif command -v brew >/dev/null; then command -v macmon >/dev/null || brew install macmon
 else echo "no Homebrew: the bench runs without energy and cool-down (https://brew.sh, then brew install macmon)"; fi
 
@@ -32,7 +33,7 @@ else echo "no Homebrew: the bench runs without energy and cool-down (https://bre
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q -r tools/mlx_bench/requirements.txt
 [ -n "$VISION" ] && "$VENV/bin/pip" install -q -r tools/mlx_bench/requirements-vision.txt
-mkdir -p "$HOME/whittle-bench/models"
+mkdir -p "$WHITTLE_MODELS"
 if [ -n "$SWIFT" ]; then
   xcodebuild -version >/dev/null 2>&1 || { echo "--swift needs Xcode (the App Store's, not only the command-line tools): install it, open it once, then run this again"; exit 1; }
   echo "building mlx_swift/ (MLX Swift and its Metal kernels: a few minutes; log in mlx_swift/build.log) ..."
@@ -42,10 +43,12 @@ if [ -n "$SWIFT" ]; then
   echo "built mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"
 fi
 echo
-echo "Ready. Put the whittle-9b-mlx folder (from https://huggingface.co/literal-labs/whittle-9b)"
-echo "in ~/whittle-bench/models/ and check it (cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS), then:"
-echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke    # minutes"
-echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx            # on mains, 5-10 min on an M5"
-[ -n "$SWIFT" ] && echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift   # MLX Swift"
-[ -n "$VISION" ] && echo "  $VENV/bin/python tools/vision_bench.py --name whittle_mlx mlx ~/whittle-bench/models/whittle-9b-mlx   # images, mlx-vlm"
+echo "Ready. Download the whittle-9b-mlx folder into $WHITTLE_MODELS and check it:"
+echo "  hf download literal-labs/whittle-9b --include 'whittle-9b-mlx/*' --local-dir $WHITTLE_MODELS"
+echo "  (cd $WHITTLE_MODELS/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS)"
+echo "then:"
+echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model $WHITTLE_MODELS/whittle-9b-mlx --smoke    # minutes"
+echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model $WHITTLE_MODELS/whittle-9b-mlx            # on mains, 5-10 min on an M5"
+[ -n "$SWIFT" ] && echo "  $VENV/bin/python tools/mlx_bench/mlx_bench.py --model $WHITTLE_MODELS/whittle-9b-mlx --runtime swift   # MLX Swift"
+[ -n "$VISION" ] && echo "  $VENV/bin/python tools/vision_bench.py --name whittle_mlx mlx $WHITTLE_MODELS/whittle-9b-mlx   # images, mlx-vlm"
 true

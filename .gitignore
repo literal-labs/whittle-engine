@@ -31,3 +31,6 @@ tests/ui_runs/
 mlx_swift/.build/
 mlx_swift/.swiftpm/
 mlx_swift/build.log
+
+# results of the benches (results/<bench>_<device>_<date>/)
+results/

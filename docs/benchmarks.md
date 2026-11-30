@@ -5,8 +5,9 @@ or iPhone. Every run first checks that your device produces the same output as t
 parity check), then measures. Energy comes from `macmon` on a Mac (the chip's power) and from
 Instruments on an iPhone (the whole phone's).
 
-Each run writes a results folder. `summary.md` in it is the readable report, and `csv/` holds every number
-(see [Results as CSV](#results-as-csv)).
+Each run writes a results folder under `results/` in this repository, for example
+`results/device_bench_<Mac>_<date>/`; `--out` puts it elsewhere. `summary.md` in it is the readable report,
+and `csv/` holds every number (see [Results as CSV](#results-as-csv)).
 
 This page covers the Mac. For an iPhone, see [iPhone](iphone.md); for MLX, see [MLX](mlx.md).
 
@@ -14,7 +15,7 @@ This page covers the Mac. For an iPhone, see [iPhone](iphone.md); for MLX, see [
 
 1. Update and rebuild: `git pull`, then `tools/device_bench/setup.sh`. The script installs `macmon` and
    rebuilds `tg_cli` and `tg_server`.
-2. Put `whittle-9b-WTG2_0.whittlebin` in `~/whittle-bench/models/` and check it (see
+2. Put `whittle-9b-WTG2_0.whittlebin` in `~/models/whittle/` and check it (see
    [Model files](model-files.md)).
 3. Plug the Mac in, close other apps, and leave it alone while it measures.
 4. Choose the energy mode (see [Energy mode](#energy-mode)). Run once in Automatic and, if your Mac
@@ -26,8 +27,8 @@ M1 to M4 Macs take a different prefill path from the M5, so results from them ar
 
 | Step | Command | How long |
 |---|---|---|
-| 1. Check | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --only parity` | 2 minutes; battery is fine |
-| 2. Measure | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --lookup 8` | 25 to 35 minutes on an M5 with a fan (longer with the WTG1_0 file beside the model); 1 to 1.5 hours on an M1 to M4 Pro or Max; 5 to 6 hours on a MacBook Air, which waits to cool |
+| 1. Check | `python3 tools/device_bench/tg_device_bench.py --model ~/models/whittle/whittle-9b-WTG2_0.whittlebin --only parity` | 2 minutes; battery is fine |
+| 2. Measure | `python3 tools/device_bench/tg_device_bench.py --model ~/models/whittle/whittle-9b-WTG2_0.whittlebin --lookup 8` | 25 to 35 minutes on an M5 with a fan (longer with the WTG1_0 file beside the model); 1 to 1.5 hours on an M1 to M4 Pro or Max; 5 to 6 hours on a MacBook Air, which waits to cool |
 | 3. More (16 GB of memory or more) | step 2 again with `--full` | about twice step 2 |
 
 Step 1 should print `parity: PASS`. It only checks the engine and gives no numbers. It runs with the 8-bit
@@ -122,10 +123,12 @@ measurement whose run was on mains.
 
 `tools/mac_energy/` measures Whittle's energy beside other open models of the same size on your Mac:
 Ternary Bonsai 2 (GGUF on PrismML's llama.cpp, and MLX), and Qwen3.5-9B as 4-bit and bf16 MLX and as GGUF.
-`setup.sh` puts everything under `~/whittle-bench`, installs nothing system-wide, and fetches the
-reference models from Hugging Face at pinned revisions (about 85 GB; `--no-models` skips them). It checks
-every file against `tools/mac_energy/models.sha256`, including the Whittle files you put in
-`~/whittle-bench/models/`.
+`setup.sh` installs nothing system-wide. It puts its tools, Python environment and sources under
+`~/.whittle`, and fetches the reference models from Hugging Face at pinned revisions into
+`~/models/whittle/` (about 85 GB; `--no-models` skips them). It checks every file against
+`tools/mac_energy/models.sha256`, including the Whittle files you put there. The suite writes its results
+to `~/.whittle/results/`. [Where files go](settings.md#where-files-go) explains how to change these
+folders.
 
 ```sh
 tools/mac_energy/setup.sh

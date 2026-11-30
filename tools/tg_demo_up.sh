@@ -1,19 +1,21 @@
 #!/bin/sh
 # make demo: the chat UI in the browser, starting tg_server first if it is not already up.
-#   make demo                                                (the model in ~/whittle-bench/models)
-#   WHITTLE_MODEL=path/to/model.whittlebin WHITTLE_PORT=8080 make demo
+#   make demo                                   (the model in $WHITTLE_MODELS, default ~/models/whittle)
+#   make demo MODEL=path/to/model.whittlebin    (WHITTLE_MODEL=... works too)
+#   WHITTLE_PORT=8081 make demo
 set -e
 cd "$(dirname "$0")/.."
-M=$HOME/whittle-bench/models
+. tools/whittle_paths.sh
+M=$WHITTLE_MODELS
 # the WTG2_0 file; whittle-9b.whittlebin is its name in downloads from before the formats were named
 [ -f "$M/whittle-9b-WTG2_0.whittlebin" ] || [ ! -f "$M/whittle-9b.whittlebin" ] || D=$M/whittle-9b.whittlebin
-MODEL=${WHITTLE_MODEL:-${D:-$M/whittle-9b-WTG2_0.whittlebin}}
+MODEL=${MODEL:-${WHITTLE_MODEL:-${D:-$M/whittle-9b-WTG2_0.whittlebin}}}
 PORT=${WHITTLE_PORT:-8080}
 URL="http://127.0.0.1:$PORT"
 if curl -s -m 2 "$URL/health" >/dev/null 2>&1; then
   echo "tg_server already running on $URL"
 else
-  [ -f "$MODEL" ] || { echo "model not found: $MODEL (see Model files in the README, or set WHITTLE_MODEL)"; exit 1; }
+  [ -f "$MODEL" ] || { echo "model not found: $MODEL (see docs/model-files.md, or make demo MODEL=path/to/model.whittlebin)"; exit 1; }
   # one model at a time: two would compete for the GPU and memory
   if pgrep -x tg_server >/dev/null || pgrep -x tg_cli >/dev/null; then
     echo "another tg_server or tg_cli is running; stop it first"; exit 1

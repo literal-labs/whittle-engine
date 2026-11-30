@@ -14,5 +14,17 @@ The engine reads these environment variables when it loads a model.
 | `WHITTLE_DELTANET_SNAP_CAP=N` | The rollback depth of a session made with `whittle_session_new` (default 32) |
 | `WHITTLE_VISION_PRECISION=f32` | Use the float32 image encoder (see [Images](images.md#encoder-precision)) |
 
-`make demo` also reads `WHITTLE_MODEL` (the model file) and `WHITTLE_PORT` (the server's port). The MLX
-bench reads `WHITTLE_MLX_STOCK=1` (see [MLX](mlx.md)).
+`make demo` also reads `MODEL` (the model file) and `WHITTLE_PORT` (the server's port). The MLX bench
+reads `WHITTLE_MLX_STOCK=1` (see [MLX](mlx.md)).
+
+## Where files go
+
+The tools keep files in two folders, and each has an environment variable to move it:
+
+| Variable | Default | What goes there |
+|---|---|---|
+| `WHITTLE_MODELS` | `~/models/whittle` | Model files. The tools look here when you do not give a model path |
+| `WHITTLE_HOME` | `~/.whittle` | Work files: the MLX Python environment (`venv-mlx/`), pinned tools such as `bin/macmon`, cloned sources (`src/`), and results of the Mac energy suite and the image bench (`results/`) |
+
+The Mac, iPhone and MLX benches write their results to `results/` inside this repository, which git
+ignores.

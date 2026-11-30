@@ -3,7 +3,15 @@
 Whittle 9B, a ternary vision-language model, and its extra files are on [Hugging Face](https://huggingface.co/literal-labs/whittle-9b). The
 engine needs only the first file below. The rest are optional.
 
-The tools look for models in `~/whittle-bench/models/` by default, so the guides put them there.
+The tools look for models in `~/models/whittle/` by default, so the guides put them there. Set
+`WHITTLE_MODELS` to use another folder (see [Where files go](settings.md#where-files-go)).
+
+Download the files you want with the Hugging Face CLI, for example the engine's model, the vision tower
+and the checksums:
+
+```sh
+hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin whittle-9b-vision.whittlebin SHA256SUMS --local-dir ~/models/whittle
+```
 
 | File | Size | For | sha256 |
 |---|---|---|---|
@@ -17,8 +25,8 @@ Check what you downloaded against the `SHA256SUMS` files published beside them. 
 skips the optional files you left out, and the MLX folder has its own list:
 
 ```sh
-cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS
-cd ~/whittle-bench/models/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS
+cd ~/models/whittle && shasum -a 256 -c --ignore-missing SHA256SUMS
+cd ~/models/whittle/whittle-9b-mlx && shasum -a 256 -c SHA256SUMS
 ```
 
 The model page also has the vision tower as `mmproj` GGUF files, for images on whittle-llama.cpp

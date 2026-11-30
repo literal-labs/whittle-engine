@@ -47,18 +47,19 @@ make
 ```
 
 Download the model and its checksums from [Hugging Face](https://huggingface.co/literal-labs/whittle-9b)
-into `~/whittle-bench/models/`, where the tools look by default, and check it:
+into `~/models/whittle/`, where the tools look by default, and check it. To keep models somewhere else,
+set `WHITTLE_MODELS` (see [Where files go](docs/settings.md#where-files-go)).
 
 ```sh
-hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir ~/whittle-bench/models
-cd ~/whittle-bench/models && shasum -a 256 -c --ignore-missing SHA256SUMS && cd -
+hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir ~/models/whittle
+cd ~/models/whittle && shasum -a 256 -c --ignore-missing SHA256SUMS && cd -
 ```
 
 Ask a question on the GPU (`--metal`) using the model's chat template (`--chat`). `--no-think` makes
 the model answer straight away:
 
 ```sh
-./tg_cli ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --metal --chat --no-think -p "Explain why the sky is blue." -n 256
+./tg_cli ~/models/whittle/whittle-9b-WTG2_0.whittlebin --metal --chat --no-think -p "Explain why the sky is blue." -n 256
 ```
 
 Without `--no-think`, the model thinks first, and 256 tokens may show only its thinking. Give it a larger

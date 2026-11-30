@@ -157,8 +157,12 @@ def _tps(arm, D, N):
 # ------------------------------------------------------------------ energy
 
 
-# the macmon binary: $MACMON, else the pinned copy tools/mac_energy/setup.sh fetches, else macmon on PATH
-PINNED_MACMON = os.path.join(os.environ.get("WB") or os.path.expanduser("~/whittle-bench"), "bin", "macmon")
+# the macmon binary: $MACMON, else the pinned copy tools/mac_energy/setup.sh fetches into $WHITTLE_HOME/bin,
+# else macmon on PATH
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import whittle_paths  # noqa: E402
+
+PINNED_MACMON = str(whittle_paths.home() / "bin" / "macmon")
 MACMON = (os.environ.get("MACMON") or (PINNED_MACMON if os.access(PINNED_MACMON, os.X_OK) else None)
           or shutil.which("macmon") or "macmon")
 
@@ -542,7 +546,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", action="append", required=True)
     ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--out", default="bench_std")
+    ap.add_argument("--out", default="results/bench_std")
     ap.add_argument("--quick", action="store_true", help="one round, no 64k, no 16k/32k TTFT")
     ap.add_argument("--skip", default="", help="comma list of sections to skip: idle,basic,mlperf,qcom,depth,energy")
     a = ap.parse_args()

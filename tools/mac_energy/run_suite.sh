@@ -41,7 +41,8 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 REPO=$(pwd)
-WB=${WB:-$HOME/whittle-bench}; M=$WB/models; PL=$WB/src/prism-llama.cpp/build/bin; PY=$WB/venv-mlx/bin/python
+. tools/whittle_paths.sh
+WH=$WHITTLE_HOME; M=$WHITTLE_MODELS; PL=$WH/src/prism-llama.cpp/build/bin; PY=$WH/venv-mlx/bin/python
 OUT=""; ONLY=""; SMOKE=""; FULL=""; ALLD=""
 DEFAULT=",A,B1,B2,B3,B4,B7,"
 while [ $# -gt 0 ]; do
@@ -55,7 +56,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 SB="$REPO/mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"  # tools/mlx_bench/setup.sh --swift
-O=${OUT:-$WB/results/mac_energy_$(sysctl -n hw.model)_$(date +%F)${SMOKE:+_smoke}}
+O=${OUT:-$WH/results/mac_energy_$(sysctl -n hw.model)_$(date +%F)${SMOKE:+_smoke}}
 mkdir -p "$O"
 T0=$(date +%s)
 [ -x "$PY" ] || { echo "no $PY: run tools/mac_energy/setup.sh first"; exit 1; }

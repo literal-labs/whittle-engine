@@ -5,10 +5,10 @@ numbers for the MLX pack twice, with Whittle's MLX kernels and with stock MLX op
 mlx_swift/ by setup.sh --swift).
 
     tools/mlx_bench/setup.sh                                                   # once: a venv with mlx and mlx-lm
-    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --smoke
-    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx
+    ~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx --smoke
+    ~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx
     tools/mlx_bench/setup.sh --swift                                           # once, for MLX Swift (needs Xcode)
-    ~/whittle-bench/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/whittle-bench/models/whittle-9b-mlx --runtime swift
+    ~/.whittle/venv-mlx/bin/python tools/mlx_bench/mlx_bench.py --model ~/models/whittle/whittle-9b-mlx --runtime swift
 
 What it runs:
 
@@ -27,7 +27,7 @@ What it runs:
 MLX Swift runs the same jobs and prompts through the same loop as stream_generate (whittle-mlx-bench), except
 that it prefills in mlx-swift-lm's 512-token steps, as a Swift app does (mlx-lm prefills in 2,048-token steps).
 
-Results land in mlx_bench_<Mac>_<date>/ (..._swift/ for MLX Swift): mlx_bench.json, summary.md, and csv/
+Results land in results/mlx_bench_<Mac>_<date>/ (..._swift/ for MLX Swift): mlx_bench.json, summary.md, and csv/
 (tools/bench_csv.py's columns, so rows from the engine's, the port's and this bench append to one table; the
 settings end in ", MLX" and ", MLX stock", or ", MLX Swift" and ", MLX Swift stock").
 """
@@ -377,7 +377,7 @@ def main():
     ap.add_argument("--make-ref", metavar="ENGINE_SHA12", help="write refs/<sha>.json for --model, pointing at the engine's "
                                                                "tools/device_bench/refs/<ENGINE_SHA12>.json for the same weights")
     ap.add_argument("--by", default=bench_csv.default_by(), help="who ran it, for the CSVs' by column")
-    ap.add_argument("--out", help="result directory (default mlx_bench_<Mac>_<date>[_<model id>]_<energy mode>)")
+    ap.add_argument("--out", help="result directory (default results/mlx_bench_<Mac>_<date>[_<model id>]_<energy mode>)")
     ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
                     help="the CSVs' model column, for another model's MLX folder with --arms stock (qwen35-9b, "
                          "bonsai2-ternary-9b); default Whittle's")
@@ -425,7 +425,7 @@ def main():
     m["gpu_budget_gb"] = dbm.gpu_budget() / 2**30
     tag = "" if a.model_id == bench_csv.MODEL_ID else f"_{a.model_id}"
     rt = "_swift" if a.runtime == "swift" else ""
-    out = Path(a.out or f"mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{tag}{rt}{dbm.mode_slug()}"
+    out = Path(a.out or f"results/mlx_bench_{m['device'].replace(' ', '_')}_{datetime.date.today()}{tag}{rt}{dbm.mode_slug()}"
                + ("_smoke" if a.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     log(f"{m['device']}: {m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}. "

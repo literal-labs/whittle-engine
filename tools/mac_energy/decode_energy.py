@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Energy per token of a 1,024-token decode, engine against engine, back to back on one Mac.
 
-    python3 tools/mac_energy/decode_energy.py --out decode_energy_<Mac>_<date> [--rounds 2] \\
-        --arm wtg2_0=whittle:./tg_cli:~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin \\
-        --arm bonsai_pq2_0=llama:~/whittle-bench/src/prism-llama.cpp/build/bin/llama-bench:~/whittle-bench/models/bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0.gguf \\
-        --arm qwen_mlx_4bit=mlx:~/whittle-bench/venv-mlx/bin/python:~/whittle-bench/models/qwen-mlx-4bit
+    python3 tools/mac_energy/decode_energy.py --out results/decode_energy_<Mac>_<date> [--rounds 2] \\
+        --arm wtg2_0=whittle:./tg_cli:~/models/whittle/whittle-9b-WTG2_0.whittlebin \\
+        --arm bonsai_pq2_0=llama:~/.whittle/src/prism-llama.cpp/build/bin/llama-bench:~/models/whittle/bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0.gguf \\
+        --arm qwen_mlx_4bit=mlx:~/.whittle/venv-mlx/bin/python:~/models/whittle/qwen-mlx-4bit
 
 An arm is NAME=KIND:BIN:MODEL[:ENV=VAL,...] (ENV sets environment variables for that arm, e.g. WHITTLE_KV=f16):
 
@@ -270,7 +270,7 @@ def main():
     ap.add_argument("--arm", action="append", required=True, help="NAME=KIND:BIN:MODEL[:ENV=VAL,...]")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--tokens", type=int, default=1024)
-    ap.add_argument("--out", help="results folder (default decode_energy_<Mac>_<date>)")
+    ap.add_argument("--out", help="results folder (default results/decode_energy_<Mac>_<date>)")
     ap.add_argument("--smoke", action="store_true", help="64 tokens, one round, short idle: a check of the tool")
     a = ap.parse_args()
     arms = [parse_arm(s) for s in a.arm]
@@ -298,7 +298,7 @@ def main():
             arms.remove(x)
     if not arms:
         sys.exit("no arm fits this Mac's GPU memory budget")
-    out = Path(a.out or f"decode_energy_{m['device'].replace(' ', '_')}_{time.strftime('%Y-%m-%d')}"
+    out = Path(a.out or f"results/decode_energy_{m['device'].replace(' ', '_')}_{time.strftime('%Y-%m-%d')}"
                + ("_smoke" if a.smoke else ""))
     os.makedirs(out, exist_ok=True)
     res = {"machine": m, "when": time.strftime("%Y-%m-%d %H:%M"), "n": a.tokens, "rounds_n": a.rounds, "smoke": a.smoke,

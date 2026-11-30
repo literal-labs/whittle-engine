@@ -56,10 +56,11 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tg_bench_std as bs  # noqa: E402
+import whittle_paths  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 ap.add_argument("--name", required=True)
-ap.add_argument("--out", default=str(Path.home() / "whittle-bench/results/vision"))
+ap.add_argument("--out", default=str(whittle_paths.home() / "results" / "vision"))
 ap.add_argument("--quick", action="store_true")
 ap.add_argument("--port", type=int, default=8124)
 ap.add_argument("--model-id", default="whittle-ternary-9b",

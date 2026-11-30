@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Turn a bench's results into CSV files, one per measure, with one row per number.
 
-    python3 tools/bench_csv.py device_bench_<Mac>_<date>/    [--by "Your Name"]
-    python3 tools/bench_csv.py ios_bench_<iPhone>_<date>/    [--by "Your Name"]
-    python3 tools/bench_csv.py mlx_bench_<Mac>_<date>/       [--by "Your Name"]
+    python3 tools/bench_csv.py results/device_bench_<Mac>_<date>/    [--by "Your Name"]
+    python3 tools/bench_csv.py results/ios_bench_<iPhone>_<date>/    [--by "Your Name"]
+    python3 tools/bench_csv.py results/mlx_bench_<Mac>_<date>/       [--by "Your Name"]
     python3 tools/bench_csv.py <run_suite folder>/A_decode/  [--by "Your Name"]   (decode_energy.py)
-    python3 tools/bench_csv.py ~/whittle-bench/results/vision/ [--by "Your Name"]   (vision_bench.py)
+    python3 tools/bench_csv.py ~/.whittle/results/vision/ [--by "Your Name"]   (vision_bench.py)
 
 tools/device_bench/tg_device_bench.py, ios/ios_bench.py and tools/mlx_bench/mlx_bench.py call this at the end of
 a run; run it by hand to
@@ -40,6 +40,9 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import whittle_paths  # noqa: E402
 
 MODEL_ID = "whittle-ternary-9b"
 # A GGUF's model, from its general.name: the model column of its rows. Anything else needs its ID given.
@@ -152,7 +155,7 @@ def model_gb(res, folder):
     f = (res.get("files") or {}).get("whittle")
     if f:
         return f["gb"]
-    for p in (folder / res["model"]["file"], Path.home() / "whittle-bench/models" / res["model"]["file"]):
+    for p in (folder / res["model"]["file"], whittle_paths.models() / res["model"]["file"]):
         if p.exists():
             return p.stat().st_size / 1e9
     return None

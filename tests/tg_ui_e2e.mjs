@@ -2,7 +2,8 @@
 /* End-to-end checks of the web app as a user sees it: headless Chrome drives the real page served by
  * a live tg_server, sends each case's prompt(s) through the composer, waits for the reply, then reads
  * the rendered page back and checks it. No npm dependencies: it speaks the Chrome DevTools Protocol
- * over Node's built-in WebSocket (Node 22 or newer). Needs Google Chrome; the cases with tools on
+ * over Node's built-in WebSocket (Node 22 or newer). Needs Google Chrome or Chromium (--chrome PATH, else
+ * $CHROME_BIN, else the macOS app, else google-chrome or chromium on PATH); the cases with tools on
  * need the network.
  *
  *   node tests/tg_ui_e2e.mjs [--base http://127.0.0.1:8080] [--out DIR] [--only id,id] [--chrome PATH] [--photos DIR]
@@ -18,14 +19,18 @@
  * own file input, and checks it shows in the user's message, before and after a reload.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, all) => (x.startsWith("--") ? [...a, [x.slice(2), all[i + 1]]] : a), []));
 const BASE = args.base || "http://127.0.0.1:8080";
 const OUT = args.out || join(process.cwd(), "tests", "ui_runs", new Date().toISOString().replace(/[:.]/g, "-"));
-const CHROME = args.chrome || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+// Chrome: --chrome, else $CHROME_BIN, else the macOS app, else google-chrome or chromium on PATH
+const onPath = (name) => (process.env.PATH || "").split(delimiter).map((d) => join(d, name)).find((p) => existsSync(p));
+const MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME = args.chrome || process.env.CHROME_BIN || (existsSync(MAC_CHROME) ? MAC_CHROME : null)
+  || onPath("google-chrome") || onPath("chromium") || MAC_CHROME;
 const ONLY = args.only ? new Set(args.only.split(",")) : null;
 const T = ["wikipedia", "web_search", "fetch_url", "calculator"];
 

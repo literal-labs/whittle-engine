@@ -1,5 +1,5 @@
 # The reference models of the Mac energy runs, fetched by tools/mac_energy/setup.sh from Hugging Face at these
-# revisions into ~/whittle-bench/models/<dir>, then checked against models.sha256. All Apache-2.0.
+# revisions into $WHITTLE_MODELS/<dir> (default ~/models/whittle/<dir>), then checked against models.sha256. All Apache-2.0.
 # dir               repo                                    revision                                  files (none: the whole repo)
 bonsai2-gguf        prism-ml/Ternary-Bonsai-2-9B-gguf       82265ccc78ddaac4700286a35e9badcc32376dd9  Ternary-Bonsai-2-9B-PQ2_0.gguf Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf
 bonsai2-mlx-2bit    prism-ml/Ternary-Bonsai-2-9B-mlx-2bit   f4e28a59531731c41b6dfac88cf271bd58f0a287

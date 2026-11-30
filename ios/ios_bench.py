@@ -1457,7 +1457,7 @@ def main():
                     help="energy and workload_energy: seconds of the phone's idle draw (display on, nothing launched) "
                          "recorded before each job, subtracted for the J/token above idle")
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
-    ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
+    ap.add_argument("--out", help="result directory (default results/ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
     a.workload_sets_given = a.workload_sets is not None
     a.workload_sets = a.workload_sets or "copy_heavy,everyday"  # the speed step's default
@@ -1509,7 +1509,7 @@ def main():
             push(dev, Path(a.dense).expanduser(), "Documents/dense.whittlebin")
     env = dict(kv.split("=", 1) for kv in a.env.split(";") if kv)
     pinfo = device_info(dev)
-    out = Path(a.out or f"ios_bench_{(pinfo['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}")
+    out = Path(a.out or f"results/ios_bench_{(pinfo['device'] or 'iPhone').replace(' ', '_')}_{datetime.date.today()}")
     out.mkdir(parents=True, exist_ok=True)
     path = out / "ios_bench.json"
     res = json.loads(path.read_text()) if path.exists() else {}
