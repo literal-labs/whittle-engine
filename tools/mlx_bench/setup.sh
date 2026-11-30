@@ -23,7 +23,9 @@ for p in python3.14 python3.13 python3.12 python3.11 $(ls /opt/homebrew/bin/pyth
   if command -v "$p" >/dev/null && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then PY="$p"; break; fi
 done
 [ -n "$PY" ] || { echo "needs python 3.11 or newer: brew install python@3.12, then run this again"; exit 1; }
-if command -v brew >/dev/null; then command -v macmon >/dev/null || brew install macmon
+# macmon: the pinned copy tools/mac_energy/setup.sh fetches, else Homebrew's
+if [ -x "${WB:-$HOME/whittle-bench}/bin/macmon" ]; then :
+elif command -v brew >/dev/null; then command -v macmon >/dev/null || brew install macmon
 else echo "no Homebrew: the bench runs without energy and cool-down (https://brew.sh, then brew install macmon)"; fi
 
 [ -x "$VENV/bin/python" ] || "$PY" -m venv "$VENV"

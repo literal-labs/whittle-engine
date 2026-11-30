@@ -1,0 +1,10 @@
+# The reference models of the Mac energy runs, fetched by tools/mac_energy/setup.sh from Hugging Face at these
+# revisions into ~/whittle-bench/models/<dir>, then checked against models.sha256. All Apache-2.0.
+# dir               repo                                    revision                                  files (none: the whole repo)
+bonsai2-gguf        prism-ml/Ternary-Bonsai-2-9B-gguf       82265ccc78ddaac4700286a35e9badcc32376dd9  Ternary-Bonsai-2-9B-PQ2_0.gguf Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf
+bonsai2-mlx-2bit    prism-ml/Ternary-Bonsai-2-9B-mlx-2bit   f4e28a59531731c41b6dfac88cf271bd58f0a287
+qwen-mlx-4bit       mlx-community/Qwen3.5-9B-4bit           8b2b98c00a6b4d291155e4890773ca8f769aee53
+qwen-mlx-bf16       mlx-community/Qwen3.5-9B-bf16           27cdb77d9381d508abfe5d4e06bcb95471e312ac
+qwen-gguf           unsloth/Qwen3.5-9B-GGUF                 3885219b6810b007914f3a7950a8d1b469d598a5  Qwen3.5-9B-Q4_K_M.gguf Qwen3.5-9B-BF16.gguf
+# only with --qwen-mtp: the source of a BF16 GGUF with Qwen3.5's MTP head (PrismML's convert_hf_to_gguf.py)
+Qwen3.5-9B-hf       Qwen/Qwen3.5-9B                         c202236235762e1c871ad0ccb60c8ee5ba337b9a

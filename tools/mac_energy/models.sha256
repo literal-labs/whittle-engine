@@ -1,0 +1,17 @@
+e3bf5b44a31e83d4e51e7d5d8ba9ba1b0f0fb0be93b12f9921b90a371e7e8969  whittle-9b-WTG2_0.whittlebin
+3636a8dfe69df6a524eb8762d31a81b0817c63e3b189da159727959f6a1462f7  whittle-9b-WTG1_0.whittlebin
+7a89ab48f5038c704480f60781f9b8d4035351f5f6beb7d11fad80001fde23f9  bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0.gguf
+c79fcdfaf6b7bf47089b50dadcfd11f9ce7d3e96adf3bbefde7912e5ef69e22b  bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf
+b8ebd13459dcd53504432a4a0a797287c3a4c00d80835466dbb499f05b7512bb  bonsai2-mlx-2bit/model.safetensors
+a68b87558c6ef43f74c2bd63ce7e9092ceddc3101f3def0030774bae5f42aadd  qwen-mlx-4bit/model-00001-of-00002.safetensors
+b0a770bf8469c7f3f18756a0e0283f1c1174344a83e059a4e483f6af4907352d  qwen-mlx-4bit/model-00002-of-00002.safetensors
+e3b5f57e750761c35e2a35788e548ea40b1217e6e6858110d5d0d102f03c9dc2  qwen-mlx-bf16/model-00001-of-00004.safetensors
+87f610cfc2d9aad9b639b00adf3d3bb66dc97ce88a456a60f4502aa318ef97b4  qwen-mlx-bf16/model-00002-of-00004.safetensors
+a981865c0093d379a0acda9011fd43ab182793109705e94de4fd83cb5d67d228  qwen-mlx-bf16/model-00003-of-00004.safetensors
+84fc23e940f77c2c51bfa8d6bd5ef715dc9fb0e8eb802555982097a2abed98e6  qwen-mlx-bf16/model-00004-of-00004.safetensors
+03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8  qwen-gguf/Qwen3.5-9B-Q4_K_M.gguf
+daebe40eeea7057c1cdf35ac56d13f507d8bf12171bbb7a6b6b0d3f05439159a  qwen-gguf/Qwen3.5-9B-BF16.gguf
+db6f444b43d318c92f360a13a25561a6a65b10c0631b8ed305a426dbaa6c380e  Qwen3.5-9B-hf/model.safetensors-00001-of-00004.safetensors
+31c7d7e2dd5d207840b31cc59083c8f4c4718959149e0358c0364052bb9a0330  Qwen3.5-9B-hf/model.safetensors-00002-of-00004.safetensors
+7ec36ba3a4176a44c3c0876ad80c56a2f70c84bf008d82e9501df642f17dadec  Qwen3.5-9B-hf/model.safetensors-00003-of-00004.safetensors
+b62b0c4cd7e44edee103ee8f4fe225f246d5e768e07bfd5f25b63a8aa1fdd0c6  Qwen3.5-9B-hf/model.safetensors-00004-of-00004.safetensors
