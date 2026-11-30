@@ -872,13 +872,18 @@ def vision_rows(results, by):
                    f"{len(x['runs'])}; {x['prompt_n'][0]} prompt tokens")
             rows["vision_ttft"].append({**b, "image": f"{sz} px", "value": x["median_ttft_ms"] / 1000,
                                         "source": src + f"; text alone {res['text_only']['median_wall_ms']:.0f} ms"})
-            for sfx, key, what in (("", "median_gross_j", chip_text(m)),
-                                   (", with DRAM", "median_gross_j_with_dram", f"CPU + GPU + ANE + {dram_text(m)}")):
-                if x.get(key) is None:
+            n = len(x.get("runs") or [])
+            batch = "energy" in x  # one window over the batch, each sample weighted by its overlap, / requests
+            how = (f"over one window of the {n} requests back to back, each macmon sample weighted by the part of the "
+                   f"window it covers, divided by {n}") if batch else "over the request (median)"
+            for sfx, key, what in (("", "gross_j", chip_text(m)),
+                                   (", with DRAM", "gross_j_with_dram", f"CPU + GPU + ANE + {dram_text(m)}")):
+                v = x.get(key) if batch else x.get("median_" + key)
+                if v is None:
                     continue
-                net = x.get(key.replace("gross", "net"))
-                rows["vision_energy"].append({**b, "image": f"{sz} px", "workload": "image" + sfx, "value": x[key],
-                                              "source": f"{src}; J per request, {what} over the request, no idle "
+                net = x.get(key.replace("gross", "net")) if batch else x.get("median_" + key.replace("gross", "net"))
+                rows["vision_energy"].append({**b, "image": f"{sz} px", "workload": "image" + sfx, "value": v,
+                                              "source": f"{src}; J per request, {what} {how}, no idle "
                                                         f"subtracted" + (f" (net of idle: {net:.3f} J)" if net is not None
                                                                          else "")})
     return rows, used

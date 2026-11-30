@@ -16,7 +16,10 @@ What it measures (every figure is greedy, no sampling, random token prompts):
   nor the display, the charger or the rest of the board. macmon's version is recorded. The wider bases
   (DRAM, DCS, the Mac's system power, the power supply's input) are recorded beside it; the system and DC-in
   ones only when the battery was not charging for the whole window and the window was 3 s or longer (see
-  battery()), and only as supporting data: the charger straight into the Mac, no hub or dock. The display is kept
+  battery()), and only as supporting data: the charger straight into the Mac, no hub or dock. Each macmon sample
+  is the mean power over the interval before its stamp, so a window's energy is each sample's power times the
+  part of the window it covers (span(), energy_j()), not the mean of the samples stamped inside it times the
+  window's length, which takes in up to an interval before the window and leaves out its end. The display is kept
   awake (caffeinate -dims, for as long as the sampler runs) and its brightness recorded. Measured
   during a sustained 1,024-token decode, as mWh per
   generated token, two ways: total (that power / tok/s) and net (minus an idle baseline). The idle
@@ -34,9 +37,11 @@ Usage: tg_bench_std.py --arm NAME=KIND:BIN:MODEL[:ENV=VAL,...] ... [--rounds 3] 
 """
 
 import argparse
+import datetime
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -181,10 +186,15 @@ class Power:
     controller and fabric, which scales with memory traffic), dc_in_power (the DC power coming in from the
     adapter), chip_power (the whole SoC), display_power and the battery fields are 0.12's, None on 0.8.
 
+    A sample is the mean power over (the previous sample's time, its own time]: macmon reads IOReport's energy
+    counters once an interval and reports the difference. Its time is macmon's own timestamp (0.12; written
+    as it reports), else this process's clock as it reads the line (0.8); the read time is kept as S_READ.
+
     While it runs, caffeinate -dims holds the display, disk and system awake (the display sleeping mid-run
     would move the system power), and it ends with this process."""
 
     def __init__(self, interval_ms=200):
+        self.interval_s = interval_ms / 1e3
         self.p = subprocess.Popen([MACMON, "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True)
         self.caffeinate = (subprocess.Popen(["caffeinate", "-dims", "-w", str(os.getpid())])
@@ -196,19 +206,23 @@ class Power:
     def _read(self):
         for line in self.p.stdout:
             try:
-                d = json.loads(line)
-                chip = d["cpu_power"] + d["gpu_power"] + d.get("ane_power", 0.0)
-                self.samples.append((time.time(), chip, d["gpu_power"], d["temp"]["gpu_temp_avg"],
-                                     d["gpu_freq_mhz"], d["cpu_power"], d.get("ram_power", 0.0), d.get("dcs_power"),
-                                     d.get("sys_power"), d.get("dc_in_power"), d.get("chip_power"),
-                                     d.get("display_power"), d.get("battery_percent"), d.get("battery_charging"),
-                                     d.get("battery_plugged"), d.get("gpu_ram_power")))
+                self.samples.append(sample(json.loads(line), time.time()))
             except (ValueError, KeyError, TypeError):
                 pass
 
     def window(self, t0, t1):
+        """The samples stamped in [t0, t1]: for clocks and temperatures. Energy and mean power over a window
+        come from span()."""
         s = [x for x in self.samples if t0 <= x[0] <= t1]
         return s
+
+    def span(self, t0, t1, wait_s=2.0):
+        """The samples that cover any of [t0, t1] and the seconds of it each covers (see overlaps()), after
+        waiting up to wait_s for the sample that covers t1 to arrive."""
+        end = time.time() + wait_s
+        while time.time() < end and not (self.samples and self.samples[-1][0] >= t1):
+            time.sleep(0.02)
+        return overlaps(list(self.samples), t0, t1, self.interval_s)
 
     def close(self):
         self.p.terminate()
@@ -217,6 +231,74 @@ class Power:
 
 
 DRAM_FIELDS = "ram_power"  # what the DRAM figures sum (recorded with the machine; bench_csv labels by it)
+S_READ = 16  # the sample's read time (this process's clock), beside its time (macmon's timestamp when it has one)
+
+
+def stamp(ts):
+    """macmon 0.12's ISO 8601 timestamp ("2026-11-30T14:41:14.384381+00:00") as seconds since the epoch, or None."""
+    if not isinstance(ts, str):
+        return None
+    ts = re.sub(r"(\.\d{6})\d+", r"\1", ts.replace("Z", "+00:00"))  # fromisoformat takes microseconds at most
+    try:
+        return datetime.datetime.fromisoformat(ts).timestamp()
+    except ValueError:
+        return None
+
+
+def sample(d, t_read):
+    """One macmon pipe line (parsed) as a sample tuple (see Power), stamped with macmon's timestamp when it has
+    one, else t_read."""
+    chip = d["cpu_power"] + d["gpu_power"] + d.get("ane_power", 0.0)
+    t = stamp(d.get("timestamp"))
+    return (t_read if t is None else t, chip, d["gpu_power"], d["temp"]["gpu_temp_avg"], d["gpu_freq_mhz"],
+            d["cpu_power"], d.get("ram_power", 0.0), d.get("dcs_power"), d.get("sys_power"), d.get("dc_in_power"),
+            d.get("chip_power"), d.get("display_power"), d.get("battery_percent"), d.get("battery_charging"),
+            d.get("battery_plugged"), d.get("gpu_ram_power"), t_read)
+
+
+def overlaps(samples, t0, t1, interval_s=0.2):
+    """(samples, seconds): each sample that covers part of [t0, t1], and how many seconds of it. A sample covers
+    (the previous sample's time, its own time]; the first, interval_s before its time. A sample lost between
+    two (a line that did not parse) leaves its interval to the next. The seconds sum to the window's length
+    when samples cover all of it."""
+    out, w, prev = [], [], None
+    for x in sorted(samples, key=lambda x: x[0]):
+        start = x[0] - interval_s if prev is None else prev
+        prev = x[0]
+        dt = min(x[0], t1) - max(start, t0)
+        if dt > 0:
+            out.append(x)
+            w.append(dt)
+    return out, w
+
+
+def weighted_mean(values, weights):
+    """The mean of values weighted by weights, skipping None values; None when nothing is left."""
+    vw = [(v, w) for v, w in zip(values, weights) if isinstance(v, (int, float))]
+    tot = sum(w for _, w in vw)
+    return sum(v * w for v, w in vw) / tot if tot > 0 else None
+
+
+def energy_j(samples, seconds, t0, t1, idle_w=None):
+    """Joules on each basis of BASES over [t0, t1] from span()'s samples and seconds: each sample's power times
+    the seconds of the window it covers. "j_<basis>" each, "j_<basis>_net" less idle_w[basis] (W) times the
+    window's length; system and DC in only where battery() says they are valid, else "<basis>_not_valid".
+    "s" is the window's length and "covered_s" how much of it the samples cover (short of s when macmon fell
+    behind; the J are then over the covered part only)."""
+    bat = battery(samples)
+    out = {"s": t1 - t0, "covered_s": sum(seconds), "samples": len(samples), "battery_check": bat}
+    ok = {"system": bat["system_valid"], "dc_in": bat["dc_in_valid"]}
+    for k, f in BASES.items():
+        vw = [(v, w) for v, w in zip(map(f, samples), seconds) if isinstance(v, (int, float))]
+        if not vw:
+            continue
+        if not ok.get(k, True):
+            out[k + "_not_valid"] = bat["why"]
+            continue
+        out["j_" + k] = sum(v * w for v, w in vw)
+        if (idle_w or {}).get(k) is not None:
+            out["j_" + k + "_net"] = out["j_" + k] - idle_w[k] * (t1 - t0)
+    return out
 def close_power(power):
     """Stop the sampler without letting a failure there lose a run's results: callers save after this."""
     try:
@@ -230,13 +312,13 @@ S_BATT_PCT, S_BATT_CHARGING, S_BATT_PLUGGED = 12, 13, 14
 EXTRA = (("dcs_w", 7), ("sys_w", 8), ("dc_in_w", 9), ("soc_w", 10), ("display_w", 11), ("gpu_ram_w", 15))
 
 
-def extra_w(samples):
-    """Mean DCS, system, DC-in, SoC, display and GPU SRAM power (W) over samples; None for a field macmon did not
-    report (all but sys_w and gpu_ram_w on macmon 0.8)."""
+def extra_w(samples, weights=None):
+    """Mean DCS, system, DC-in, SoC, display and GPU SRAM power (W) over samples (weighted by weights, span()'s
+    seconds, when given); None for a field macmon did not report (all but sys_w and gpu_ram_w on macmon 0.8)."""
     out = {}
     for k, i in EXTRA:
-        v = [x[i] for x in samples if len(x) > i and isinstance(x[i], (int, float))]
-        out[k] = statistics.mean(v) if v else None
+        v = [x[i] if len(x) > i else None for x in samples]
+        out[k] = weighted_mean(v, weights or [1.0] * len(v))
     return out
 
 
@@ -315,25 +397,29 @@ BASES = {"cpu_gpu": lambda x: x[5] + x[2],  # cpu_power + gpu_power: what powerm
          "dc_in": lambda x: x[9]}  # dc_in_power: the DC power from the adapter (macmon 0.12)
 
 
-def basis_w(samples, stat=statistics.mean):
-    """W on each basis of BASES over samples, stat (mean or median) of each sample's own sum; None for a basis
-    macmon did not report."""
+def basis_w(samples, stat=statistics.mean, weights=None):
+    """W on each basis of BASES over samples, stat (mean or median) of each sample's own sum, or with weights
+    (span()'s seconds) the mean weighted by them; None for a basis macmon did not report."""
     out = {}
     for k, f in BASES.items():
+        if weights is not None:
+            out[k] = weighted_mean(list(map(f, samples)), weights)
+            continue
         v = [y for y in map(f, samples) if isinstance(y, (int, float))]
         out[k] = stat(v) if v else None
     return out
 
 
-def wider_bases(samples, rate, idle=None):
+def wider_bases(samples, rate, idle=None, weights=None):
     """J/token (W / rate) over samples on the wider bases: with_dram_dcs, system and dc_in (see BASES), each total
     and, with the idle window's W in idle, net; system and dc_in only where battery() says they are valid, with
-    "<basis>_not_valid" giving the reason otherwise. idle: {"with_dram_w", "dcs_w", "sys_w", "dc_in_w"}."""
+    "<basis>_not_valid" giving the reason otherwise. idle: {"with_dram_w", "dcs_w", "sys_w", "dc_in_w"}.
+    weights: span()'s seconds, for the mean over a window."""
     bat = battery(samples)
     out = {"battery_check": bat}
     if not samples or not rate:
         return out
-    w, idle = basis_w(samples), idle or {}
+    w, idle = basis_w(samples, weights=weights), idle or {}
     iw = {"with_dram_dcs": None if idle.get("dcs_w") is None or idle.get("with_dram_w") is None
           else idle["with_dram_w"] + idle["dcs_w"], "system": idle.get("sys_w"), "dc_in": idle.get("dc_in_w")}
     for key, ok in (("with_dram_dcs", True), ("system", bat["system_valid"]), ("dc_in", bat["dc_in_valid"])):
@@ -377,6 +463,7 @@ def idle(power):
         base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1,
                 "ram_w": statistics.median(ram) if ram else None,  # DRAM idle, for the with-DRAM net figures
                 "with_dram_w": statistics.mean(x[1] + x[6] for x in win),
+                "bases_w": basis_w(win),  # each basis's idle W, for nets of energy_j
                 **{"idle_" + k: v for k, v in extra_w(win).items()}}
         if base["w"] > IDLE_MAX_W:
             base["top"] = top_processes()
@@ -420,19 +507,19 @@ def energy(arm, power, N=1024):
     cool()
     base = idle(power)
     idle_w = base["w"]
-    t0 = time.time()
     rate = tps(arm, 0, N)
     t1 = time.time()
-    s = power.window(t0, t1)
-    # the decode is the last N/rate seconds of the run; the rest is model load and warm-up
-    dec = [x for x in s if x[0] >= t1 - N / rate]
-    w = statistics.mean(x[1] for x in dec) if dec else float("nan")
-    ram = statistics.mean(x[6] for x in dec) if dec else float("nan")
-    ex = extra_w(dec)
+    # the decode is the last N/rate seconds of the run; the rest is model load and warm-up. Each sample weighs
+    # the part of the decode it covers (span)
+    dec, sec = power.span(t1 - N / rate, t1)
+    bw = basis_w(dec, weights=sec)
+    w = bw["chip"] if bw["chip"] is not None else float("nan")
+    ram = float("nan") if bw["with_dram"] is None or bw["chip"] is None else bw["with_dram"] - bw["chip"]
+    ex = extra_w(dec, sec)
     # the wider bases, in mWh like the rest of this record; system and DC in only with the battery not charging
     idle_x = {k[len("idle_"):]: v for k, v in base.items() if k.startswith("idle_")}
     wider = {}
-    for k, v in wider_bases(dec, rate, {**idle_x, "with_dram_w": base.get("with_dram_w")}).items():
+    for k, v in wider_bases(dec, rate, {**idle_x, "with_dram_w": base.get("with_dram_w")}, sec).items():
         if k.startswith("j_"):  # J/token -> mWh/token, as the rest of this record
             wider["mwh_per_tok_" + k[2:]] = v / 3.6
         else:
@@ -442,9 +529,9 @@ def energy(arm, power, N=1024):
             "mwh_per_tok_total": w / rate / 3.6, "mwh_per_tok_net": (w - idle_w) / rate / 3.6,
             "mwh_per_tok": (w - idle_w) / rate / 3.6,  # = net; the key earlier result files use
             "power_source": power_source(), "display": display_state(),
-            "gpu_w": statistics.mean(x[2] for x in dec) if dec else None,
-            "cpu_w": statistics.mean(x[5] for x in dec) if dec else None,
-            "gpu_mhz": statistics.mean(x[4] for x in dec) if dec else None,
+            "gpu_w": weighted_mean([x[2] for x in dec], sec),
+            "cpu_w": weighted_mean([x[5] for x in dec], sec),
+            "gpu_mhz": weighted_mean([x[4] for x in dec], sec),
             "gpu_temp_c": gpu_temp(dec), "samples": len(dec)}
 
 

@@ -533,9 +533,10 @@ def request(url, prompt, think, samp, power, whittle=False):
     if (timings or {}).get("draft_n_lookup") is not None:  # tg_server with --lookup: lookup's share of the drafts
         out.update(lookup_drafts=timings["draft_n_lookup"], lookup_accepted=timings.get("draft_n_lookup_accepted"),
                    lookup_steps=timings.get("lookup_steps"))
-    w = [x[1] for x in power.window(first, last)] if power else []
-    if w and out["tps"]:
-        out["all_w"] = statistics.mean(w)
+    s, sec = power.span(first, last) if power and first and last > first else ([], [])
+    w = bs.basis_w(s, weights=sec)["chip"] if s else None
+    if w is not None and out["tps"]:
+        out["all_w"] = w
         out["mwh_per_tok"] = out["all_w"] / out["tps"] / 3.6
     return out
 
@@ -979,22 +980,25 @@ def request_prompt(url):
 
 
 def window_w(power, t0, t1):
-    """Mean CPU + GPU, and CPU + GPU + ANE + DRAM, in W over [t0, t1] (each sample's parts, see bs.Power)."""
-    s = power.window(t0, t1)
+    """Mean CPU + GPU, and CPU + GPU + ANE + DRAM, in W over [t0, t1]: each sample weighted by the part of the
+    window it covers (bs.Power.span), so W x (t1 - t0) is the window's energy."""
+    s, sec = power.span(t0, t1)
     if not s:
         return None, None
-    return statistics.mean(x[5] + x[2] for x in s), statistics.mean(x[1] + x[6] for x in s)
+    w = bs.basis_w(s, weights=sec)
+    return w["cpu_gpu"], w["with_dram"]
 
 
 def wider_j(power, t0, t1, n, idle):
     """J per token on the wider bases over [t0, t1] (bs.wider_bases), each total and net of the idle window's:
     with DRAM and DCS (the memory controller and fabric; macmon 0.12), the Mac's system power (sys_power) and
     the adapter's DC input (dc_in_power; 0.12). The last two only with the battery not charging for the whole
-    window, else "<basis>_not_valid" says why."""
-    s = power.window(t0, t1) if power else []
+    window, else "<basis>_not_valid" says why. Each sample weighs the part of the window it covers."""
+    s, sec = power.span(t0, t1) if power else ([], [])
     if not s or not n:
         return {}
-    return {k.replace("j_with_dram_dcs", "j_dram_dcs"): v for k, v in bs.wider_bases(s, n / (t1 - t0), idle).items()}
+    return {k.replace("j_with_dram_dcs", "j_dram_dcs"): v
+            for k, v in bs.wider_bases(s, n / (t1 - t0), idle, sec).items()}
 
 
 def idle_extra(power, t0, t1, with_dram):

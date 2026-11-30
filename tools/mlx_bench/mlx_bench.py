@@ -241,18 +241,20 @@ def bench(model, arm, power, full, smoke, b):
         x = measure(model, arm, "gen", 1, 1024, 1, None)
         r = x["runs"][0]
         # the decode is the last 1024/tps seconds of the child; the rest is load, warm-up and the first token
-        w = power.window(r["t_end"] - 1024 / r["tg_tps"], r["t_end"])
+        # each sample weighs the part of the decode it covers (bs.Power.span)
+        w, sec = power.span(r["t_end"] - 1024 / r["tg_tps"], r["t_end"])
         if w:
-            watts = statistics.mean(s[1] for s in w)
-            ram = statistics.mean(s[6] for s in w)  # macmon's DRAM (ram_power), apart from the chip
-            ex = bs.extra_w(w)  # DCS, system, DC in, SoC, display, GPU SRAM (see bs.Power)
+            bw = bs.basis_w(w, weights=sec)
+            watts = bw["chip"]
+            ram = bw["with_dram"] - watts  # macmon's DRAM (ram_power), apart from the chip
+            ex = bs.extra_w(w, sec)  # DCS, system, DC in, SoC, display, GPU SRAM (see bs.Power)
             # with DRAM and DCS, system and DC in (the last two only with the battery not charging): J/token
             idle_x = {k[len("idle_"):]: v for k, v in base.items() if k.startswith("idle_")}
             wider = {k.replace("j_", "j_per_tok_", 1) if k.startswith("j_") else k: v for k, v in
-                     bs.wider_bases(w, r["tg_tps"], {**idle_x, "with_dram_w": base.get("with_dram_w")}).items()}
+                     bs.wider_bases(w, r["tg_tps"], {**idle_x, "with_dram_w": base.get("with_dram_w")}, sec).items()}
             b["energy"] = {"tps": r["tg_tps"], "all_w": watts, "idle_w": base["w"], "j_per_tok": watts / r["tg_tps"],
                            "ram_w": ram, "j_per_tok_with_dram": (watts + ram) / r["tg_tps"], **ex, **wider,
-                           "gpu_mhz": statistics.mean(s[4] for s in w), "busy": base["w"] > dbm.IDLE_MAX_W}
+                           "gpu_mhz": bs.weighted_mean([s[4] for s in w], sec), "busy": base["w"] > dbm.IDLE_MAX_W}
             log(f"  {arm} energy: {r['tg_tps']:.1f} tok/s at {watts:.2f} W + DRAM {ram:.2f} W (idle {base['w']:.2f} W): "
                 f"{b['energy']['j_per_tok_with_dram']:.3f} J/token with DRAM, {b['energy']['j_per_tok']:.3f} without")
     return b

@@ -3,13 +3,20 @@
 --mmproj) or mlx-vlm, for Whittle and any other Qwen3.5-family vision model.
 
 Per image size (448, 672 and 896 px square: 196, 441 and 784 image tokens at Qwen3.5's 32 px a token; 896^2 is
-the served maximum, 802,816 px): one warm-up, then REPS requests of one token, each with a fresh image (a new
-seed, so no runtime can reuse a cached encoding). Kept per request: the wall time to the answer's first token
-(time to first token, the median as Bonsai's), the runtime's prompt_n (image tokens and text: the proof that
-every runtime tokenises the image alike), the tower's encode time where the server logs one (tg_server's
-"encoded in", llama.cpp's "slice encoded in" when its log shows it), and energy (macmon's CPU + GPU + ANE power over the
-request, gross and net of an idle baseline, as tg_bench_std measures it). The same question without an image
-is the control: an image's cost is its time to first token less the control's. Then decode after an 896 px
+the served maximum, 802,816 px): one warm-up, then REPS requests of one token back to back, each with a fresh
+image (a new seed, so no runtime can reuse a cached encoding), every request built (the image read and
+encoded) before the first is sent. Kept per request: the wall time to the answer's first token (time to first
+token, the median as Bonsai's), the runtime's prompt_n (image tokens and text: the proof that every runtime
+tokenises the image alike) and the tower's encode time where the server logs one (tg_server's "encoded in",
+llama.cpp's "slice encoded in" when its log shows it). Energy is per size, over the REPS requests as one
+window, from the first request's start to the last one's end: macmon's power on every basis tg_bench_std
+records (CPU + GPU, + ANE, + DRAM, + DCS, the Mac's system power, the adapter's DC input; the last two only with
+the battery not charging), each sample times the part of the window it covers (tg_bench_std.energy_j), divided
+by REPS: joules per request, gross and net of the idle baseline. A single request (0.1 to 3 s) is too short to
+measure alone: macmon's 200 ms samples each cover the interval before their stamp, so one sample either side
+moves it by up to 0.2 s of power; over the window those edges are a few per cent at most. macmon's samples over
+the run are kept in NAME.power.json. The same question without an image is the control: an image's cost is its
+time to first token less the control's. Then decode after an 896 px
 image (3 x 128 tokens, greedy, thinking off) and the server process's peak footprint (mapped model files are
 not counted) or MLX's peak memory.
 
@@ -69,6 +76,8 @@ SIZES = (448,) if args.quick else (448, 672, 896)
 REPS = 2 if args.quick else 5
 if args.quick:
     bs.COOL_MAX_S = 0; bs.IDLE_S = 2
+SAMPLE_FIELDS = ("t", "chip", "gpu", "gpu_temp", "gpu_mhz", "cpu", "dram", "dcs", "system", "dc_in", "soc", "display",
+                 "battery_pct", "battery_charging", "battery_plugged", "gpu_sram", "t_read")  # bs.Power's sample
 Q = "Describe this image in one sentence."
 Q_LONG = "Describe this image in detail, in at least 300 words."  # decode after an image: long enough for 128 tokens
 
@@ -101,12 +110,12 @@ if mode == "server":
     srv = subprocess.Popen([*rest, "--port", str(args.port)], stdout=logf, stderr=subprocess.STDOUT)
 
     def post(body):
-        req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(),
+        req = urllib.request.Request(URL + "/v1/chat/completions", body,
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=600) as r:
             return json.loads(r.read())
 
-    def ask(img, n):
+    def prepare(img, n):
         content = [{"type": "text", "text": Q if n == 1 else Q_LONG}]
         if img is not None:
             uri = "data:image/jpeg;base64," + base64.b64encode(img.read_bytes()).decode()
@@ -116,16 +125,26 @@ if mode == "server":
                 "chat_template_kwargs": {"enable_thinking": False}, "system_prompt": "", "no_tools_system": ""}
         if n > 1:
             body["ignore_eos"] = True
-        logf.flush(); mark = logp.stat().st_size
+        return json.dumps(body).encode()
+
+    def send(body):
+        mark = logp.stat().st_size
         t0 = time.time(); r = post(body); t1 = time.time()
-        time.sleep(0.05); logf.flush()
-        new = logp.read_bytes()[mark:].decode(errors="replace")
-        enc = [float(x) for x in re.findall(r"slice encoded in (\d+(?:\.\d+)?) ms", new)]
-        enc += [float(x) for x in re.findall(r"encoded in (\d+(?:\.\d+)?) ms, read", new)]
         tm = r.get("timings", {})
         return {"wall_ms": (t1 - t0) * 1e3, "prompt_n": tm.get("prompt_n"), "prompt_ms": tm.get("prompt_ms"),
-                "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
-                "encode_ms": sum(enc) if enc else None, "t0": t0, "t1": t1}
+                "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"), "t0": t0, "t1": t1,
+                "mark": mark}
+
+    def finish(runs):
+        """Each request's encode time from the server's log, read after the batch (no pause between requests)."""
+        time.sleep(0.1); logf.flush()
+        log = logp.read_bytes()
+        for i, x in enumerate(runs):
+            end = runs[i + 1]["mark"] if i + 1 < len(runs) else len(log)
+            new = log[x.pop("mark"):end].decode(errors="replace")
+            enc = [float(v) for v in re.findall(r"slice encoded in (\d+(?:\.\d+)?) ms", new)]
+            enc += [float(v) for v in re.findall(r"encoded in (\d+(?:\.\d+)?) ms, read", new)]
+            x["encode_ms"] = sum(enc) if enc else None
 
     def footprint():
         try:
@@ -144,12 +163,15 @@ else:
     from mlx_vlm.prompt_utils import apply_chat_template
     model, proc = load(rest[0]); cfg = model.config
 
-    def ask(img, n):
+    def prepare(img, n):
         prompt = apply_chat_template(proc, cfg, Q if n == 1 else Q_LONG, num_images=0 if img is None else 1,
                                      enable_thinking=False)
+        return prompt, n, ({"image": [str(img)]} if img is not None else {})
+
+    def send(job):
+        prompt, n, kw = job
         mx.clear_cache()
         t0 = time.time(); first = last = None
-        kw = {"image": [str(img)]} if img is not None else {}
         for r in stream_generate(model, proc, prompt, max_tokens=n, temperature=0.0, **kw):
             first = first or time.time()
             last = r
@@ -162,24 +184,31 @@ else:
     def footprint():
         return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else None
 
-
-def median_or_none(xs):
-    xs = [x for x in xs if x is not None]
-    return statistics.median(xs) if xs else None
+    def finish(runs):
+        pass
 
 
-def energy(r, idle):
-    """CPU + GPU (+ ANE) joules over the request, gross and net of the idle baseline, and the same with DRAM added
-    (macmon's ram_power, which it reports apart). macmon stamps each sample at the end of its 200 ms
-    interval, so a request shorter than that (an image prefill on a fast GPU takes about 140 ms) can hold no sample: then the
-    first sample after it, whose interval covers the request, stands for it."""
-    smp = power.window(r["t0"], r["t1"]) or power.window(r["t1"], r["t1"] + 0.25)[:1]
-    if not smp:
-        return None, None, None, None
-    s = r["t1"] - r["t0"]
-    w, ram = statistics.mean(x[1] for x in smp), statistics.mean(x[6] for x in smp)  # chip; DRAM, which macmon reports apart
-    base_w, idle_ram = idle["w"], idle.get("ram_w") or 0.0
-    return w * s, (w - base_w) * s, (w + ram) * s, (w + ram - base_w - idle_ram) * s
+def ask_all(imgs, n):
+    """The requests back to back, every one built before the first is sent, so their window holds requests alone."""
+    runs = [send(job) for job in [prepare(img, n) for img in imgs]]
+    finish(runs)
+    return runs
+
+
+def ask(img, n):
+    return ask_all([img], n)[0]
+
+
+def batch_energy(runs, idle):
+    """Joules per request over the batch's window (the first request's start to the last one's end) on every
+    basis of tg_bench_std's BASES, gross ("j_<basis>") and net of the idle baseline ("j_<basis>_net"): the
+    window's energy (each macmon sample times the part of the window it covers) divided by the requests."""
+    t0, t1 = runs[0]["t0"], runs[-1]["t1"]
+    e = bs.energy_j(*power.span(t0, t1), t0, t1, idle.get("bases_w"))
+    out = {k: v for k, v in e.items() if not k.startswith("j_")}
+    out["requests"] = len(runs)
+    out["j_per_request"] = {k[2:]: v / len(runs) for k, v in e.items() if k.startswith("j_")}
+    return out
 
 
 try:
@@ -196,9 +225,9 @@ try:
     res["by_size"] = {}
     for sz in SIZES:
         bs.cool(); ask(image(sz, next(seed)), 1)
-        runs = [ask(image(sz, next(seed)), 1) for _ in range(REPS)]
-        for x in runs:
-            x["gross_j"], x["net_j"], x["gross_j_with_dram"], x["net_j_with_dram"] = energy(x, base)
+        runs = ask_all([image(sz, next(seed)) for _ in range(REPS)], 1)
+        en = batch_energy(runs, base)
+        j = en["j_per_request"]
         enc = [x["encode_ms"] for x in runs if x["encode_ms"] is not None]
         res["by_size"][sz] = {
             "runs": runs, "prompt_n": [x["prompt_n"] for x in runs],
@@ -206,14 +235,15 @@ try:
             "sd_ttft_ms": statistics.stdev(x["wall_ms"] for x in runs),
             "image_cost_ms": statistics.median(x["wall_ms"] for x in runs) - res["text_only"]["median_wall_ms"],
             "median_encode_ms": statistics.median(enc) if enc else None,
-            "median_gross_j": median_or_none(x["gross_j"] for x in runs),
-            "median_net_j": median_or_none(x["net_j"] for x in runs),
-            "median_gross_j_with_dram": median_or_none(x["gross_j_with_dram"] for x in runs),
-            "median_net_j_with_dram": median_or_none(x["net_j_with_dram"] for x in runs)}
+            "energy": en,
+            # J per request over the batch (see batch_energy): CPU + GPU + ANE, and with DRAM, gross and net
+            "gross_j": j.get("chip"), "net_j": j.get("chip_net"),
+            "gross_j_with_dram": j.get("with_dram"), "net_j_with_dram": j.get("with_dram_net")}
         b = res["by_size"][sz]
         print(name, sz, "ttft", round(b["median_ttft_ms"], 1), "ms, image cost", round(b["image_cost_ms"], 1),
-              "ms, encode", b["median_encode_ms"], "prompt_n", b["prompt_n"][0], "J", None if b["median_gross_j"] is None else round(b["median_gross_j"], 2),
-              flush=True)
+              "ms, encode", b["median_encode_ms"], "prompt_n", b["prompt_n"][0], "J/request",
+              {k: round(v, 2) for k, v in j.items() if not k.endswith("_net")},
+              f"over {en['s']:.2f} s ({en['covered_s']:.2f} s covered, {en['samples']} samples)", flush=True)
     bs.cool()
     dec = [ask(image(896, next(seed)), 128) for _ in range(3)]
     tps = [x["predicted_n"] / x["predicted_ms"] * 1e3 for x in dec if x.get("predicted_ms")]
@@ -226,6 +256,9 @@ finally:
     res["power"].append(bs.power_source())
     (O / f"{name}.json").write_text(json.dumps(res, indent=1, default=str))
     bs.close_power(power)
+    # macmon's samples, for checking any window again: each the power over the interval before its time
+    (O / f"{name}.power.json").write_text(json.dumps({"interval_s": power.interval_s, "fields": SAMPLE_FIELDS,
+                                                      "samples": list(power.samples)}, default=str))
     try:  # every run in OUT as CSV rows: vision_ttft.csv, vision_energy.csv
         bench_csv.write(O)
     except Exception as e:  # noqa: BLE001  (the run's JSON is saved; bench_csv.py OUT redoes the CSVs)
