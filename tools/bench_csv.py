@@ -272,11 +272,12 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
         lk_text = (f"lookup {lk[0]}" + (f", drafts up to {lk[1]}" if lk[1] else "")) if lk else ""
         suffix = (f", {drafts(k)}" if k else "") + ((" + " if k else ", ") + lk_text if lk else "")
         dec = "speculative" if k or lk else "plain"
+        runner, timings = a.get("timed_by") or ("tg_server", "the server's timings")  # tg_device_bench.py --backend
         for sname, x in (a.get("sets") or {}).items():
-            src = (f"tools/device_bench/tg_device_bench.py {where}: tg_server, the {x['prompts']} {set_name[sname]} "
+            src = (f"tools/device_bench/tg_device_bench.py {where}: {runner}, the {x['prompts']} {set_name[sname]} "
                    f"prompts of tools/device_bench/workloads.json, each through the chat template with thinking off, "
                    f"greedy, {x['tokens'] // max(x['prompts'], 1)} tokens with end of sequence ignored; the set's pooled "
-                   f"tokens ({x['tokens']}) over its pooled decode seconds ({x['decode_s']:.2f} s, the server's timings); "
+                   f"tokens ({x['tokens']}) over its pooled decode seconds ({x['decode_s']:.2f} s, {timings}); "
                    f"{name}" + (f", {x['accepted']} of {x['drafts']} drafts accepted" if x["drafts"] else "") + par)
             rows["throughput"].append({**base(), "phase": "decode", "setting": f"our {set_name[sname]} prompts{suffix}",
                                        "decoding": dec, "sampler": "greedy", "engine": a["engine"], "basis": "",
