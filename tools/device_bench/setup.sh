@@ -14,7 +14,8 @@ command -v python3 >/dev/null || { echo "needs python3 (it comes with the comman
 make -j"$(sysctl -n hw.ncpu)" tg_cli tg_server
 mkdir -p "$WHITTLE_MODELS"
 echo
-echo "Ready. Download the model into $WHITTLE_MODELS:"
+echo "Ready. Whittle 9B is gated: open https://huggingface.co/literal-labs/whittle-9b, accept the licence and"
+echo "log in once with hf auth login. Then download the model into $WHITTLE_MODELS:"
 echo "  hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir $WHITTLE_MODELS"
 echo "then:"
 echo "  python3 tools/device_bench/tg_device_bench.py --model $WHITTLE_MODELS/whittle-9b-WTG2_0.whittlebin --only parity   # check: two minutes, no numbers"

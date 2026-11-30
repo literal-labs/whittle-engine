@@ -1,8 +1,16 @@
 # MLX
 
-Whittle 9B also comes as an MLX folder, `whittle-9b-mlx` (see [Model files](model-files.md)). It runs
-on stock `mlx-lm` with `trust_remote_code`, because its model code ships inside the folder. It also runs
-on MLX Swift and, with the vision tower, on `mlx-vlm`.
+Whittle 9B also comes as an MLX folder, published as its own Hugging Face repository,
+[literal-labs/whittle-9b-mlx](https://huggingface.co/literal-labs/whittle-9b-mlx) (2.64 GB, text only). It
+runs on stock `mlx-lm` with `trust_remote_code`, because its model code ships inside the folder. It also
+runs on MLX Swift and, in a folder that includes the vision tower, on `mlx-vlm`.
+
+Whittle 9B is gated: open its Hugging Face page, accept the licence, then log in once with
+`hf auth login`. Then download the folder:
+
+```sh
+hf download literal-labs/whittle-9b-mlx --local-dir ~/models/whittle/whittle-9b-mlx
+```
 
 The folder's `generation_config.json` holds the model card's temperature, top-p and top-k, but `mlx-lm`
 still samples greedily unless you pass them, and greedy decoding loops in thinking mode. See
@@ -69,7 +77,8 @@ step of 1,024 tokens or more, so keep `mlx-swift-lm`'s default step of 512 for t
 
 ## Images on MLX
 
-An MLX folder made with the vision tower carries it beside the text model: `vision.safetensors`
+The published MLX folder is text only. An MLX folder made with the vision tower carries it beside the
+text model: `vision.safetensors`
 (Qwen3.5-9B's tower in bf16, the same tensors as `whittle-9b-vision.whittlebin`),
 `preprocessor_config.json`, `video_preprocessor_config.json`, and the tower's settings in `config.json`.
 

@@ -46,14 +46,21 @@ cd whittle-engine
 make
 ```
 
-Download the model and its checksums from [Hugging Face](https://huggingface.co/literal-labs/whittle-9b)
-into `~/models/whittle/`, where the tools look by default, and check it. To keep models somewhere else,
-set `WHITTLE_MODELS` (see [Where files go](docs/settings.md#where-files-go)).
+Whittle 9B is gated: open its [Hugging Face page](https://huggingface.co/literal-labs/whittle-9b), accept
+the licence, then log in once with `hf auth login`.
+
+Download the model and its checksums into `~/models/whittle/`, where the tools look by default, and check
+it. To keep models somewhere else, set `WHITTLE_MODELS` (see
+[Where files go](docs/settings.md#where-files-go)).
 
 ```sh
 hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir ~/models/whittle
 cd ~/models/whittle && shasum -a 256 -c --ignore-missing SHA256SUMS && cd -
 ```
+
+`whittle-9b-WTG2_0.whittlebin` (2.47 GB) prefills faster and uses less energy on a Mac. On an iPhone, or
+when memory is tight, `whittle-9b-WTG1_0.whittlebin` (2.08 GB) is smaller and decodes faster. See
+[docs/model-files.md](docs/model-files.md) for every file.
 
 Ask a question on the GPU (`--metal`) using the model's chat template (`--chat`). `--no-think` makes
 the model answer straight away:
@@ -72,8 +79,16 @@ make demo
 ```
 
 `make demo` starts `tg_server` on port 8080 if it is not already running and opens
-http://127.0.0.1:8080. It needs free memory for the model file and about 3 GB more. `pkill -x tg_server`
-stops it.
+http://127.0.0.1:8080. `pkill -x tg_server` stops it.
+
+The server's default context is 96k tokens, which needs several GB of memory beyond the model file: on a
+16 GB Mac it left only about 15% of memory free. If memory is tight, start the server yourself with a
+shorter context instead, then open http://127.0.0.1:8080. Long thinking replies are then cut to fit (see
+[Context length](docs/server.md#context-length)).
+
+```sh
+./tg_server ~/models/whittle/whittle-9b-WTG2_0.whittlebin --ctx 16384
+```
 
 <p align="center"><img src="docs/assets/chat-ui.png" width="800" alt="The chat UI on a Mac: Whittle 9B answers why the sky is blue and sunsets are red, at 74 tokens a second with the first token in under a second, on-device"></p>
 
@@ -121,7 +136,9 @@ are checked against it.
   There is nothing to install.
 - [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp) is a fork of llama.cpp that adds
   Whittle 9B's ternary weight type, for `llama-cli`, `llama-server` and `llama-bench` on CPU and Metal.
-- The model also runs on stock `mlx-lm`, MLX Swift and `mlx-vlm` from an MLX folder. See [docs/mlx.md](docs/mlx.md).
+  Its GGUF is [literal-labs/whittle-9b-gguf](https://huggingface.co/literal-labs/whittle-9b-gguf).
+- The model also runs on stock `mlx-lm` and MLX Swift from its MLX folder,
+  [literal-labs/whittle-9b-mlx](https://huggingface.co/literal-labs/whittle-9b-mlx). See [docs/mlx.md](docs/mlx.md).
 
 The [website docs](https://www.literal-labs.ai/docs/whittle/) compare the three and have a quick start for each.
 

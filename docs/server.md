@@ -8,8 +8,11 @@ The quickest way is `make demo`. It starts `tg_server` on
 `~/models/whittle/whittle-9b-WTG2_0.whittlebin` unless a server is already running, then opens
 http://127.0.0.1:8080 in your browser. `make demo MODEL=path/to/model.whittlebin` uses another file, and
 `WHITTLE_PORT=8081 make demo` another port. If `whittle-9b-vision.whittlebin` sits beside the model, `make demo` turns images on (see
-[Images](images.md)). It checks first that there is free memory for the model file and about 3 GB more
-for a 96k context. `pkill -x tg_server` stops it.
+[Images](images.md)). `pkill -x tg_server` stops it.
+
+`make demo` uses the server's default 96k context, which needs several GB of memory beyond the model file
+(see [Context length](#context-length)). If memory is tight, start the server by hand with a shorter
+`--ctx`.
 
 To start it by hand:
 
@@ -121,8 +124,9 @@ cap), so a reply never ends mid-thought. Most replies finish thinking long befor
 
 The server's context is 96k tokens by default (`--ctx 98304`). That holds the high effort's reply beside
 a 16k prompt, with an 8-bit KV cache of 1.8 GiB. On an 8 GB Mac, start it with `--ctx 65536`, which holds
-the medium effort. If a reply's cap does not fit beside its prompt, the server shortens the cap and says
-so in its log.
+the medium effort. On a 16 GB Mac the 96k default left only about 15% of memory free, so if other apps
+need the memory, `--ctx 16384` is a lighter choice for chat. If a reply's cap does not fit beside its
+prompt, the server shortens the cap and says so in its log.
 
 ### System messages
 
