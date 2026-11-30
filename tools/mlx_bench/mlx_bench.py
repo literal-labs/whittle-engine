@@ -242,10 +242,12 @@ def bench(model, arm, power, full, smoke, b):
         w = power.window(r["t_end"] - 1024 / r["tg_tps"], r["t_end"])
         if w:
             watts = statistics.mean(s[1] for s in w)
+            ram = statistics.mean(s[6] for s in w)  # macmon's DRAM (ram_power + gpu_ram_power), apart from the chip
             b["energy"] = {"tps": r["tg_tps"], "all_w": watts, "idle_w": base["w"], "j_per_tok": watts / r["tg_tps"],
+                           "ram_w": ram, "j_per_tok_with_dram": (watts + ram) / r["tg_tps"],
                            "gpu_mhz": statistics.mean(s[4] for s in w), "busy": base["w"] > dbm.IDLE_MAX_W}
-            log(f"  {arm} energy: {r['tg_tps']:.1f} tok/s at {watts:.2f} W (idle {base['w']:.2f} W): "
-                f"{b['energy']['j_per_tok']:.3f} J/token")
+            log(f"  {arm} energy: {r['tg_tps']:.1f} tok/s at {watts:.2f} W + DRAM {ram:.2f} W (idle {base['w']:.2f} W): "
+                f"{b['energy']['j_per_tok_with_dram']:.3f} J/token with DRAM, {b['energy']['j_per_tok']:.3f} without")
     return b
 
 
@@ -339,7 +341,9 @@ def summary(res):
         wb = res["model"]["bytes"]
         row("peak memory, new chat", lambda b: f"{b['tg128']['peak_bytes'] / 1e9:.2f} GB, "
             f"{(b['tg128']['peak_bytes'] - wb) / 1e9:.2f} beyond the weights")
-        row("energy, 1,024-token decode", lambda b: f"{b['energy']['j_per_tok']:.3f} J/token"
+        row("energy, 1,024-token decode", lambda b: (f"{b['energy']['j_per_tok_with_dram']:.3f} J/token with DRAM, "
+                                                      if "j_per_tok_with_dram" in b["energy"] else "")
+            + f"{b['energy']['j_per_tok']:.3f} CPU + GPU"
             + (" (BUSY: re-run with the Mac idle)" if b["energy"]["busy"] else ""))
         L.append("")
     for what, why in (res.get("stopped") or {}).items():

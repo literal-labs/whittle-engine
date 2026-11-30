@@ -211,7 +211,9 @@ def idle(power):
         w = sorted(x[1] for x in power.window(t, time.time()))
         if not w:
             return {"w": float("nan"), "min": None, "max": None, "samples": 0}
-        base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1}
+        ram = [x[6] for x in power.window(t, time.time())]
+        base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1,
+                "ram_w": statistics.median(ram) if ram else None}  # DRAM idle, for the with-DRAM net figures
         if base["w"] > IDLE_MAX_W:
             base["top"] = top_processes()
             log(f"busy: the most CPU now: {', '.join(base['top'])}")
