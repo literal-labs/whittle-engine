@@ -14,8 +14,9 @@ What it measures (every figure is greedy, no sampling, random token prompts):
 - Energy: macmon's cpu_power + gpu_power + ane_power (IOReport), summed here rather than read from its
   all_power, which newer macmon (0.12) widens to the whole SoC; not DRAM (ram_power, recorded beside it),
   nor the display, the charger or the rest of the board. macmon's version is recorded. The wider bases
-  (DRAM, DCS, the Mac's system power, the adapter's DC input) are recorded beside it; the system and DC-in
-  ones only when the battery was not charging for the whole window (see battery()). The display is kept
+  (DRAM, DCS, the Mac's system power, the power supply's input) are recorded beside it; the system and DC-in
+  ones only when the battery was not charging for the whole window and the window was 3 s or longer (see
+  battery()), and only as supporting data: the charger straight into the Mac, no hub or dock. The display is kept
   awake (caffeinate -dims, for as long as the sampler runs) and its brightness recorded. Measured
   during a sustained 1,024-token decode, as mWh per
   generated token, two ways: total (that power / tok/s) and net (minus an idle baseline). The idle
@@ -252,12 +253,24 @@ def pmset_battery():
     return pct, state in ("charging", "finishing charge")
 
 
+# sys_power and dc_in_power come from the SMC, which lags the load: macmon 0.12.1 reports sys_power one sample after
+# dc_in_power, and at a change of load sys_power sometimes equals CPU + GPU + ANE + DRAM + DCS exactly (a stale
+# SMC reading, it seems). Over a 1,024-token decode (10-40 s) neither matters; over a window shorter than this,
+# both bases are left out as not valid.
+SMC_MIN_S = 3.0
+
+
 def battery(samples):
-    """Whether the system (sys_power) and adapter-input (dc_in_power) bases are valid over samples: power that goes
-    into charging the battery shows in the adapter's input (and may in the system's), so both need the battery
-    not charging for the whole window; the adapter's input also needs the adapter plugged in throughout. From
-    macmon 0.12's per-sample battery fields; with macmon 0.8, from pmset at the window's end. A Mac without a
-    battery is always valid."""
+    """Whether the system (sys_power) and power-supply-input (dc_in_power) bases are valid over samples: power that
+    goes into charging the battery shows in the supply's input (and may in the system's), so both need the battery
+    not charging for the whole window; the supply's input also needs the charger plugged in throughout, straight
+    into the Mac (a USB-C hub or dock between them has given a bogus dc_in_power). From macmon 0.12's per-sample
+    battery fields; with macmon 0.8, from pmset at the window's end. A Mac without a battery is valid unless the
+    window is shorter than SMC_MIN_S (the SMC's lag). Both are supporting data only: the headline bases are
+    CPU + GPU and CPU + GPU + ANE + DRAM."""
+    if samples and samples[-1][0] - samples[0][0] < SMC_MIN_S - 0.25:  # samples every 200 ms
+        return {"battery": None, "system_valid": False, "dc_in_valid": False,
+                "why": f"a window under {SMC_MIN_S:.0f} s (sys_power and dc_in_power lag the load)"}
     b = [x for x in samples if len(x) > S_BATT_PLUGGED and x[S_BATT_CHARGING] is not None]
     if b:
         pct = [x[S_BATT_PCT] for x in b if isinstance(x[S_BATT_PCT], (int, float))]

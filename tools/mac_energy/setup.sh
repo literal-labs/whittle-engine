@@ -136,4 +136,5 @@ done < tools/mac_energy/models.sha256
 
 echo
 echo "fails: $FAILS. macmon: $M; llama-bench: $PL/llama-bench; Python: $VENV/bin/python; models: $WB/models"
+echo "then, on mains with the Mac left alone: tools/mac_energy/run_suite.sh   (--smoke first: a few minutes)"
 [ "$FAILS" = 0 ]

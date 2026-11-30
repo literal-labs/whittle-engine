@@ -14,6 +14,11 @@ An arm is NAME=KIND:BIN:MODEL[:ENV=VAL,...] (ENV sets environment variables for 
   mlx      BIN is a Python with mlx-lm;   MODEL is an MLX folder; tools/mlx_bench/mlx_bench.py's own child process
                                            (a warm-up, then a 1-token random prompt and N greedy tokens, end of
                                            sequence suppressed)
+  swift    BIN is whittle-mlx-bench (tools/mlx_bench/setup.sh --swift); MODEL is an MLX folder that mlx-swift-lm
+                                           loads (Whittle's MLX pack, Ternary Bonsai 2's MLX release): the same job as
+                                           mlx_bench.py --runtime swift (a 64-token warm-up, then a 1-token random
+                                           prompt and N greedy tokens, end of sequence suppressed, prefill in
+                                           512-token steps)
 
 Each arm decodes N tokens (default 1,024) from an empty context, every round; the arms run back to back, the
 order reversed every other round (--rounds, default 2), so neither the first nor the last arm is always the one
@@ -30,16 +35,23 @@ its mean beside it:
   with_dram      + ram_power (DRAM)
   with_dram_dcs  + dcs_power (the memory controller and fabric; macmon 0.12)
   system         sys_power, the Mac's own system power sensor (display included; not wall power)
-  dc_in          dc_in_power, the DC power from the adapter (macmon 0.12; not wall power: no adapter losses)
+  dc_in          dc_in_power, the DC power from the power supply (macmon 0.12; not wall power: no supply losses)
 
-system and dc_in only when the battery was not charging for the whole window (tg_bench_std.battery); net of
-idle beside each. macmon's all_power is never used: 0.8 makes it CPU + GPU + ANE, 0.12 the whole SoC. sys_power and
+The headline bases are cpu_gpu and with_dram; system and dc_in are supporting data only. They count only when the
+battery was not charging for the whole window and the window was 3 s or longer (tg_bench_std.battery); connect
+the charger straight to the Mac, no USB-C hub or dock between them (one Mac's dc_in_power read bogus through a
+hub). Net of idle beside each basis, here and in summary.md. macmon's all_power is never used: 0.8 makes it CPU + GPU + ANE, 0.12 the whole SoC. sys_power and
 dc_in_power come from the SMC, which lags the load by about a second: they need a window of several seconds (a
-1,024-token decode is 10-40 s), so --smoke's 64 tokens check the tool, not those two bases.
+1,024-token decode is 10-40 s), so --smoke's 64 tokens check the tool, not those two bases. On macmon 0.12.1
+sys_power also reads as dc_in_power one sample late, and at a change of load sometimes equals CPU + GPU + ANE +
+DRAM + DCS exactly (a stale SMC reading, it seems): over a short window "system" can be the SoC and DRAM sum.
 
-Refuses to start, and stops before an arm, on battery or in Low Power Mode. caffeinate -dims holds the display
-awake for the run; its brightness is recorded. Writes OUT/decode_energy.json after every arm and OUT/summary.md
-at the end: per arm the median over rounds, and the first arm's energy saved against each other arm.
+An arm whose model doesn't fit the GPU's memory budget (Metal's recommendedMaxWorkingSetSize, less 1.5 GB for the
+cache and buffers) is skipped and named in summary.md. Refuses to start, and stops before an arm, on battery or in
+Low Power Mode. caffeinate -dims holds the display
+awake for the run; its brightness is recorded. Writes OUT/decode_energy.json after every arm, and OUT/summary.md
+(per arm the median over rounds, total and net of idle, and the first arm's energy saved against each other arm)
+and OUT/csv/ (tools/bench_csv.py: tok/s, every basis, and each net of idle in energy_net.csv) at the end.
 """
 
 import argparse
@@ -55,11 +67,12 @@ from pathlib import Path
 TOOLS = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TOOLS / "device_bench"))
+import bench_csv  # noqa: E402  (arm_label, write)
 import tg_bench_std as bs  # noqa: E402  (Power, cool, idle, basis_w, battery, power_source)
 import tg_device_bench as dbm  # noqa: E402  (machine, low_power, engine_rev, sha256)
 
 MLX_BENCH = TOOLS / "mlx_bench" / "mlx_bench.py"
-KINDS = ("whittle", "llama", "mlx")
+KINDS = ("whittle", "llama", "mlx", "swift")
 END_GUARD_S = 0.3  # whittle and llama: the process's exit after its timed decode, left out of the window
 
 
@@ -83,8 +96,29 @@ def command(arm, n):
         return [arm["bin"], arm["model"], "--metal", "--time", f"decode:0:{n}", "--reps", "1", "--ctx", str(n + 16)]
     if arm["kind"] == "llama":
         return [arm["bin"], "-m", arm["model"], "-p", "0", "-n", str(n), "-r", "1", "-ngl", "99", "-fa", "1", "-o", "json"]
+    if arm["kind"] == "swift":  # the real path: whittle-mlx-bench fails on a symlinked folder
+        return [arm["bin"], os.path.realpath(arm["model"]), swift_job_file(arm, n)]
     job = {"model": arm["model"], "kind": "gen", "P": 1, "N": n, "reps": 1}
     return [arm["bin"], str(MLX_BENCH), "--child", json.dumps(job)]
+
+
+def swift_job_file(arm, n):
+    """whittle-mlx-bench's job file, written once per arm: mlx_bench.py's swift job for P=1 (its prompt generator and
+    prefill step), so this arm decodes exactly as mlx_bench.py --runtime swift does."""
+    if "job" not in arm:
+        import tempfile
+
+        import numpy as np
+
+        sys.path.insert(0, str(TOOLS / "mlx_bench"))
+        import mlx_bench
+
+        rng = np.random.default_rng(1)
+        prompts = [rng.integers(1000, 100000, 64).tolist(), rng.integers(1000, 100000, 1).tolist()]
+        fd, arm["job"] = tempfile.mkstemp(prefix="decode_energy_swift_", suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"N": n, "prompts": prompts, "prefill_step": mlx_bench.SWIFT_PREFILL}, f)
+    return arm["job"]
 
 
 def decode(arm, n):
@@ -103,8 +137,8 @@ def decode(arm, n):
             raise RuntimeError(f"llama-bench decoded {r.get('n_gen')} tokens, not {n}")
         return r["avg_ts"], t1 - END_GUARD_S, f"{r.get('build_commit')} (build {r.get('build_number')})"
     r = json.loads(last)[0]
-    if r["tokens"] != n:
-        raise RuntimeError(f"mlx-lm decoded {r['tokens']} tokens, not {n}")
+    if int(r["tokens"]) != n:
+        raise RuntimeError(f"{'MLX Swift' if arm['kind'] == 'swift' else 'mlx-lm'} decoded {r['tokens']} tokens, not {n}")
     return r["tg_tps"], r["t_end"], None
 
 
@@ -114,6 +148,11 @@ def engine_info(arm):
         eng = f"whittle-engine {dbm.engine_rev(os.path.dirname(os.path.abspath(arm['bin'])))}"
     elif arm["kind"] == "llama":
         eng = "llama.cpp llama-bench (build from its first run)"
+    elif arm["kind"] == "swift":
+        sys.path.insert(0, str(TOOLS / "mlx_bench"))
+        import mlx_bench
+
+        eng = f"MLX Swift ({mlx_bench.swift_versions()}), whittle-mlx-bench, prefill in 512-token steps"
     else:
         v = subprocess.run([arm["bin"], "-c", "import mlx.core as mx, mlx_lm; print(mx.__version__, mlx_lm.__version__)"],
                            capture_output=True, text=True).stdout.split()
@@ -121,7 +160,8 @@ def engine_info(arm):
     m = Path(arm["model"])
     files = sorted(m.glob("*.safetensors")) if m.is_dir() else [m]
     log(f"{arm['name']}: sha256 of {len(files)} file(s) ...")
-    return {"engine": eng, "model": {"path": str(m), "bytes": sum(f.stat().st_size for f in files),
+    mid, fmt = bench_csv.arm_label(arm["kind"], arm["model"])
+    return {"engine": eng, "model_id": mid, "format": fmt, "model": {"path": str(m), "bytes": sum(f.stat().st_size for f in files),
                                      "sha256": {f.name: dbm.sha256(f) for f in files}}}
 
 
@@ -175,17 +215,20 @@ def summary(res):
         if ok:
             med[name] = {"tps": statistics.median(r["tps"] for r in ok), "rounds": len(ok)}
             for k in bs.BASES:
-                v = [r[f"j_{k}"] for r in ok if f"j_{k}" in r]
-                if len(v) == len(ok):  # every good round has it: a basis left out of any round is left out
-                    med[name][k] = statistics.median(v)
+                for key, to in ((f"j_{k}", k), (f"j_{k}_net", f"{k}_net")):
+                    v = [r[key] for r in ok if key in r]
+                    if len(v) == len(ok):  # every good round has it: a basis left out of any round is left out
+                        med[name][to] = statistics.median(v)
     m = res["machine"]
     L = [f"# 1,024-token decode energy, {m['device']}", "",
          f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}; macmon "
          f"{m['macmon']}; display brightness {m['display'].get('brightness')}; {res['when']}; {res['n']} tokens, "
          f"{res['rounds_n']} rounds, order reversed every other round", "",
-         "J per generated token, median over rounds of each round's median-power figure. cpu_gpu is what "
-         "powermetrics-based figures measure; system is the Mac's own sensor and dc_in the adapter's DC output, "
-         "neither is wall power; both only with the battery not charging.", "",
+         "J per generated token, median over rounds of each round's median-power figure, total and net of the "
+         "idle draw measured before the arm on the same basis. cpu_gpu is what powermetrics-based figures "
+         "measure; cpu_gpu and with_dram are the headline bases. system is the Mac's own sensor and dc_in the "
+         "power supply's input, neither is wall power; both are supporting data, only with the battery not "
+         "charging and the charger straight into the Mac.", "", "Total:", "",
          "| Arm | tok/s | " + " | ".join(bs.BASES) + " |", "|---|---|" + "---|" * len(bs.BASES)]
     for name in arms:
         x = med.get(name)
@@ -193,6 +236,12 @@ def summary(res):
             L.append(f"| {name} | no good round | " + " | " * (len(bs.BASES) - 1) + " |")
             continue
         L.append(f"| {name} | {x['tps']:.1f} | " + " | ".join(f"{x[k]:.4f}" if k in x else "-" for k in bs.BASES) + " |")
+    L += ["", "Net of idle:", "", "| Arm | tok/s | " + " | ".join(bs.BASES) + " |", "|---|---|" + "---|" * len(bs.BASES)]
+    for name in arms:
+        x = med.get(name)
+        if x:
+            L.append(f"| {name} | {x['tps']:.1f} | "
+                     + " | ".join(f"{x[k + '_net']:.4f}" if k + "_net" in x else "-" for k in bs.BASES) + " |")
     first = arms[0]
     if first in med and len(arms) > 1:
         L += ["", f"Energy {first} saves against each arm (1 - its J/token over theirs):", "",
@@ -207,6 +256,8 @@ def summary(res):
               if r.get("failed")]
     if busy:
         L += ["", "Left out, the Mac busy before the arm: " + ", ".join(busy)]
+    if res.get("skipped"):
+        L += ["", "Not run, too big for this Mac's GPU memory budget:"] + [f"- {n}: {w}" for n, w in res["skipped"].items()]
     if failed:
         L += ["", "Failed:"] + [f"- {f}" for f in failed]
     res["median"] = med
@@ -235,11 +286,23 @@ def main():
     if why and not a.smoke:
         sys.exit(f"{why}: plug in and turn Low Power Mode off")
     m = dbm.machine()
+    budget = dbm.gpu_budget()
+    m["gpu_budget_gb"] = budget / 2**30
+    skipped = {}
+    for x in list(arms):  # a model that doesn't fit the GPU's budget would page: its numbers would measure the SSD
+        ok, need = dbm.fits(Path(x["model"]), budget)
+        if not ok:
+            skipped[x["name"]] = (f"doesn't fit: needs {need / 2**30:.1f} GB, the GPU may use "
+                                  f"{budget / 2**30:.1f} GB")
+            log(f"SKIP {x['name']}: {skipped[x['name']]}")
+            arms.remove(x)
+    if not arms:
+        sys.exit("no arm fits this Mac's GPU memory budget")
     out = Path(a.out or f"decode_energy_{m['device'].replace(' ', '_')}_{time.strftime('%Y-%m-%d')}"
                + ("_smoke" if a.smoke else ""))
     os.makedirs(out, exist_ok=True)
     res = {"machine": m, "when": time.strftime("%Y-%m-%d %H:%M"), "n": a.tokens, "rounds_n": a.rounds, "smoke": a.smoke,
-           "arms": {x["name"]: {**x, **engine_info(x)} for x in arms}, "rounds": {}}
+           "arms": {x["name"]: {**x, **engine_info(x)} for x in arms}, "rounds": {}, "skipped": skipped}
 
     def save():
         (out / "decode_energy.json").write_text(json.dumps(res, indent=1))
@@ -272,12 +335,16 @@ def main():
     except KeyboardInterrupt:
         res.setdefault("stopped", "interrupted")
     finally:
-        power.close()
+        bs.close_power(power)
+        for arm in arms:
+            if arm.get("job"):
+                os.unlink(arm["job"])
     s = summary(res)
     save()
     (out / "summary.md").write_text(s)
     print(s)
-    log(f"wrote {out / 'decode_energy.json'} and summary.md")
+    bench_csv.write(out)
+    log(f"wrote {out / 'decode_energy.json'}, summary.md and {out / 'csv'} (every number as a CSV row)")
     return 1 if res.get("stopped") else 0
 
 

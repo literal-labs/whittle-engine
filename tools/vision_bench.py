@@ -27,12 +27,15 @@ e.g.
       --mmproj mmproj-whittle-9b-bf16.gguf -ngl 99 -fa on -c 8192 -np 1 --no-webui --jinja
 
 Needs numpy and Pillow (and mlx-vlm for the mlx mode), and macmon for energy. Writes OUT/NAME.json (and
-NAME.log, the server's output; img/, the images). --quick: one size, two requests, no cool-down: a check
+NAME.log, the server's output; img/, the images), and OUT/csv/ for every run in OUT (tools/bench_csv.py; --model-id
+names the model column): vision_ttft.csv, and vision_energy.csv with CPU + GPU + ANE and with DRAM, net of idle in
+each row's source. Its energy has no DCS, system or power-supply basis (only those two are recorded). --quick: one size, two requests, no cool-down: a check
 that a runtime answers, not a measurement.
 """
 import argparse
 import base64
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -52,6 +55,8 @@ ap.add_argument("--name", required=True)
 ap.add_argument("--out", default=str(Path.home() / "whittle-bench/results/vision"))
 ap.add_argument("--quick", action="store_true")
 ap.add_argument("--port", type=int, default=8124)
+ap.add_argument("--model-id", default="whittle-ternary-9b",
+                help="the CSVs' model column (bonsai2-ternary-9b for Ternary Bonsai 2, qwen35-9b for Qwen3.5-9B)")
 ap.add_argument("mode", choices=("server", "mlx"))
 ap.add_argument("rest", nargs=argparse.REMAINDER)
 args = ap.parse_args()
@@ -80,8 +85,14 @@ def image(size, seed):
     return p
 
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "device_bench"))
+import bench_csv  # noqa: E402  (write: the CSVs)
+import tg_device_bench as dbm  # noqa: E402  (machine)
+
 power = bs.POWER = bs.Power()
-res = {"name": name, "mode": mode, "cmd": rest, "sizes": SIZES, "reps": REPS, "question": Q, "question_long": Q_LONG}
+res = {"name": name, "mode": mode, "cmd": rest, "sizes": SIZES, "reps": REPS, "question": Q, "question_long": Q_LONG,
+       "model_id": args.model_id, "machine": dbm.machine(), "date": time.strftime("%Y-%m-%d"), "quick": args.quick,
+       "power": [bs.power_source()]}
 seed = iter(range(1, 10000))
 
 if mode == "server":
@@ -212,6 +223,11 @@ try:
 finally:
     if mode == "server":
         srv.terminate(); srv.wait()
+    res["power"].append(bs.power_source())
     (O / f"{name}.json").write_text(json.dumps(res, indent=1, default=str))
     bs.close_power(power)
+    try:  # every run in OUT as CSV rows: vision_ttft.csv, vision_energy.csv
+        bench_csv.write(O)
+    except Exception as e:  # noqa: BLE001  (the run's JSON is saved; bench_csv.py OUT redoes the CSVs)
+        print(f"bench_csv: {type(e).__name__}: {e}", file=sys.stderr)
 print("VISION_DONE", name)

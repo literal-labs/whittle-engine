@@ -306,13 +306,26 @@ GPU clock decodes faster at more joules a token), so it is recorded with each ru
 | 3 | with 16 GB of memory or more: step 2 again with `--full` | about twice step 2 |
 
 Step 1 should say `parity: PASS`; if it says FAIL, send the folder anyway. Step 2 serves chat with MTP off, 1
-and 2 drafts, each with and without prompt lookup; decodes the copy-heavy, everyday and coding-agent prompt sets
-with the same settings; measures one request's energy (a 64-token prompt, 512 generated); runs the standard bench
+and 2 drafts, each with and without prompt lookup; decodes the energy protocol's subset of the copy-heavy, everyday
+and coding-agent prompt sets (4, 8 and 4 prompts) with plain decoding, MTP 1, and MTP 2 with prompt lookup 8
+(`--full-sets` for every prompt, `--all-drafting` for every arm, `--arms` to choose); measures one request's energy (a 64-token prompt, 512 generated); runs the standard bench
 with the 16-bit KV cache and decode at depth with the 8-bit one too, with the WTG1_0 file (dense) as one more arm when
 it is beside the model; and measures energy per token over a 1,024-token decode and over each served reply. Each
 energy mode gets its own result folder (`..._automatic`, `..._high-power`), so run step 2 once in each. Step 3 adds 64k of context, first token at 16k and 32k, and the whole bench with the 8-bit cache.
 On the same Mac, the GGUF on llama.cpp is measured by
 [whittle-llama.cpp](https://github.com/literal-labs/whittle-llama.cpp)'s `scripts/whittle-bench.py` (its README).
+
+**Energy against the references, on a Mac.** `tools/mac_energy/setup.sh` fetches the reference models and
+builds; `tools/mac_energy/run_suite.sh` then runs the energy protocol: (A) a 1,024-token decode from a new chat,
+every engine and model back to back, 2 rounds in alternating order, on every energy basis (models too big for the
+GPU's memory budget are skipped and named); (B) the prompt sets' subset (4 copy-heavy, 8 everyday, 4 coding-agent;
+thinking off, greedy, 256 tokens, prompts included), each model on its fastest backend: Whittle WTG2_0 (plain, MTP
+1, MTP 2 + lookup 8) and WTG1_0 (plain) on `tg_server`, Ternary Bonsai 2 PQ2_0-MTP on PrismML's llama-server
+(plain, mtp3, mtp3 + lookup), Bonsai 2 MLX on MLX Swift, Qwen MLX 4-bit and bf16 on mlx-lm. About 45 minutes
+after step A on a base M5. `--full-sets` and `--all-drafting` give the wider versions. The headline energy bases
+are CPU + GPU and CPU + GPU + ANE + DRAM; the Mac's system power and the power supply's input are supporting
+data, counted only with the battery not charging: connect the charger straight to the Mac, no USB-C hub or dock.
+Every result folder gets `csv/` rows from `tools/bench_csv.py`.
 
 **On an iPhone** (set up once as in [iPhone](#iphone): Xcode, an Apple ID, Developer Mode). Set
 **Auto-Lock** to **Never**, and before the first run let the Mac reach the phone without the cable: with the
@@ -429,9 +442,10 @@ source (`AC Power; 100%; charged; Automatic`) in `device_bench.json`, `summary.m
 On the command line, `sudo pmset -a powermode 0` (or `2`) sets it on a Mac with the three-way setting.
 
 It checks parity against the reference Mac, serves chat requests through `tg_server` with MTP off,
-1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`: 12 copy-heavy prompts, 64
-everyday ones (8 categories) and 22 coding-agent turns; thinking off, greedy, 256 tokens each) with the same three MTP
-settings, measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
+1 and 2 drafts, decodes three prompt sets (`tools/device_bench/workloads.json`; by default the energy protocol's
+subset, 4 copy-heavy prompts, 8 everyday ones (one per category) and 4 coding-agent turns, `--full-sets` for all
+12, 64 and 22; thinking off, greedy, 256 tokens each) with plain decoding, MTP 1, and MTP 2 with prompt lookup 8
+(`--all-drafting`: MTP off, 1 and 2, each with lookup too), measures one request's energy the way other ternary-model reports do on a Mac (a 64-token prompt and
 512 generated tokens, five times; CPU + GPU power, and with DRAM added), and runs the standard bench, with the
 WTG1_0 file (dense, `whittle-9b-WTG1_0.whittlebin`, if it is beside the model, or `--dense`) as one more arm after a
 check that its greedy output equals the model's token for token (`--no-dense` skips it) (`tools/tg_bench_std.py`: tg128, pp512, time to first
