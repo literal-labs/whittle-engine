@@ -160,6 +160,8 @@ The engine and the Whittle 9B model are licensed under the
 [Literal Labs Non-Production Licence (version 1.0)](LICENSE.md): you may use them for research,
 testing, non-commercial development and internal evaluation, but not in production or for commercial
 gain. For any other use, contact [service@literal-labs.ai](mailto:service@literal-labs.ai).
+The latest version of the licence is always at
+[literal-labs.ai/about/non-production-licence.html](https://www.literal-labs.ai/about/non-production-licence.html).
 
 Parts derived from llama.cpp, and the MLX Swift model adapted from mlx-swift-lm, remain under their MIT
 licences; [NOTICE](NOTICE) lists them with the other third-party code.
