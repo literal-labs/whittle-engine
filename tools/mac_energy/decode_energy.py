@@ -28,7 +28,7 @@ out model load and warm-up.
 
 Energy, from macmon (tools/tg_bench_std.py's sampler, at 200 ms; MACMON=<path> for a pinned copy), J per
 generated token = W / tok/s on each basis, from the median over the window of each sample's own sum, and from
-its mean beside it:
+its mean beside it (each sample weighted by the part of the window it covers: tg_bench_std.Power.span):
 
   cpu_gpu        cpu_power + gpu_power                 what powermetrics-based figures measure
   chip           + ane_power
@@ -187,8 +187,8 @@ def one(arm, power, n):
     except (RuntimeError, ValueError, KeyError, IndexError) as e:
         row["failed"] = str(e)[-1500:]
         return row
-    w = power.window(end - n / tps, end)
-    med, mean, bat = bs.basis_w(w, statistics.median), bs.basis_w(w, statistics.mean), bs.battery(w)
+    w, sec = power.span(end - n / tps, end)
+    med, mean, bat = bs.basis_w(w, statistics.median), bs.basis_w(w, weights=sec), bs.battery(w)
     row.update(tps=tps, window_s=n / tps, samples=len(w), build=build, battery_check=bat,
                display=bs.display_state(), w_median=med, w_mean=mean,
                gpu_mhz=statistics.median(x[4] for x in w) if w else None, gpu_temp_c=bs.gpu_temp(w),
