@@ -318,7 +318,14 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                            "decoding": "plain", "sampler": "", "engine": engine, "basis": "",
                                            "value": en[key] * 3.6,
                                            "source": src + f", {wider_text(m, basis, en)}; no idle subtracted, "
-                                                           f"over {en['tps']:.1f} tok/s"})
+                                                           f"over {en['tps']:.1f} tok/s"
+                                                     + (f" (net of idle: {en[key + '_net'] * 3.6:.3f} J)"
+                                                        if en.get(key + "_net") is not None else "")})
+                    if en.get(key + "_net") is not None:  # net of the idle draw measured before the arm, as mlx_rows
+                        rows["energy_net"].append(net_row(base(), "New chat, 1,024-token decode" + suf + sfx, engine,
+                                                          en[key] * 3.6, en[key + "_net"] * 3.6,
+                                                          (en[key] - en[key + "_net"]) * 3.6 * en["tps"],
+                                                          src + f", {wider_text(m, basis, en)} over {en['tps']:.1f} tok/s"))
             if name == "whittle" and not busy:
                 gb = model_gb(res, folder)
                 peak = x.get("peak_bytes") or {}
@@ -409,8 +416,12 @@ def mac_rows(res, by, folder, model_id=MODEL_ID):
                                    "sampler": "greedy", "engine": a["engine"], "basis": "",
                                    "value": a[key], "source": src + f"; {what}, no idle subtracted"
                                    + (f" (net of idle: {a[net]:.3f} J)" if net in a else "")})
-            if net in a:  # the idle W where the run recorded it (CPU + GPU, with DRAM)
+            if net in a:  # the idle W where the run recorded it (CPU + GPU, with DRAM); the wider bases record none,
+                # so theirs is backed out of gross and net over the request's tokens and seconds, as the prompt sets do
                 idle_w = a.get({"j_cpu_gpu": "idle_cpu_gpu_w", "j_dram": "idle_with_dram_w"}.get(key, ""))
+                secs = [r["s"] for r in a.get("reps") or [] if r.get("s")]
+                if idle_w is None and secs and a.get("tokens"):
+                    idle_w = (a[key] - a[net]) * a["tokens"] / statistics.median(secs)
                 rows["energy_net"].append(net_row(base(), setting + sfx, a["engine"], a[key], a[net], idle_w,
                                                   src + f"; {what}"))
     rows["device"].append({"device": dev, "kind": "mac", "chip": m["chip"], "model_id": m.get("model_id"),
