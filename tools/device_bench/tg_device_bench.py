@@ -61,7 +61,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import socket
 import statistics
 import subprocess
@@ -109,7 +108,8 @@ def machine():
             "metal": gpu.get("spdisplays_mtlgpufamilysupport"),
             "mem_gb": int(sh("sysctl", "-n", "hw.memsize")) / 2**30, "os": platform.mac_ver()[0],
             "os_build": sh("sw_vers", "-buildVersion"), "power": bs.power_source(), "low_power": low_power(),
-            "energy_mode": bs.energy_mode(), "macmon": bs.macmon_version()}
+            "energy_mode": bs.energy_mode(), "macmon": bs.macmon_version(),
+            "dram_fields": bs.DRAM_FIELDS, "display": bs.display_state()}
 
 
 def low_power():
@@ -717,6 +717,7 @@ def workloads(arms, out, power, budget):
         t_idle = time.time()
         time.sleep(bs.IDLE_S)
         idle_cg, idle_all = window_w(power, t_idle, time.time()) if power else (None, None)
+        idle_x = idle_extra(power, t_idle, time.time(), idle_all)
         with backend(arm, out) as s:
             s.ask(WORKLOADS["everyday"][0], 16)  # warm-up
             sets = {}
@@ -734,6 +735,7 @@ def workloads(arms, out, power, budget):
                     e.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
                     if idle_cg is not None:
                         e.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
+                    e.update(wider_j(power, t0, t1, n, idle_x))
                 short = [p["prompt"] for p in per if p["n"] != WORKLOAD_TOKENS]
                 if short:
                     sets[wname]["short"] = short
@@ -787,6 +789,23 @@ def window_w(power, t0, t1):
     return statistics.mean(x[5] + x[2] for x in s), statistics.mean(x[1] + x[6] for x in s)
 
 
+def wider_j(power, t0, t1, n, idle):
+    """J per token on the wider bases over [t0, t1] (bs.wider_bases), each total and net of the idle window's:
+    with DRAM and DCS (the memory controller and fabric; macmon 0.12), the Mac's system power (sys_power) and
+    the adapter's DC input (dc_in_power; 0.12). The last two only with the battery not charging for the whole
+    window, else "<basis>_not_valid" says why."""
+    s = power.window(t0, t1) if power else []
+    if not s or not n:
+        return {}
+    return {k.replace("j_with_dram_dcs", "j_dram_dcs"): v for k, v in bs.wider_bases(s, n / (t1 - t0), idle).items()}
+
+
+def idle_extra(power, t0, t1, with_dram):
+    """The idle window's wider-basis watts (see wider_j)."""
+    ex = bs.extra_w(power.window(t0, t1)) if power else {}
+    return {"with_dram_w": with_dram, **ex}
+
+
 def request_energy(arms, out, power, budget):
     """Joules per generated token of one request (REQUEST_PROMPT_TOKENS in, REQUEST_TOKENS out, warm), over the
     whole request, REQUEST_REPS times; CPU + GPU, and with DRAM, each total and net of the arm's idle draw."""
@@ -799,6 +818,7 @@ def request_energy(arms, out, power, budget):
         t_idle = time.time()
         time.sleep(bs.IDLE_S)
         idle_cg, idle_all = window_w(power, t_idle, time.time())
+        idle_x = idle_extra(power, t_idle, time.time(), idle_all)
         with Server(cmd, out, name) as s:
             text, n_prompt = request_prompt(s.url)
             body = dict(model="m", prompt=text, max_tokens=REQUEST_TOKENS, ignore_eos=True, temperature=0.0, top_k=1,
@@ -818,15 +838,17 @@ def request_energy(arms, out, power, budget):
                     r.update(cpu_gpu_w=cg, dram_w=al, j_cpu_gpu=cg * (t1 - t0) / n, j_dram=al * (t1 - t0) / n)
                     if idle_cg is not None:
                         r.update(j_cpu_gpu_net=(cg - idle_cg) * (t1 - t0) / n, j_dram_net=(al - idle_all) * (t1 - t0) / n)
+                    r.update(wider_j(power, t0, t1, n, idle_x))
                 reps.append(r)
                 log(f"request {name}: {r['s']:.2f} s, {r['tps']:.1f} tok/s"
                     + (f", CPU+GPU {cg:.2f} W, {r['j_cpu_gpu']:.3f} J/token" if cg is not None else ""))
         a = res[name] = {"family": fam, "mtp": k, "engine": engine, "idle": base, "busy": busy, "prompt": text,
                          "prompt_tokens": n_prompt, "tokens": REQUEST_TOKENS, "reps": reps,
                          "idle_cpu_gpu_w": idle_cg, "idle_with_dram_w": idle_all}
-        for key in ("tps", "j_cpu_gpu", "j_dram", "j_cpu_gpu_net", "j_dram_net", "cpu_gpu_w", "dram_w"):
+        for key in ("tps", "j_cpu_gpu", "j_dram", "j_cpu_gpu_net", "j_dram_net", "cpu_gpu_w", "dram_w",
+                    "j_dram_dcs", "j_dram_dcs_net", "j_system", "j_system_net", "j_dc_in", "j_dc_in_net"):
             v = [r[key] for r in reps if key in r]
-            if v:
+            if v and len(v) == len(reps):  # a basis invalid in any rep (the battery charging) is left out
                 a[key] = statistics.median(v)
         if k:
             a["accepted"] = f"{sum(r['accepted'] for r in reps)} of {sum(r['drafts'] for r in reps)}"
@@ -924,8 +946,8 @@ def main(families=("whittle",), prog=None):
             if not (bin_dir / b).exists():
                 sys.exit(f"{bin_dir / b} not found: run make tg in {REPO}")
     if only & {"bench", "served", "workloads", "request"}:
-        if not shutil.which("macmon"):
-            sys.exit("macmon not found: brew install macmon")
+        if not bs.have_macmon():
+            sys.exit("macmon not found: brew install macmon, or MACMON=<path to macmon>")
         if not on_mains() and not a.allow_battery:
             sys.exit(f"on battery ({bs.power_source()}): plug in (or --allow-battery)")
         if low_power() is True and not a.allow_low_power:
@@ -1033,8 +1055,8 @@ def main(families=("whittle",), prog=None):
                 x["when"] = run["when"]  # which run made it: bench_csv keeps it only if that run was on mains
             res.setdefault("served", {}).update(arms)
         finally:
-            power.close()
-        save()
+            save()
+            bs.close_power(power)
     for step, fn, pick in (("workloads", workloads, lambda x: True),
                            ("request", request_energy, lambda x: x[4] in (0, 2) and not x[6])):
         if step not in only:
@@ -1047,8 +1069,8 @@ def main(families=("whittle",), prog=None):
                 x["when"] = run["when"]
             res.setdefault(step, {}).update(arms)
         finally:
-            power.close()
-        save()
+            save()
+            bs.close_power(power)
     if "bench" in only:
         b = res.setdefault("bench", {})
         for k in ("arms", "meta", "skipped", "when"):

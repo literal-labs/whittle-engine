@@ -12,8 +12,11 @@ What it measures (every figure is greedy, no sampling, random token prompts):
 - Qualcomm AI Hub: prefill tok/s and the TTFT range, 128 tokens to a full 4096-token context.
 - Long context: decode tok/s at depths 0, 4k, 16k, 32k, 64k (OSL 128 after a depth-D prefill).
 - Energy: macmon's cpu_power + gpu_power + ane_power (IOReport), summed here rather than read from its
-  all_power, which newer macmon (0.12) widens to include DRAM; not DRAM (ram_power + gpu_ram_power,
-  recorded beside it), nor the display, the charger or the rest of the board. macmon's version is recorded
+  all_power, which newer macmon (0.12) widens to the whole SoC; not DRAM (ram_power, recorded beside it),
+  nor the display, the charger or the rest of the board. macmon's version is recorded. The wider bases
+  (DRAM, DCS, the Mac's system power, the adapter's DC input) are recorded beside it; the system and DC-in
+  ones only when the battery was not charging for the whole window (see battery()). The display is kept
+  awake (caffeinate -dims, for as long as the sampler runs) and its brightness recorded. Measured
   during a sustained 1,024-token decode, as mWh per
   generated token, two ways: total (that power / tok/s) and net (minus an idle baseline). The idle
   baseline is taken per arm, right before its run, after the GPU has cooled, as the median over
@@ -33,6 +36,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -147,23 +151,43 @@ def _tps(arm, D, N):
 # ------------------------------------------------------------------ energy
 
 
+# the macmon binary: $MACMON, else the pinned copy tools/mac_energy/setup.sh fetches, else macmon on PATH
+PINNED_MACMON = os.path.join(os.environ.get("WB") or os.path.expanduser("~/whittle-bench"), "bin", "macmon")
+MACMON = (os.environ.get("MACMON") or (PINNED_MACMON if os.access(PINNED_MACMON, os.X_OK) else None)
+          or shutil.which("macmon") or "macmon")
+
+
+def have_macmon():
+    return os.access(MACMON, os.X_OK) or shutil.which(MACMON) is not None
+
+
 def macmon_version():
     """macmon's version ("0.8.2"), or "" without it: what its power fields mean moved between versions."""
     try:
-        out = subprocess.run(["macmon", "--version"], capture_output=True, text=True).stdout.split()
+        out = subprocess.run([MACMON, "--version"], capture_output=True, text=True).stdout.split()
     except OSError:
         return ""
     return out[-1] if out else ""
 
 
 class Power:
-    """macmon pipe sampler (W): each sample (time, CPU + GPU + ANE, gpu_power, GPU temp, GPU MHz, cpu_power, DRAM).
+    """macmon pipe sampler (W): each sample (time, CPU + GPU + ANE, gpu_power, GPU temp, GPU MHz, cpu_power, DRAM,
+    DCS, system, DC in, SoC, display, battery %, battery charging, battery plugged, gpu_ram_power); see S_* below.
     The chip's power is summed from macmon's parts, not read from its all_power: macmon 0.8 makes all_power
-    CPU + GPU + ANE, 0.12 adds DRAM to it. DRAM is ram_power + gpu_ram_power, apart."""
+    CPU + GPU + ANE, 0.12 makes it (and chip_power) the whole SoC. DRAM is ram_power alone: gpu_ram_power is,
+    per macmon 0.12's docs, GPU SRAM (deprecated there, and 0 W on M5 chips), so it is kept apart, not counted
+    as DRAM. sys_power (the Mac's system power sensor) is in macmon 0.8 and 0.12; dcs_power (the memory
+    controller and fabric, which scales with memory traffic), dc_in_power (the DC power coming in from the
+    adapter), chip_power (the whole SoC), display_power and the battery fields are 0.12's, None on 0.8.
+
+    While it runs, caffeinate -dims holds the display, disk and system awake (the display sleeping mid-run
+    would move the system power), and it ends with this process."""
 
     def __init__(self, interval_ms=200):
-        self.p = subprocess.Popen(["macmon", "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([MACMON, "pipe", "-i", str(interval_ms)], stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True)
+        self.caffeinate = (subprocess.Popen(["caffeinate", "-dims", "-w", str(os.getpid())])
+                           if shutil.which("caffeinate") else None)
         self.samples = []
         self.t = threading.Thread(target=self._read, daemon=True)
         self.t.start()
@@ -173,10 +197,12 @@ class Power:
             try:
                 d = json.loads(line)
                 chip = d["cpu_power"] + d["gpu_power"] + d.get("ane_power", 0.0)
-                dram = d.get("ram_power", 0.0) + d.get("gpu_ram_power", 0.0)
                 self.samples.append((time.time(), chip, d["gpu_power"], d["temp"]["gpu_temp_avg"],
-                                     d["gpu_freq_mhz"], d["cpu_power"], dram))
-            except (ValueError, KeyError):
+                                     d["gpu_freq_mhz"], d["cpu_power"], d.get("ram_power", 0.0), d.get("dcs_power"),
+                                     d.get("sys_power"), d.get("dc_in_power"), d.get("chip_power"),
+                                     d.get("display_power"), d.get("battery_percent"), d.get("battery_charging"),
+                                     d.get("battery_plugged"), d.get("gpu_ram_power")))
+            except (ValueError, KeyError, TypeError):
                 pass
 
     def window(self, t0, t1):
@@ -185,6 +211,128 @@ class Power:
 
     def close(self):
         self.p.terminate()
+        if self.caffeinate:
+            self.caffeinate.terminate()
+
+
+DRAM_FIELDS = "ram_power"  # what the DRAM figures sum (recorded with the machine; bench_csv labels by it)
+def close_power(power):
+    """Stop the sampler without letting a failure there lose a run's results: callers save after this."""
+    try:
+        if power:
+            power.close()
+    except Exception as e:  # noqa: BLE001
+        log(f"closing macmon failed ({type(e).__name__}: {e}); going on")
+
+
+S_BATT_PCT, S_BATT_CHARGING, S_BATT_PLUGGED = 12, 13, 14
+EXTRA = (("dcs_w", 7), ("sys_w", 8), ("dc_in_w", 9), ("soc_w", 10), ("display_w", 11), ("gpu_ram_w", 15))
+
+
+def extra_w(samples):
+    """Mean DCS, system, DC-in, SoC, display and GPU SRAM power (W) over samples; None for a field macmon did not
+    report (all but sys_w and gpu_ram_w on macmon 0.8)."""
+    out = {}
+    for k, i in EXTRA:
+        v = [x[i] for x in samples if len(x) > i and isinstance(x[i], (int, float))]
+        out[k] = statistics.mean(v) if v else None
+    return out
+
+
+def pmset_battery():
+    """(percent, charging) from pmset -g batt; (None, None) without a battery. "charged" and "AC attached; not
+    charging" are not charging; "charging" and "finishing charge" are."""
+    out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout.splitlines()
+    line = next((x for x in out if "InternalBattery" in x), "")
+    if not line:
+        return None, None
+    f = [x.strip() for x in line.split("\t")[-1].split(";")]
+    pct = int(f[0].rstrip("%")) if f and f[0].rstrip("%").isdigit() else None
+    state = f[1] if len(f) > 1 else ""
+    return pct, state in ("charging", "finishing charge")
+
+
+def battery(samples):
+    """Whether the system (sys_power) and adapter-input (dc_in_power) bases are valid over samples: power that goes
+    into charging the battery shows in the adapter's input (and may in the system's), so both need the battery
+    not charging for the whole window; the adapter's input also needs the adapter plugged in throughout. From
+    macmon 0.12's per-sample battery fields; with macmon 0.8, from pmset at the window's end. A Mac without a
+    battery is always valid."""
+    b = [x for x in samples if len(x) > S_BATT_PLUGGED and x[S_BATT_CHARGING] is not None]
+    if b:
+        pct = [x[S_BATT_PCT] for x in b if isinstance(x[S_BATT_PCT], (int, float))]
+        charging = any(x[S_BATT_CHARGING] for x in b)
+        plugged = all(x[S_BATT_PLUGGED] for x in b if x[S_BATT_PLUGGED] is not None)
+        src = "macmon, every sample"
+    else:
+        p, c = pmset_battery()
+        if p is None:
+            return {"battery": None, "system_valid": True, "dc_in_valid": True, "why": None}
+        pct, charging, plugged, src = [p], c, power_source().startswith("AC Power"), "pmset, at the window's end"
+    out = {"battery": {"percent_min": min(pct) if pct else None, "percent_max": max(pct) if pct else None,
+                       "charging": charging, "plugged": plugged, "from": src},
+           "system_valid": not charging, "dc_in_valid": not charging and plugged}
+    out["why"] = ("the battery was charging" if charging else None) or (None if plugged else "the adapter was unplugged")
+    return out
+
+
+def display_state():
+    """The built-in display's brightness (0-1, IODisplayParameters through ioreg), or None when not readable."""
+    try:
+        out = subprocess.run(["ioreg", "-r", "-c", "AppleARMBacklight", "-d", "1"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {"brightness": None}
+    i = out.find('"brightness"={')
+    if i < 0:
+        return {"brightness": None}
+    kv = dict(x.split("=") for x in out[i + 14:out.index("}", i)].replace('"', "").split(",") if "=" in x)
+    try:
+        return {"brightness": round(int(kv["value"]) / int(kv["max"]), 3)}
+    except (KeyError, ValueError, ZeroDivisionError):
+        return {"brightness": None}
+
+
+# each basis, per sample (see Power's tuple): None where macmon gave no reading
+BASES = {"cpu_gpu": lambda x: x[5] + x[2],  # cpu_power + gpu_power: what powermetrics-based figures measure
+         "chip": lambda x: x[1],  # + ane_power
+         "with_dram": lambda x: x[1] + x[6],  # + ram_power
+         "with_dram_dcs": lambda x: None if x[7] is None else x[1] + x[6] + x[7],  # + dcs_power (macmon 0.12)
+         "system": lambda x: x[8],  # sys_power: the Mac's system power sensor
+         "dc_in": lambda x: x[9]}  # dc_in_power: the DC power from the adapter (macmon 0.12)
+
+
+def basis_w(samples, stat=statistics.mean):
+    """W on each basis of BASES over samples, stat (mean or median) of each sample's own sum; None for a basis
+    macmon did not report."""
+    out = {}
+    for k, f in BASES.items():
+        v = [y for y in map(f, samples) if isinstance(y, (int, float))]
+        out[k] = stat(v) if v else None
+    return out
+
+
+def wider_bases(samples, rate, idle=None):
+    """J/token (W / rate) over samples on the wider bases: with_dram_dcs, system and dc_in (see BASES), each total
+    and, with the idle window's W in idle, net; system and dc_in only where battery() says they are valid, with
+    "<basis>_not_valid" giving the reason otherwise. idle: {"with_dram_w", "dcs_w", "sys_w", "dc_in_w"}."""
+    bat = battery(samples)
+    out = {"battery_check": bat}
+    if not samples or not rate:
+        return out
+    w, idle = basis_w(samples), idle or {}
+    iw = {"with_dram_dcs": None if idle.get("dcs_w") is None or idle.get("with_dram_w") is None
+          else idle["with_dram_w"] + idle["dcs_w"], "system": idle.get("sys_w"), "dc_in": idle.get("dc_in_w")}
+    for key, ok in (("with_dram_dcs", True), ("system", bat["system_valid"]), ("dc_in", bat["dc_in_valid"])):
+        if w[key] is None:
+            continue
+        if not ok:
+            out[key + "_not_valid"] = bat["why"]
+            continue
+        out["j_" + key] = w[key] / rate
+        if iw[key] is not None:
+            out["j_" + key + "_net"] = (w[key] - iw[key]) / rate
+    return out
 
 
 def top_processes(n=5):
@@ -211,9 +359,12 @@ def idle(power):
         w = sorted(x[1] for x in power.window(t, time.time()))
         if not w:
             return {"w": float("nan"), "min": None, "max": None, "samples": 0}
-        ram = [x[6] for x in power.window(t, time.time())]
+        win = power.window(t, time.time())
+        ram = [x[6] for x in win]
         base = {"w": statistics.median(w), "min": w[0], "max": w[-1], "samples": len(w), "tries": i + 1,
-                "ram_w": statistics.median(ram) if ram else None}  # DRAM idle, for the with-DRAM net figures
+                "ram_w": statistics.median(ram) if ram else None,  # DRAM idle, for the with-DRAM net figures
+                "with_dram_w": statistics.mean(x[1] + x[6] for x in win),
+                **{"idle_" + k: v for k, v in extra_w(win).items()}}
         if base["w"] > IDLE_MAX_W:
             base["top"] = top_processes()
             log(f"busy: the most CPU now: {', '.join(base['top'])}")
@@ -264,11 +415,20 @@ def energy(arm, power, N=1024):
     dec = [x for x in s if x[0] >= t1 - N / rate]
     w = statistics.mean(x[1] for x in dec) if dec else float("nan")
     ram = statistics.mean(x[6] for x in dec) if dec else float("nan")
-    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w, "ram_w": ram,
+    ex = extra_w(dec)
+    # the wider bases, in mWh like the rest of this record; system and DC in only with the battery not charging
+    idle_x = {k[len("idle_"):]: v for k, v in base.items() if k.startswith("idle_")}
+    wider = {}
+    for k, v in wider_bases(dec, rate, {**idle_x, "with_dram_w": base.get("with_dram_w")}).items():
+        if k.startswith("j_"):  # J/token -> mWh/token, as the rest of this record
+            wider["mwh_per_tok_" + k[2:]] = v / 3.6
+        else:
+            wider[k] = v
+    return {"tps": rate, "all_w": w, "idle_w": idle_w, "idle": base, "net_w": w - idle_w, "ram_w": ram, **ex, **wider,
             "mwh_per_tok_with_dram": (w + ram) / rate / 3.6,
             "mwh_per_tok_total": w / rate / 3.6, "mwh_per_tok_net": (w - idle_w) / rate / 3.6,
             "mwh_per_tok": (w - idle_w) / rate / 3.6,  # = net; the key earlier result files use
-            "power_source": power_source(),
+            "power_source": power_source(), "display": display_state(),
             "gpu_w": statistics.mean(x[2] for x in dec) if dec else None,
             "cpu_w": statistics.mean(x[5] for x in dec) if dec else None,
             "gpu_mhz": statistics.mean(x[4] for x in dec) if dec else None,
@@ -295,7 +455,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     res = {"machine": {"chip": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
                        "mem_gb": int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30,
-                       "os": platform.mac_ver()[0], "power": power_source(), "macmon": macmon_version()},
+                       "os": platform.mac_ver()[0], "power": power_source(), "macmon": macmon_version(),
+                       "dram_fields": DRAM_FIELDS, "display": display_state()},
            "arms": arms, "rounds": []}
 
     def save():
@@ -376,8 +537,8 @@ def main():
                     f"{e['mwh_per_tok_net'] * 3.6:.3f} net; GPU {e['gpu_mhz']:.0f} MHz {temp}; "
                     f"{e['power_source']}")
             save()
-    power.close()
     save()
+    close_power(power)
     log(f"wrote {out / 'bench_std.json'}")
 
 
