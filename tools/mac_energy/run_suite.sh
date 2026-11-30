@@ -91,8 +91,10 @@ if want A; then
   for x in bonsai_mlx_2bit=bonsai2-mlx-2bit qwen_mlx_4bit=qwen-mlx-4bit qwen_mlx_bf16=qwen-mlx-bf16; do
     have "$M/${x#*=}/config.json" && A+=(--arm "${x%%=*}=mlx:$PY:$M/${x#*=}")
   done
+  SB="$REPO/mlx_swift/.build/Build/Products/Release/whittle-mlx-bench"  # tools/mlx_bench/setup.sh --swift
+  [ -x "$SB" ] && have "$M/bonsai2-mlx-2bit/config.json" && A+=(--arm "bonsai_mlx_swift=swift:$SB:$M/bonsai2-mlx-2bit")
   if [ ${#A[@]} -gt 0 ]; then
-    step A "1,024-token decode, $(( ${#A[@]} / 2 )) of 8 arms, 2 rounds in alternating order"
+    step A "1,024-token decode, $(( ${#A[@]} / 2 )) of 9 arms, 2 rounds in alternating order"
     run A A_decode "$PY" tools/mac_energy/decode_energy.py --rounds 2 --out "$O/A_decode" $SMOKE "${A[@]}"
   else skip A "no engine and model pair found"; fi
 fi

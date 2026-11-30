@@ -14,6 +14,11 @@ An arm is NAME=KIND:BIN:MODEL[:ENV=VAL,...] (ENV sets environment variables for 
   mlx      BIN is a Python with mlx-lm;   MODEL is an MLX folder; tools/mlx_bench/mlx_bench.py's own child process
                                            (a warm-up, then a 1-token random prompt and N greedy tokens, end of
                                            sequence suppressed)
+  swift    BIN is whittle-mlx-bench (tools/mlx_bench/setup.sh --swift); MODEL is an MLX folder that mlx-swift-lm
+                                           loads (Whittle's MLX pack, Ternary Bonsai 2's MLX release): the same job as
+                                           mlx_bench.py --runtime swift (a 64-token warm-up, then a 1-token random
+                                           prompt and N greedy tokens, end of sequence suppressed, prefill in
+                                           512-token steps)
 
 Each arm decodes N tokens (default 1,024) from an empty context, every round; the arms run back to back, the
 order reversed every other round (--rounds, default 2), so neither the first nor the last arm is always the one
@@ -59,7 +64,7 @@ import tg_bench_std as bs  # noqa: E402  (Power, cool, idle, basis_w, battery, p
 import tg_device_bench as dbm  # noqa: E402  (machine, low_power, engine_rev, sha256)
 
 MLX_BENCH = TOOLS / "mlx_bench" / "mlx_bench.py"
-KINDS = ("whittle", "llama", "mlx")
+KINDS = ("whittle", "llama", "mlx", "swift")
 END_GUARD_S = 0.3  # whittle and llama: the process's exit after its timed decode, left out of the window
 
 
@@ -83,8 +88,29 @@ def command(arm, n):
         return [arm["bin"], arm["model"], "--metal", "--time", f"decode:0:{n}", "--reps", "1", "--ctx", str(n + 16)]
     if arm["kind"] == "llama":
         return [arm["bin"], "-m", arm["model"], "-p", "0", "-n", str(n), "-r", "1", "-ngl", "99", "-fa", "1", "-o", "json"]
+    if arm["kind"] == "swift":
+        return [arm["bin"], arm["model"], swift_job_file(arm, n)]
     job = {"model": arm["model"], "kind": "gen", "P": 1, "N": n, "reps": 1}
     return [arm["bin"], str(MLX_BENCH), "--child", json.dumps(job)]
+
+
+def swift_job_file(arm, n):
+    """whittle-mlx-bench's job file, written once per arm: mlx_bench.py's swift job for P=1 (its prompt generator and
+    prefill step), so this arm decodes exactly as mlx_bench.py --runtime swift does."""
+    if "job" not in arm:
+        import tempfile
+
+        import numpy as np
+
+        sys.path.insert(0, str(TOOLS / "mlx_bench"))
+        import mlx_bench
+
+        rng = np.random.default_rng(1)
+        prompts = [rng.integers(1000, 100000, 64).tolist(), rng.integers(1000, 100000, 1).tolist()]
+        fd, arm["job"] = tempfile.mkstemp(prefix="decode_energy_swift_", suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"N": n, "prompts": prompts, "prefill_step": mlx_bench.SWIFT_PREFILL}, f)
+    return arm["job"]
 
 
 def decode(arm, n):
@@ -103,8 +129,8 @@ def decode(arm, n):
             raise RuntimeError(f"llama-bench decoded {r.get('n_gen')} tokens, not {n}")
         return r["avg_ts"], t1 - END_GUARD_S, f"{r.get('build_commit')} (build {r.get('build_number')})"
     r = json.loads(last)[0]
-    if r["tokens"] != n:
-        raise RuntimeError(f"mlx-lm decoded {r['tokens']} tokens, not {n}")
+    if int(r["tokens"]) != n:
+        raise RuntimeError(f"{'MLX Swift' if arm['kind'] == 'swift' else 'mlx-lm'} decoded {r['tokens']} tokens, not {n}")
     return r["tg_tps"], r["t_end"], None
 
 
@@ -114,6 +140,11 @@ def engine_info(arm):
         eng = f"whittle-engine {dbm.engine_rev(os.path.dirname(os.path.abspath(arm['bin'])))}"
     elif arm["kind"] == "llama":
         eng = "llama.cpp llama-bench (build from its first run)"
+    elif arm["kind"] == "swift":
+        sys.path.insert(0, str(TOOLS / "mlx_bench"))
+        import mlx_bench
+
+        eng = f"MLX Swift ({mlx_bench.swift_versions()}), whittle-mlx-bench, prefill in 512-token steps"
     else:
         v = subprocess.run([arm["bin"], "-c", "import mlx.core as mx, mlx_lm; print(mx.__version__, mlx_lm.__version__)"],
                            capture_output=True, text=True).stdout.split()
@@ -272,7 +303,10 @@ def main():
     except KeyboardInterrupt:
         res.setdefault("stopped", "interrupted")
     finally:
-        power.close()
+        bs.close_power(power)
+        for arm in arms:
+            if arm.get("job"):
+                os.unlink(arm["job"])
     s = summary(res)
     save()
     (out / "summary.md").write_text(s)
