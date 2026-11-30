@@ -601,7 +601,17 @@ def profile(ph, depths=(0, 4096), steps=64, skip=16):
     return out
 
 
-POWER_LEAD_S = 10  # recording before the job: the phone's idle draw (display on) for comparison
+POWER_LEAD_S = 30  # recording before the job: the phone's idle draw (display on) for comparison (--idle-seconds)
+POWER_EDGE_S = 2  # left out at each end of the idle window: xctrace starting, the app launching
+# The idle window ends before the app launches, so it is at the phone's brightness before the app sets
+# --brightness: that moves only the J/token above idle, not the whole-phone figures.
+
+
+def idle_window(smp, launched):
+    """The idle window: from the recording's first sample to the host's time just before the app's launch,
+    POWER_EDGE_S trimmed at each end. Returns (mean %/hr, samples in it, mean brightness %)."""
+    a, b = (smp[0][0] if smp else 0) + POWER_EDGE_S, launched - POWER_EDGE_S
+    return mean_over(smp, a, b), sum(1 for x in smp if a <= x[0] < b), mean_over(smp, a, b, k=3)
 
 
 def power_samples(trace):
@@ -767,6 +777,7 @@ def energy_side(ph, out, wh, tokens, side, args, env):
         return {"missing": f"Instruments did not start recording: {recorder_error(rec)}", "tps": 0.0, "thermal": ["?", "?"]}
     time.sleep(POWER_LEAD_S)
     failed = None
+    launched = time.time()  # the idle window ends before the app launches and loads the model
     try:
         ph.model = DENSE if side == "dense" else "@model"
         o, _, info = ph.run(f"energy_{side}", args, env=env, timed=False)
@@ -791,8 +802,9 @@ def energy_side(ph, out, wh, tokens, side, args, env):
         return {"missing": f"the trace could not be read ({str(ex).splitlines()[0][:200]}): {recorder_error(rec)}",
                 "tps": tokens / sec, "thermal": [info["thermal_start"], info["thermal_end"]]}
     a, b = info["time_end"] - sec, info["time_end"]
-    pct, idle = mean_over(smp, a, b), mean_over(smp, smp[0][0] if smp else 0, info["time_start"])
+    pct, (idle, idle_n, idle_br) = mean_over(smp, a, b), idle_window(smp, launched)
     e = {"seconds": sec, "tps": tokens / sec, "pct_per_hr": pct, "idle_pct_per_hr": idle,
+         "idle_samples": idle_n, "idle_brightness": idle_br, "launched": launched,
          "brightness": mean_over(smp, a, b, k=3), "brightness_set": info.get("brightness_set"),
          "samples": len(smp), "trace": str(trace.relative_to(out)),
          "thermal": [info["thermal_start"], info["thermal_end"]], "battery": [info["battery_start"], info["battery_end"]]}
@@ -1043,6 +1055,7 @@ def workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool):
         return None, "Instruments did not start recording (is the phone listed by xcrun xctrace list devices?)"
     time.sleep(POWER_LEAD_S)
     runs, failed = [], None
+    launched = time.time()  # the idle window ends before the first prompt's app launch
     try:
         ph.model = model
         for k, (i, prompt) in enumerate(piece):
@@ -1078,8 +1091,7 @@ def workload_piece(ph, out, arm, model, wname, piece, drafts, look, cool):
         r["samples"] = sum(1 for s in smp if s[0] < b and s[0] + s[1] > w0)
     if any(r["pct"] is None for r in runs):
         return None, f"the recording stopped early ({len(smp)} samples, some prompts' windows not covered)"
-    t_first = min(r["time_end"] - r["window_s"] for r in runs)
-    return (runs, trace, mean_over(smp, smp[0][0] if smp else 0, t_first - 1)), None
+    return (runs, trace, idle_window(smp, launched)[0]), None
 
 
 def workload_energy_table(we):
@@ -1134,7 +1146,9 @@ def energy_table(en):
                  f"{f(e.get('idle_W'), 2)} | {spread(e, 'J_per_token', 3)} | {spread(e, 'J_per_token_above_idle', 3)} | "
                  f"{f(e.get('brightness'), 0)}% | "
                  f"{' → '.join(e['thermal'])} |")
-    L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone."
+    L += ["", "Whole-phone power as iOS samples it (battery drain rate, ~1 s), display on; not the SoC alone. "
+          "Idle is the same phone in the seconds before each job's app launches (nothing launched, display at the "
+          "phone's own brightness, before the app sets --brightness); only the J/token above idle subtracts it."
           + (f" Mean of {en['repeats']} rounds in one sitting, the order alternating; their range in brackets."
              if en.get("repeats", 1) > 1 else ""), ""]
     if any("*" in l for l in L[4:]):
@@ -1439,6 +1453,9 @@ def main():
                                                        "thermal state; tables mark such results with *)")
     ap.add_argument("--battery-wh", type=float, help="energy: the phone's battery capacity in Wh (its spec, or measured)")
     ap.add_argument("--energy-tokens", type=int, default=1024, help="energy: decode length")
+    ap.add_argument("--idle-seconds", type=float, default=30.0,
+                    help="energy and workload_energy: seconds of the phone's idle draw (display on, nothing launched) "
+                         "recorded before each job, subtracted for the J/token above idle")
     ap.add_argument("--by", help="who ran it, for the CSVs' by column (default: git config user.name)")
     ap.add_argument("--out", help="result directory (default ios_bench_<phone>_<date>; an existing one is added to)")
     a = ap.parse_args()
@@ -1453,7 +1470,8 @@ def main():
     bad = [w for w in a.workload_sets.split(",") if w and w not in db.WORKLOADS]
     if bad:  # before any step runs, not after the earlier ones are done
         ap.error(f"--workload-sets: unknown {','.join(bad)} (known: {','.join(db.WORKLOADS)})")
-    global MAX_WAIT_S, LONG, SETTLE, FULL
+    global MAX_WAIT_S, LONG, SETTLE, FULL, POWER_LEAD_S
+    POWER_LEAD_S = a.idle_seconds
     MAX_WAIT_S = a.max_wait
     LONG = not a.short
     FULL = a.full
