@@ -111,8 +111,7 @@ Each effort is a thinking budget, and sets the reply's length cap when the reque
 | `high` | 79,872 | 81,920 |
 | `max` | no limit | the context |
 
-Medium and high match the thinking budgets of two of the training evaluations' output tiers (long and
-extended), less a 2,048-token reserve for the answer. Low is a quick think of 8,192 tokens, which is more
+Medium and high are 48k- and 80k-token replies less a 2,048-token reserve for the answer. Low is a quick think of 8,192 tokens, which is more
 than most chat turns' whole reply: 90% of them are under 5,860 tokens.
 
 The server closes the thinking 2,048 tokens before the cap (`answer_reserve`, at most a quarter of the

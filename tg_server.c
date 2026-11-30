@@ -773,8 +773,8 @@ static int render_chat(const tg_json *messages, const tg_json *tools, int add_ge
  * answer from "non_thinking" (the card's non-thinking sampler: 0.7, 0.8, 20, 0, 1.5), with the
  * request's top-level fields and "answer" on top. Thinking: reasoning_effort names a budget in
  * "efforts" (thinking_budget sets one directly; 0 is no thinking, -1 no limit). Medium and high are
- * alloy's long (48k) and extended (80k) eval tiers less its 2,048-token answer reserve; low is 8,192, a
- * quick think that covers most chat turns (the chat eval's 90th percentile is 5,860 tokens). "presets"
+ * 48k and 80k replies less a 2,048-token answer reserve; low is 8,192, a quick think that covers most
+ * chat turns (the 90th percentile of chat thinking is 5,860 tokens). "presets"
  * are the UI's opt-in bundles of these fields; the server applies none of them itself. When thinking
  * reaches its budget, or the loop detector sees loop_restarts restarts ("Wait", "Actually", ...) within
  * loop_window tokens or one line loop_line_repeats times, early_stop_text closes it (Qwen's own words
@@ -1922,8 +1922,8 @@ static void handle_generate(int fd, server *sv, const tg_json *req, int chat) {
 }
 
 /* The reply's token cap: max_completion_tokens, else max_tokens (the request's, else the server's
- * --config), else the effort's tier: its thinking budget plus answer_reserve, as alloy's evals size a
- * turn (medium: 47,104 + 2,048 = 49,152). 4096 with thinking off, the context with no thinking limit. */
+ * --config), else the effort's tier: its thinking budget plus answer_reserve
+ * (medium: 47,104 + 2,048 = 49,152). 4096 with thinking off, the context with no thinking limit. */
 static int reply_cap(const server *sv, const tg_json *req, int thinking, int budget) {
     double d;
     if (jhas_num(req, "max_completion_tokens", &d)) return (int)d;

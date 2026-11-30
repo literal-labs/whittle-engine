@@ -27,7 +27,7 @@ M1 to M4 Macs take a different prefill path from the M5, so results from them ar
 | Step | Command | How long |
 |---|---|---|
 | 1. Check | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --only parity` | 2 minutes; battery is fine |
-| 2. Measure | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --lookup 8` | 40 to 55 minutes on an M5 with a fan (longer with the WTG1_0 file beside the model); 1 to 1.5 hours on an M1 to M4 Pro or Max; 5 to 6 hours on a MacBook Air, which waits to cool |
+| 2. Measure | `python3 tools/device_bench/tg_device_bench.py --model ~/whittle-bench/models/whittle-9b-WTG2_0.whittlebin --lookup 8` | 25 to 35 minutes on an M5 with a fan (longer with the WTG1_0 file beside the model); 1 to 1.5 hours on an M1 to M4 Pro or Max; 5 to 6 hours on a MacBook Air, which waits to cool |
 | 3. More (16 GB of memory or more) | step 2 again with `--full` | about twice step 2 |
 
 Step 1 should print `parity: PASS`. It only checks the engine and gives no numbers. It runs with the 8-bit

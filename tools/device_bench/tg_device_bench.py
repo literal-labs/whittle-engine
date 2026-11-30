@@ -3,7 +3,7 @@
 served chat requests and the standard on-device bench. Writes one JSON file and a summary.md.
 
   make tg                                                              # once
-  tools/device_bench/tg_device_bench.py --model whittle-9b-WTG2_0.whittlebin  # 40-55 min on an M5, on mains, Mac left alone
+  tools/device_bench/tg_device_bench.py --model whittle-9b-WTG2_0.whittlebin  # 25-35 min on an M5, on mains, Mac left alone
   tools/device_bench/tg_device_bench.py --model ... --only parity      # two minutes, battery is fine
   tools/device_bench/tg_device_bench.py --model ... --smoke --allow-battery  # ~1 min: the whole bench, briefly (a check of the tool)
   tools/device_bench/tg_device_bench.py --model ... --make-ref         # on the reference Mac
