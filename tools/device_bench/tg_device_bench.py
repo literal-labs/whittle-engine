@@ -27,7 +27,10 @@ What it runs, in order (--only picks a subset):
   through the chat template with thinking off (the server's /v1/render), completed greedily for 256
   tokens with end of sequence ignored (/v1/completions); a set's
   rate is its pooled tokens over its pooled decode seconds (the server's own timings), with the pooled
-  draft acceptance. The sets the speculative-decoding comparisons use.
+  draft acceptance. The sets the speculative-decoding comparisons use. --backend mlx-swift runs them on
+  an MLX folder on MLX Swift instead (mlx_swift/'s whittle-mlx-bench, plain decoding), metered the same way:
+    ~/whittle-bench/venv-mlx/bin/python tools/device_bench/tg_device_bench.py --backend mlx-swift \
+        --model <MLX folder> --model-id <model column> --energy-sets --out <dir>
 - request: the energy of one request as other ternary-model reports measure it on a Mac: a 64-token
   prompt and 512 generated tokens, the model warm, five repetitions; joules per generated token over the
   whole request, from macmon's CPU + GPU power (as powermetrics-based figures measure it) and with
@@ -72,6 +75,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(TOOLS / "mlx_bench"))  # mlx_bench: MLX Swift's binary and versions, for --backend mlx-swift
 import bench_csv  # noqa: E402
 import tg_bench_std as bs  # noqa: E402  (Power, cool, power_source)
 
@@ -159,11 +163,18 @@ def bandwidth_line(gbps, gb, tps):
                "device." if eff > gbps else "."))
 
 
+def model_parts(path):
+    """A model's weight files: the file, or an MLX folder's safetensors in name order."""
+    return sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
+
+
 def sha256(path, bufsize=1 << 24):
+    """A file's sha256; an MLX folder's is its safetensors' (model_parts), hashed as one stream."""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while b := f.read(bufsize):
-            h.update(b)
+    for part in model_parts(Path(path)):
+        with open(part, "rb") as f:
+            while b := f.read(bufsize):
+                h.update(b)
     return h.hexdigest()
 
 
@@ -392,9 +403,9 @@ def gpu_budget():
 
 
 def fits(path, budget, headroom=1.5 * 2**30):
-    """A model fits if its weights plus ~1.5 GB (a 32k f16 KV cache and compute buffers) are under
+    """A model (a file, or an MLX folder's safetensors) fits if its weights plus ~1.5 GB (a 32k f16 KV cache and compute buffers) are under
     the GPU budget; otherwise it would page and its numbers would measure the SSD."""
-    need = Path(path).stat().st_size + headroom
+    need = sum(f.stat().st_size for f in model_parts(Path(path))) + headroom
     return need <= budget, need
 
 
@@ -599,14 +610,106 @@ WORKLOAD_NAME = {"copy_heavy": "copy-heavy", "everyday": "everyday", "agentic": 
 WORKLOAD_TOKENS = 256
 
 
+# A backend runs one arm's prompts: BACKENDS[name](arm, out) is a context manager whose ask(prompt, n) generates one
+# reply (the model's chat template with thinking off, greedy, n tokens with end of sequence ignored) and returns
+# that prompt's counts and its wall-clock window (Unix seconds, as macmon's samples are stamped): prompt_n, n,
+# ms (decode, first token to last, so it times the reply's n - 1 later tokens), drafts, accepted, t0, t1.
+# workloads() meters every backend's sets the same way, from these windows. Each backend names how it times
+# (TIMED_BY), for the CSV rows' source.
+
+
+class TgServerPrompts:
+    """tg_server: the chat template applied by the server (/v1/render, thinking off), then a plain completion of
+    that text: the chat endpoint's answer safeguards (a stray </think>, loop detection) could end a reply early."""
+    TIMED_BY = ("tg_server", "the server's timings")
+
+    def __init__(self, arm, out):
+        self.server = Server(arm[3], out, arm[0])
+
+    def __enter__(self):
+        self.url = self.server.__enter__().url
+        return self
+
+    def __exit__(self, *_):
+        self.server.__exit__()
+
+    def ask(self, prompt, n):
+        t0 = time.time()
+        text = post(self.url, "/v1/render", dict(messages=[{"role": "user", "content": prompt}],
+                                                 chat_template_kwargs={"enable_thinking": False}))["prompt"]
+        t = post(self.url, "/v1/completions",
+                 dict(model="m", prompt=text, max_tokens=n, ignore_eos=True, temperature=0.0, top_k=1, seed=0,
+                      stream=False, **PLAIN))["timings"]
+        # predicted_ms starts at the first token (both servers): it times each reply's n - 1 later ones
+        return {"prompt_n": t.get("prompt_n"), "n": t["predicted_n"], "ms": t["predicted_ms"],
+                "drafts": t.get("draft_n") or 0, "accepted": t.get("draft_n_accepted") or 0, "t0": t0, "t1": time.time()}
+
+
+class MlxSwiftPrompts:
+    """An MLX folder on MLX Swift: mlx_swift/'s whittle-mlx-bench --prompts, the model loaded once (before the
+    warm-up, outside every set's window), fed one prompt at a time. The chat template (thinking off) is the folder's
+    own, applied by its tokenizer (transformers, as mlx_bench.py's MLX Swift runs do); the binary generates as
+    mlx-lm's stream_generate does (greedy, end of sequence suppressed), prefilling in mlx-swift-lm's 512-token
+    steps, and stamps each prompt's start, first token and end. Models mlx-swift-lm registers run as they are
+    (Ternary Bonsai 2's MLX release: its prism_hadamard_qwen35), Whittle's folder with its WhittleQwen35."""
+    TIMED_BY = ("MLX Swift (whittle-mlx-bench --prompts)", "whittle-mlx-bench's timings")
+
+    def __init__(self, arm, out):
+        self.model, self.logpath = arm[2], out / f"mlx_swift_{arm[0]}.log"
+
+    def __enter__(self):
+        import mlx_bench
+        from transformers import AutoTokenizer
+
+        self.tok = AutoTokenizer.from_pretrained(str(self.model))
+        self.logf = open(self.logpath, "w")
+        self.p = subprocess.Popen([str(mlx_bench.SWIFT_BIN), str(self.model), "--prompts", "-",
+                                   str(mlx_bench.SWIFT_PREFILL)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.logf, text=True)
+        return self
+
+    def __exit__(self, *_):
+        self.p.stdin.close()
+        self.p.wait()
+        self.logf.close()
+
+    def ask(self, prompt, n):
+        text = self.tok.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True,
+                                            enable_thinking=False, tokenize=False)
+        ids = self.tok.encode(text, add_special_tokens=False)
+        self.p.stdin.write(json.dumps({"ids": ids, "n": n}) + "\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError(f"whittle-mlx-bench exited; see {self.logpath}")
+        r = json.loads(line)
+        return {"prompt_n": int(r["prompt_tokens"]), "n": int(r["tokens"]), "ms": r["decode_s"] * 1e3, "drafts": 0,
+                "accepted": 0, "prefill_s": r["ttft_s"], "t0": r["t_start"], "t1": r["t_end"]}
+
+
+BACKENDS = {"tg_server": TgServerPrompts, "mlx-swift": MlxSwiftPrompts}
+BACKEND = "tg_server"  # --backend
+
+
+def mlx_swift_arms(ctx):
+    """The MLX folder on MLX Swift, plain decoding (the arms' tuple, as served_arms())."""
+    import mlx_bench
+
+    return [("mlx_swift", "mlx_swift", ctx["model"], None, 0,
+             f"MLX Swift ({mlx_bench.swift_versions()}), whittle-mlx-bench, prefill in {mlx_bench.SWIFT_PREFILL}-token "
+             f"steps", None)]
+
+
 def workloads(arms, out, power, budget):
-    """Each arm on every prompt of each set: chat template, thinking off, greedy, WORKLOAD_TOKENS with end of
-    sequence ignored. A set's rate is its pooled tokens over its pooled decode seconds (the server's timings).
-    A set's energy is macmon's CPU + GPU power (and with DRAM) over the whole set, from its first request to
-    its last reply, prompts' prefill included, divided by the tokens generated: J per generated token on real
-    prompts, each total and net of the idle draw measured before the arm."""
+    """Each arm on every prompt of each set, through the --backend: chat template, thinking off, greedy,
+    WORKLOAD_TOKENS with end of sequence ignored. A set's rate is its pooled tokens over its pooled decode seconds
+    (the backend's timings). A set's energy is macmon's CPU + GPU power (and with DRAM) over the whole set, from
+    its first prompt's start to its last reply's end, prompts' prefill included, divided by the tokens generated:
+    J per generated token on real prompts, each total and net of the idle draw measured before the arm."""
     res = {}
-    for name, fam, path, cmd, k, engine, look in arms:
+    backend = BACKENDS[BACKEND]
+    for arm in arms:
+        name, fam, path, cmd, k, engine, look = arm
         skip, base, busy = ready("workloads", name, path, power, budget)
         if skip:
             res[name] = {"family": fam, "skipped": skip}
@@ -614,30 +717,15 @@ def workloads(arms, out, power, budget):
         t_idle = time.time()
         time.sleep(bs.IDLE_S)
         idle_cg, idle_all = window_w(power, t_idle, time.time()) if power else (None, None)
-        with Server(cmd, out, name) as s:
-            def ask(prompt, n):
-                # the chat template applied by the server (thinking off), then a plain completion of that text: the
-                # chat endpoint's answer safeguards (a stray </think>, loop detection) could end a reply early
-                text = post(s.url, "/v1/render", dict(messages=[{"role": "user", "content": prompt}],
-                                                      chat_template_kwargs={"enable_thinking": False}))["prompt"]
-                return post(s.url, "/v1/completions",
-                            dict(model="m", prompt=text, max_tokens=n, ignore_eos=True, temperature=0.0, top_k=1, seed=0,
-                                 stream=False, **PLAIN))
-            ask(WORKLOADS["everyday"][0], 16)  # warm-up
+        with backend(arm, out) as s:
+            s.ask(WORKLOADS["everyday"][0], 16)  # warm-up
             sets = {}
             for wname, prompts in WORKLOADS.items():
-                per = []
-                t0 = time.time()
-                for i, prompt in enumerate(prompts):
-                    t = ask(prompt, WORKLOAD_TOKENS)["timings"]
-                    per.append({"prompt": i, "prompt_n": t.get("prompt_n"), "n": t["predicted_n"],
-                                "ms": t["predicted_ms"], "drafts": t.get("draft_n") or 0,
-                                "accepted": t.get("draft_n_accepted") or 0})
-                # predicted_ms starts at the first token (both servers): it times each reply's n - 1 later ones
+                per = [{"prompt": i, **s.ask(prompt, WORKLOAD_TOKENS)} for i, prompt in enumerate(prompts)]
                 n, ms = sum(p["n"] for p in per), sum(p["ms"] for p in per)
                 timed = n - sum(1 for p in per if p["n"] > 0)
                 d, acc = sum(p["drafts"] for p in per), sum(p["accepted"] for p in per)
-                t1 = time.time()
+                t0, t1 = per[0]["t0"], per[-1]["t1"]
                 sets[wname] = {"prompts": len(per), "tokens": n, "decode_s": ms / 1e3, "tps": timed / (ms / 1e3),
                                "drafts": d, "accepted": acc, "per_prompt": per, "wall_s": t1 - t0}
                 cg, al = window_w(power, t0, t1) if power else (None, None)
@@ -655,7 +743,7 @@ def workloads(arms, out, power, budget):
                     + (f"; {len(short)} replies under {WORKLOAD_TOKENS} tokens" if short else ""))
         res[name] = {"family": fam, "mtp": k, "lookup": list(look) if look else None, "engine": engine,
                      "idle": base, "busy": busy, "sets": sets, "idle_cpu_gpu_w": idle_cg, "idle_with_dram_w": idle_all,
-                     "set_sizes": {k2: len(v) for k2, v in WORKLOADS.items()}}
+                     "set_sizes": {k2: len(v) for k2, v in WORKLOADS.items()}, "timed_by": list(backend.TIMED_BY)}
     return res
 
 
@@ -760,7 +848,7 @@ def main(families=("whittle",), prog=None):
     families = set(families)
     ap = argparse.ArgumentParser(prog=prog, description=__doc__.split("\n\n")[0])
     if "whittle" in families:
-        ap.add_argument("--model", required=True, help="the .whittlebin")
+        ap.add_argument("--model", required=True, help="the .whittlebin (with --backend mlx-swift, an MLX folder)")
         ap.add_argument("--make-ref", action="store_true", help="write this Mac's parity as the reference")
     ap.add_argument("--bin-dir", default=str(REPO), help="where tg_cli and tg_server are (default: repo root)")
     ap.add_argument("--out", help="result directory (default: device_bench_<Mac>_<date>, with --smoke ..._smoke; an existing one is added to)")
@@ -789,6 +877,13 @@ def main(families=("whittle",), prog=None):
                     help="workloads: the energy subset, 8 coding prompts (4 copy-heavy, 4 coding-agent) and 8 everyday "
                          "ones (one per category): drafting's gains differ by kind of text, so coding and everyday are "
                          "balanced and reported apart, and pooled as coding; quote everyday chat first")
+    ap.add_argument("--backend", choices=tuple(BACKENDS), default="tg_server",
+                    help="workloads: what runs the prompt sets. tg_server (default) serves --model; mlx-swift runs an MLX "
+                         "folder (--model) on MLX Swift, plain decoding: mlx_swift/'s whittle-mlx-bench, built by "
+                         "tools/mlx_bench/setup.sh --swift, and this script run with that venv's python (the folder's "
+                         "tokenizer applies its chat template); workloads only")
+    ap.add_argument("--model-id", default=bench_csv.MODEL_ID,
+                    help=f"the CSVs' model column (default {bench_csv.MODEL_ID}; bonsai2-ternary-9b for Ternary Bonsai 2)")
     ap.add_argument("--smoke", action="store_true", help="plumbing check: one short request per arm, tg128/pp512 "
                                                          "only, no cool-down waits (minutes)")
     a = ap.parse_args()
@@ -807,7 +902,24 @@ def main(families=("whittle",), prog=None):
     only = set(filter(None, a.only.split(",")))
     bin_dir = Path(a.bin_dir).resolve()
     model = Path(a.model).resolve() if "whittle" in families else None
-    if model:
+    global BACKEND
+    BACKEND = a.backend
+    if BACKEND != "tg_server":  # another runtime: the prompt sets only (parity, served, request and bench are tg_server's)
+        import mlx_bench
+        if a.only == steps:
+            only = {"workloads"}
+        if only != {"workloads"}:
+            sys.exit(f"--backend {BACKEND} runs the workloads step only (--only workloads)")
+        if not (model and model.is_dir()):
+            sys.exit(f"--backend {BACKEND}: --model is an MLX folder")
+        if not mlx_bench.SWIFT_BIN.exists():
+            sys.exit(f"{mlx_bench.SWIFT_BIN} not found: run tools/mlx_bench/setup.sh --swift (needs Xcode)")
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            sys.exit("--backend mlx-swift applies the folder's chat template with transformers: run this with the "
+                     "venv's python from tools/mlx_bench/setup.sh")
+    elif model:
         for b in ("tg_cli", "tg_server"):
             if not (bin_dir / b).exists():
                 sys.exit(f"{bin_dir / b} not found: run make tg in {REPO}")
@@ -855,7 +967,7 @@ def main(families=("whittle",), prog=None):
            "power": m["power"], "smoke": a.smoke, "low_power": m["low_power"] is True}
     res.setdefault("runs", []).append(run)
     dense = None
-    if model and not a.no_dense:
+    if model and not a.no_dense and BACKEND == "tg_server":
         if a.dense:
             dense = Path(a.dense).expanduser().resolve()
             if not dense.exists():
@@ -866,11 +978,13 @@ def main(families=("whittle",), prog=None):
     if dense:
         log(f"WTG1_0 file (dense): {dense.name} (parity against the model, and its own bench arm)")
         res["files"]["whittle_dense"] = {"file": dense.name, "gb": dense.stat().st_size / 1e9, "sha256": sha256(dense)}
+    res["model_id"] = a.model_id
     if model:
         log("hashing the model ...")
         res["engine"] = engine_rev(bin_dir)
-        res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": model.stat().st_size}
-        res["files"]["whittle"] = {"file": model.name, "gb": model.stat().st_size / 1e9}
+        size = sum(f.stat().st_size for f in model_parts(model))
+        res["model"] = {"file": model.name, "sha256": sha256(model), "bytes": size}
+        res["files"]["whittle"] = {"file": model.name, "gb": size / 1e9}
     ctx = {"engine": res["engine"], "model": model, "bin_dir": bin_dir, "full": a.full, "families": families,
            "lookup": (a.lookup, a.lookup_draft), "dense": dense}
 
@@ -909,7 +1023,7 @@ def main(families=("whittle",), prog=None):
             log(f"WTG1_0 file (dense) against the model: {res['dense_parity']['result']} ({json.dumps(same)}; logits "
                 f"{res['dense_parity']['logits']})")
         save()
-    if model:
+    if model and BACKEND == "tg_server":
         res["mtp_default"] = mtp_default(bin_dir, model)
     if "served" in only:
         power = bs.POWER = bs.Power()
@@ -927,7 +1041,8 @@ def main(families=("whittle",), prog=None):
             continue
         power = bs.POWER = bs.Power()
         try:
-            arms = fn([x for x in served_arms(ctx) if pick(x)], out, power, budget)
+            arms = fn([x for x in (served_arms(ctx) if BACKEND == "tg_server" else mlx_swift_arms(ctx)) if pick(x)],
+                      out, power, budget)
             for x in arms.values():
                 x["when"] = run["when"]
             res.setdefault(step, {}).update(arms)
@@ -989,7 +1104,7 @@ def main(families=("whittle",), prog=None):
                  "fan; about 3 hours on a MacBook Air, which cools slowly before each measurement).\n")
     (out / "summary.md").write_text(text)
     print(text)
-    bench_csv.write(out, a.by)
+    bench_csv.write(out, a.by, model_id=a.model_id)
     log(f"wrote {path}, {out / 'summary.md'} and {out / 'csv'} (every number as a CSV row, the Mac's spec in "
         f"device.csv); send the whole {out} directory back")
 
@@ -1012,11 +1127,13 @@ def mtp_default(bin_dir, model):
 def summary(res):
     """The launch comparison as markdown: served short requests (the headline), then the bench."""
     m = res["machine"]
-    title = "Whittle ternary 9B"
+    title = ("Whittle ternary 9B" if res.get("model_id", bench_csv.MODEL_ID) == bench_csv.MODEL_ID
+             else f"{res['model_id']} ({res['model']['file']})")
     L = [f"# {title} on the {m['device']}", "",
          f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB (GPU may use {m['gpu_budget_gb']:.1f} GB), "
          f"macOS {m['os']}; {m['power']}. Engine {res['engine']}, "
-         f"{res['date']}. Whittle's MTP default on this GPU: {res.get('mtp_default')} draft(s).", ""]
+         f"{res['date']}." + (f" Whittle's MTP default on this GPU: {res['mtp_default']} draft(s)."
+                              if res.get("mtp_default") is not None else ""), ""]
     if res.get("runs"):
         L += ["Runs: " + "; ".join(f"{r['script']} {r['when']} ({r['power']})" for r in res["runs"]) + ".", ""]
     v = res.get("parity_verdict")

@@ -12,6 +12,13 @@
 //     prints the argmax at every position of one forward over ids (the parity check)
 //   whittle-mlx-bench <pack dir> --greedy <ids.json> <N>
 //     prints a greedy reply of up to N tokens to the prompt ids, through its end of sequence
+//   whittle-mlx-bench <pack dir> --prompts <prompts.jsonl | -> [prefill step]
+//     the model loaded once, then each line in turn, {"ids": [...], "n": tokens}, read as it arrives (- is
+//     stdin, so a caller can send one prompt at a time): its prompt ids already through the chat template,
+//     generated as a job's prompts are (greedy, end of sequence suppressed, prefill in 512-token steps,
+//     mlx-swift-lm's default), one JSON line out per prompt, flushed: prompt and generated tokens, prefill
+//     (to the first token) and decode (first to last token) seconds, and wall-clock start, first-token and
+//     end times in Unix seconds, to line up with a power log
 
 import Foundation
 import MLX
@@ -76,6 +83,7 @@ func run(
     Memory.clearCache()
     Memory.peakMemory = 0
     let t0 = now()
+    let wall0 = Date().timeIntervalSince1970  // t0 in Unix seconds: the uptime clock's times as wall-clock ones
     let cache = try model.newCache(parameters: nil)
     var p = MLXArray(prompt)
 
@@ -124,14 +132,15 @@ func run(
     return [
         "ttft_s": ttft, "pp_tps": Double(prompt.count) / ttft,
         "tg_tps": Double(n + 1) / (tEnd - tFirst), "tokens": Double(n + 1),
-        "t_end": Date().timeIntervalSince1970,
+        "prompt_tokens": Double(prompt.count), "decode_s": tEnd - tFirst,
+        "t_start": wall0, "t_first": wall0 + (tFirst - t0), "t_end": wall0 + (tEnd - t0),
         "mlx_peak_gb": Double(Memory.peakMemory) / 1e9,
     ]
 }
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    FileHandle.standardError.write("usage: whittle-mlx-bench <pack dir> <job.json> | --argmax <ids.json>\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: whittle-mlx-bench <pack dir> <job.json> | --argmax <ids.json> | --greedy <ids.json> <N> | --prompts <prompts.jsonl | -> [prefill step]\n".data(using: .utf8)!)
     exit(2)
 }
 let dir = URL(fileURLWithPath: args[1])
@@ -155,6 +164,23 @@ try await Memory.withWiredLimit(limit) {
             logits = model(MLXArray([t])[.newAxis], cache: cache)
         }
         print(String(data: try JSONSerialization.data(withJSONObject: ["tokens": out]), encoding: .utf8)!)
+        return
+    }
+    if args[2] == "--prompts" {
+        struct Prompt: Decodable {
+            var ids: [Int32]
+            var n: Int
+        }
+        let step = args.count > 4 ? Int(args[4]) ?? 512 : 512
+        let eos = MLXArray(eosIds(dir))
+        let input = args.count > 3 && args[3] != "-" ? FileHandle(forReadingAtPath: args[3]) : FileHandle.standardInput
+        guard let input else { fatalError("cannot read \(args[3])") }
+        for try await line in input.bytes.lines where !line.isEmpty {
+            let p = try JSONDecoder().decode(Prompt.self, from: Data(line.utf8))
+            let r = try run(model, prompt: p.ids, N: p.n, eos: eos, prefillStep: step)
+            print(String(data: try JSONSerialization.data(withJSONObject: r), encoding: .utf8)!)
+            fflush(stdout)
+        }
         return
     }
     if args[2] == "--argmax" {
