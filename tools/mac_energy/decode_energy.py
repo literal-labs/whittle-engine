@@ -20,9 +20,10 @@ An arm is NAME=KIND:BIN:MODEL[:ENV=VAL,...] (ENV sets environment variables for 
                                            prompt and N greedy tokens, end of sequence suppressed, prefill in
                                            512-token steps)
 
-Each arm decodes N tokens (default 1,024) from an empty context, every round; the arms run back to back, the
-order reversed every other round (--rounds, default 2), so neither the first nor the last arm is always the one
-on a warmer Mac. Before each arm: the GPU below 50 C, then an idle window (tg_bench_std.idle: the arm is
+Each arm decodes N tokens (default 1,024) from an empty context, or after a D-token random prompt with --depth D
+(a comma list runs every depth in turn, each arm at each depth its own row), every round; the arms run back to
+back, the order reversed every other round (--rounds, default 2), so neither the first nor the last arm is always
+the one on a warmer Mac. The prefill of a --depth prompt is outside the energy window. Before each arm: the GPU below 50 C, then an idle window (tg_bench_std.idle: the arm is
 flagged BUSY when something else draws power). The decode's window is its last N / tok/s seconds, which leaves
 out model load and warm-up.
 
@@ -91,21 +92,23 @@ def parse_arm(s):
     return a
 
 
-def command(arm, n):
+def command(arm, n, d=0):
     if arm["kind"] == "whittle":
-        return [arm["bin"], arm["model"], "--metal", "--time", f"decode:0:{n}", "--reps", "1", "--ctx", str(n + 16)]
+        return [arm["bin"], arm["model"], "--metal", "--time", f"decode:{d}:{n}", "--reps", "1", "--ctx", str(d + n + 16)]
     if arm["kind"] == "llama":
-        return [arm["bin"], "-m", arm["model"], "-p", "0", "-n", str(n), "-r", "1", "-ngl", "99", "-fa", "1", "-o", "json"]
+        return [arm["bin"], "-m", arm["model"], "-p", "0", "-n", str(n), "-d", str(d), "-r", "1", "-ngl", "99", "-fa", "1",
+                "-o", "json"]
     if arm["kind"] == "swift":  # the real path: whittle-mlx-bench fails on a symlinked folder
-        return [arm["bin"], os.path.realpath(arm["model"]), swift_job_file(arm, n)]
-    job = {"model": arm["model"], "kind": "gen", "P": 1, "N": n, "reps": 1}
+        return [arm["bin"], os.path.realpath(arm["model"]), swift_job_file(arm, n, d)]
+    job = {"model": arm["model"], "kind": "gen", "P": max(d, 1), "N": n, "reps": 1}
     return [arm["bin"], str(MLX_BENCH), "--child", json.dumps(job)]
 
 
-def swift_job_file(arm, n):
-    """whittle-mlx-bench's job file, written once per arm: mlx_bench.py's swift job for P=1 (its prompt generator and
-    prefill step), so this arm decodes exactly as mlx_bench.py --runtime swift does."""
-    if "job" not in arm:
+def swift_job_file(arm, n, d=0):
+    """whittle-mlx-bench's job file, written once per arm and depth: mlx_bench.py's swift job for P=max(d, 1) (its
+    prompt generator and prefill step), so this arm decodes exactly as mlx_bench.py --runtime swift does."""
+    jobs = arm.setdefault("jobs", {})
+    if d not in jobs:
         import tempfile
 
         import numpy as np
@@ -114,17 +117,17 @@ def swift_job_file(arm, n):
         import mlx_bench
 
         rng = np.random.default_rng(1)
-        prompts = [rng.integers(1000, 100000, 64).tolist(), rng.integers(1000, 100000, 1).tolist()]
-        fd, arm["job"] = tempfile.mkstemp(prefix="decode_energy_swift_", suffix=".json")
+        prompts = [rng.integers(1000, 100000, 64).tolist(), rng.integers(1000, 100000, max(d, 1)).tolist()]
+        fd, jobs[d] = tempfile.mkstemp(prefix="decode_energy_swift_", suffix=".json")
         with os.fdopen(fd, "w") as f:
             json.dump({"N": n, "prompts": prompts, "prefill_step": mlx_bench.SWIFT_PREFILL}, f)
-    return arm["job"]
+    return jobs[d]
 
 
-def decode(arm, n):
+def decode(arm, n, d=0):
     """Run the arm's decode once: (tok/s, the decode's end time, the engine's build) or raises RuntimeError."""
     env = dict(os.environ, **arm["extra"])
-    p = subprocess.run(command(arm, n), capture_output=True, text=True, env=env)
+    p = subprocess.run(command(arm, n, d), capture_output=True, text=True, env=env)
     t1 = time.time()
     if p.returncode:
         raise RuntimeError(f"exit {p.returncode}: {(p.stderr or p.stdout)[-1500:]}")
@@ -175,7 +178,7 @@ def mains_check():
     return None
 
 
-def one(arm, power, n):
+def one(arm, power, n, d=0):
     """One arm's measurement: cool, idle window, the decode, and each basis over its window."""
     bs.cool()
     base = bs.idle(power)  # IDLE_S seconds, ending now
@@ -183,7 +186,7 @@ def one(arm, power, n):
     iw = bs.basis_w(power.window(t - bs.IDLE_S, t), statistics.median)
     row = {"idle": base, "busy": base["w"] > bs.IDLE_MAX_W, "idle_w": iw}
     try:
-        tps, end, build = decode(arm, n)
+        tps, end, build = decode(arm, n, d)
     except (RuntimeError, ValueError, KeyError, IndexError) as e:
         row["failed"] = str(e)[-1500:]
         return row
@@ -220,7 +223,9 @@ def summary(res):
                     if len(v) == len(ok):  # every good round has it: a basis left out of any round is left out
                         med[name][to] = statistics.median(v)
     m = res["machine"]
-    L = [f"# 1,024-token decode energy, {m['device']}", "",
+    dep = [d for d in res.get("depths", [0]) if d]
+    L = [f"# {res['n']:,}-token decode energy" + (f" at depth {', '.join(f'{d:,}' for d in dep)}" if dep else "")
+         + f", {m['device']}", "",
          f"{m['chip']}, {m['gpu_cores']}-core GPU, {m['mem_gb']:.0f} GB, macOS {m['os']}; {m['power']}; macmon "
          f"{m['macmon']}; display brightness {m['display'].get('brightness')}; {res['when']}; {res['n']} tokens, "
          f"{res['rounds_n']} rounds, order reversed every other round", "",
@@ -242,11 +247,16 @@ def summary(res):
         if x:
             L.append(f"| {name} | {x['tps']:.1f} | "
                      + " | ".join(f"{x[k + '_net']:.4f}" if k + "_net" in x else "-" for k in bs.BASES) + " |")
-    first = arms[0]
-    if first in med and len(arms) > 1:
+    lead = {}  # each depth's first arm: the one the others are compared with at that depth
+    for name in arms:
+        lead.setdefault(res["arms"][name].get("depth", 0), name)
+    for first in lead.values():
+        others = [n for n in arms if n != first and res["arms"][n].get("depth", 0) == res["arms"][first].get("depth", 0)]
+        if first not in med or not others:
+            continue
         L += ["", f"Energy {first} saves against each arm (1 - its J/token over theirs):", "",
               "| Against | " + " | ".join(bs.BASES) + " |", "|---|" + "---|" * len(bs.BASES)]
-        for name in arms[1:]:
+        for name in others:
             if name in med:
                 L.append(f"| {name} | " + " | ".join(
                     f"{1 - med[first][k] / med[name][k]:.0%}" if k in med[first] and k in med[name] else "-"
@@ -270,6 +280,8 @@ def main():
     ap.add_argument("--arm", action="append", required=True, help="NAME=KIND:BIN:MODEL[:ENV=VAL,...]")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--tokens", type=int, default=1024)
+    ap.add_argument("--depth", default="0", help="context before the decode, in tokens; a comma list runs each "
+                    "(e.g. 4096,16384,32768,65536); each arm at each depth is its own row, named NAME_d<depth>")
     ap.add_argument("--out", help="results folder (default results/decode_energy_<Mac>_<date>)")
     ap.add_argument("--smoke", action="store_true", help="64 tokens, one round, short idle: a check of the tool")
     a = ap.parse_args()
@@ -301,8 +313,17 @@ def main():
     out = Path(a.out or f"results/decode_energy_{m['device'].replace(' ', '_')}_{time.strftime('%Y-%m-%d')}"
                + ("_smoke" if a.smoke else ""))
     os.makedirs(out, exist_ok=True)
+    depths = [int(d) for d in a.depth.split(",")]
+    info = {x["name"]: engine_info(x) for x in arms}
+    groups = [[x if depths == [0] else {**x, "name": f"{x['name']}_d{d}", "base": x["name"], "jobs": x.setdefault("jobs", {})}
+               for x in arms] for d in depths]  # one group of arms per depth; a depth's arms share the base's job files
+    for d, g in zip(depths, groups):
+        for x in g:
+            x["depth"] = d
+    flat = [x for g in groups for x in g]
     res = {"machine": m, "when": time.strftime("%Y-%m-%d %H:%M"), "n": a.tokens, "rounds_n": a.rounds, "smoke": a.smoke,
-           "arms": {x["name"]: {**x, **engine_info(x)} for x in arms}, "rounds": {}, "skipped": skipped}
+           "depths": depths, "arms": {x["name"]: {**x, **info[x.get("base", x["name"])]} for x in flat}, "rounds": {},
+           "skipped": skipped}
 
     def save():
         (out / "decode_energy.json").write_text(json.dumps(res, indent=1))
@@ -311,14 +332,14 @@ def main():
     time.sleep(2)
     try:
         for r in range(a.rounds):
-            for arm in arms if r % 2 == 0 else arms[::-1]:
+            for arm in [x for g in groups for x in (g if r % 2 == 0 else g[::-1])]:
                 why = mains_check()
                 if why and not a.smoke:
                     res["stopped"] = f"before {arm['name']} round {r}: {why}"
                     log(f"STOP {res['stopped']}")
                     raise KeyboardInterrupt
                 log(f"round {r} {arm['name']} ...")
-                x = one(arm, power, a.tokens)
+                x = one(arm, power, a.tokens, arm["depth"])
                 x.update(round=r, order="forward" if r % 2 == 0 else "reversed", when=time.strftime("%H:%M:%S"),
                          power=bs.power_source())
                 if x.get("build"):  # llama-bench reports its build
@@ -337,8 +358,8 @@ def main():
     finally:
         bs.close_power(power)
         for arm in arms:
-            if arm.get("job"):
-                os.unlink(arm["job"])
+            for f in arm.get("jobs", {}).values():
+                os.unlink(f)
     s = summary(res)
     save()
     (out / "summary.md").write_text(s)

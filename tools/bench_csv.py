@@ -825,11 +825,14 @@ def decode_energy_rows(res, by, folder):
         used = True
         path = arm["model"]["path"] if isinstance(arm["model"], dict) else arm["model"]
         mid, fmt = (arm.get("model_id"), arm.get("format")) if arm.get("format") else arm_label(arm["kind"], path)
-        setting = f"New chat, {res['n']:,}-token decode, every engine back to back, {fmt}"
+        d = int(arm.get("depth") or 0)
+        ctx = "New chat" if not d else f"{DEPTH_NAME.get(str(d), f'{d:,}')} context"
+        setting = f"{ctx}, {res['n']:,}-token decode, every engine back to back, {fmt}"
         tps = statistics.median(x["tps"] for x in ok)
         b = {"device": dev, "model": mid or arm["name"], "at": at, "by": by}
-        src = (f"tools/mac_energy/decode_energy.py on the {dev} ({spec}), on mains: {res['n']:,} tokens from an empty "
-               f"context, {res['rounds_n']} rounds with the arms back to back in alternating order, GPU below 50 C and "
+        src = (f"tools/mac_energy/decode_energy.py on the {dev} ({spec}), on mains: {res['n']:,} tokens "
+               + (f"after a {d:,}-token random prompt (its prefill outside the window)" if d else "from an empty context")
+               + f", {res['rounds_n']} rounds with the arms back to back in alternating order, GPU below 50 C and "
                f"an idle window before each; the median of {len(ok)} round(s); arm {name}, {Path(path).name}")
         rows["throughput"].append({**b, "phase": "decode", "setting": setting, "decoding": "plain", "sampler": "",
                                    "engine": arm["engine"], "basis": "", "value": tps, "source": src})
