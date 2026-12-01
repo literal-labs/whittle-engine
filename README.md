@@ -149,6 +149,12 @@ energy results across Macs and iPhones, and the
 [whitepaper](https://www.literal-labs.ai/benchmarks/whittle-9b-whitepaper.html) covers the model
 and its evaluation in detail. To measure your own device, see [docs/benchmarks.md](docs/benchmarks.md).
 
+## Acknowledgements
+
+Our friends at [Geometric.so](https://www.geometric.so/) did early kernel design work that helped lay
+the groundwork for how fast Whittle 9B runs. The engine also builds on llama.cpp and MLX (see
+[Licence](#licence)).
+
 ## Contributing
 
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build,
