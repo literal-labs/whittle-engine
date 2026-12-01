@@ -154,6 +154,10 @@ and its evaluation in detail. To measure your own device, see [docs/benchmarks.m
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build,
 run the tests and send a change.
 
+## Work with us
+
+We're hiring at every level: research scientists and research engineers; frontend, backend, full stack and embedded engineers; and DevOps and cloud infrastructure engineers. [See careers](https://www.literal-labs.ai/careers/?ref=github).
+
 ## Licence
 
 The engine and the Whittle 9B model are licensed under the
