@@ -158,22 +158,28 @@ def device_info(dev):
 
 
 
+LLAMA_CLI_LIBS = ["llama-cli-impl", "llama-server-impl", "server-context", "llama-ui", "mtmd", "vendor-hash"]
 LLAMA_LIBS = ["llama-bench-impl", "llama-common", "llama-common-base", "llama", "ggml", "ggml-base", "ggml-cpu",
               "ggml-metal", "cpp-httplib"]
 
 
 def llama_settings(d):
     """xcodebuild settings that link whittle-llama.cpp's llama-bench (an iOS build in d, made by
-    ios/iphone_setup.sh --with-llama-cpp) into the app, so WHITTLE_TOOL=llama-bench runs a GGUF on the same phone."""
+    ios/iphone_setup.sh --with-llama-cpp) into the app, so WHITTLE_TOOL=llama-bench runs a GGUF on the same phone.
+    When the tree also has llama-cli's libraries (cmake --build <tree>/build-ios-metal --target llama-cli-impl, in a
+    tree configured with -DCMAKE_MACOSX_BUNDLE=OFF), llama-cli is linked too: WHITTLE_TOOL=llama-cli then runs one
+    single-turn generation per launch, with the tree's speculative-decoding modes."""
     d = Path(d).resolve()
-    dirs = sorted({str(p.parent) for n in LLAMA_LIBS for p in d.rglob(f"lib{n}.a")})
+    cli = all(any(d.rglob(f"lib{n}.a")) for n in LLAMA_CLI_LIBS)  # llama-cli too, when the tree built it
+    names = (LLAMA_CLI_LIBS if cli else []) + LLAMA_LIBS
+    dirs = sorted({str(p.parent) for n in names for p in d.rglob(f"lib{n}.a")})
     missing = [n for n in LLAMA_LIBS if not any(d.rglob(f"lib{n}.a"))]
     if missing:
         sys.exit(f"--llama-ios {d}: no lib{missing[0]}.a (ios/iphone_setup.sh --with-llama-cpp builds it)")
-    libs = " ".join(f"-l{n}" for n in LLAMA_LIBS)
+    libs = " ".join(f"-l{n}" for n in names)
     # These replace project.yml's settings, so they repeat them: the image decoders the vision code links
     # (build/deps/ios, -ljpeg -lpng16 -lz) as well as the engine.
-    return ["GCC_PREPROCESSOR_DEFINITIONS=WHITTLE_LLAMA_BENCH=1",
+    return ["GCC_PREPROCESSOR_DEFINITIONS=WHITTLE_LLAMA_BENCH=1" + (" WHITTLE_LLAMA_CLI=1" if cli else ""),
             "LIBRARY_SEARCH_PATHS=" + " ".join([str(REPO / "build/ios"), str(REPO / "build/deps/ios/lib"), *dirs]),
             f"OTHER_LDFLAGS=-lwhittle_engine -ljpeg -lpng16 -lz -lm {libs} -lc++ -framework Accelerate -framework Metal "
             "-framework Foundation"]
@@ -363,7 +369,7 @@ class Phone:
         self.n += 1
         job = f"{self.n:03d}_{name}"
         a = self.out / "jobs" / f"{job}.args"
-        llama = (env or {}).get("WHITTLE_TOOL") == "llama-bench"  # llama-bench takes its own -m
+        llama = (env or {}).get("WHITTLE_TOOL", "").startswith("llama-")  # llama-bench and llama-cli take their own -m
         a.write_bytes(b"\0".join(s.encode() for s in ([] if llama else [self.model, "--metal"]) + list(args)))
         push(self.dev, a, f"Documents/jobs/{job}.args")
         for attempt in (1, 2):
