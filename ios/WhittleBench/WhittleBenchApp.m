@@ -43,6 +43,11 @@ extern int tg_cli_main(int argc, char **argv);
  * GGUF, on llama.cpp, on the same phone. WHITTLE_TOOL=llama-bench runs it instead of tg_cli. */
 extern int llama_bench(int argc, char **argv) __asm__("__Z11llama_benchiPPc"); /* C++: int llama_bench(int, char **) */
 #endif
+#ifdef WHITTLE_LLAMA_CLI
+/* llama.cpp's llama-cli as a library (tools/cli, llama-cli-impl): one single-turn generation per launch, with
+ * the fork's speculative modes (WHITTLE_TOOL=llama-cli). */
+extern int llama_cli(int argc, char **argv) __asm__("__Z9llama_cliiPPc"); /* C++: int llama_cli(int, char **) */
+#endif
 
 static const char *thermal_name(void) {
     static const char *names[] = {"nominal", "fair", "serious", "critical"};
@@ -137,10 +142,14 @@ static void quit(int rc) {
     if (!raw) { fprintf(stderr, "[whittle] DONE cli %s rc 2 (no args file)\n", job); quit(2); }
     const char *tool = getenv("WHITTLE_TOOL"); /* tg_cli (default) or llama-bench */
     const bool llama = tool && !strcmp(tool, "llama-bench");
+    const bool lcli = tool && !strcmp(tool, "llama-cli");
+#ifndef WHITTLE_LLAMA_CLI
+    if (lcli) { fprintf(stderr, "[whittle] DONE cli %s rc 3 (built without llama-cli)\n", job); quit(3); }
+#endif
 #ifndef WHITTLE_LLAMA_BENCH
     if (llama) { fprintf(stderr, "[whittle] DONE cli %s rc 3 (built without llama-bench)\n", job); quit(3); }
 #endif
-    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:llama ? @"llama-bench" : @"tg_cli"];
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:lcli ? @"llama-cli" : llama ? @"llama-bench" : @"tg_cli"];
     const char *p = raw.bytes, *end = p + raw.length;
     while (p < end) {
         size_t n = strnlen(p, (size_t)(end - p));
@@ -156,7 +165,7 @@ static void quit(int rc) {
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     NSProcessInfo *pi = NSProcessInfo.processInfo;
-    NSString *tool_name = llama ? @"llama-bench" : @"tg_cli";
+    NSString *tool_name = lcli ? @"llama-cli" : llama ? @"llama-bench" : @"tg_cli";
     NSMutableDictionary *info = [@{
         @"job": @(job), @"tool": tool_name, @"nonce": @(getenv("WHITTLE_NONCE") ?: "-"), @"gpu": dev.name ?: @"", @"apple10": @([dev supportsFamily:MTLGPUFamilyApple10]),
         @"apple9": @([dev supportsFamily:MTLGPUFamilyApple9]),
@@ -188,10 +197,14 @@ static void quit(int rc) {
     freopen([base stringByAppendingString:@".out"].UTF8String, "w", stdout);
     freopen([base stringByAppendingString:@".err"].UTF8String, "w", stderr);
     const double t0 = now_s();
+    int rc;
+#ifdef WHITTLE_LLAMA_CLI
+    if (lcli) rc = llama_cli(argc, argv); else
+#endif
 #ifdef WHITTLE_LLAMA_BENCH
-    const int rc = llama ? llama_bench(argc, argv) : tg_cli_main(argc, argv);
+    rc = llama ? llama_bench(argc, argv) : tg_cli_main(argc, argv);
 #else
-    const int rc = tg_cli_main(argc, argv);
+    rc = tg_cli_main(argc, argv);
 #endif
     fflush(stdout);
     fflush(stderr);
