@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "whittle_engine_metal.h"
+#include "whittle_metal4.h"
 
 #define WM_M_MAX 8 /* batched-prefill chunk: tokens per fused GEMM pass */
 
@@ -3071,9 +3072,9 @@ void *whittle_metal_create(const void *map_base, size_t map_size,
          * the same integers, so the same logits. */
         if (!(getenv("WHITTLE_TG_MM") && atoi(getenv("WHITTLE_TG_MM")) == 0)) {
             if (@available(macOS 26.0, iOS 26.0, *)) {
-                if ([ctx->device supportsFamily:MTLGPUFamilyApple10]) @autoreleasepool {
+                if ([ctx->device supportsFamily:WHITTLE_GPU_FAMILY_APPLE10]) @autoreleasepool {
                     MTLCompileOptions *o = [MTLCompileOptions new];
-                    o.languageVersion = MTLLanguageVersion4_0;
+                    o.languageVersion = WHITTLE_MSL_VERSION_4_0;
                     o.mathMode = MTLMathModeSafe;
                     NSError *me = nil;
                     id<MTLLibrary> ml = [ctx->device newLibraryWithSource:kWhittleTgMmMSL options:o error:&me];
