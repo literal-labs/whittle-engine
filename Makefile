@@ -23,7 +23,7 @@ all: tg
 whittle_tg_fa_src.h: whittle_tg_fa.metal tools/tg_embed.py
 	python3 tools/tg_embed.py whittle_tg_fa_src whittle_tg_fa.metal > $@
 
-whittle_engine_metal.o: whittle_engine_metal.m whittle_engine_metal.h whittle_tg_fa_src.h
+whittle_engine_metal.o: whittle_engine_metal.m whittle_engine_metal.h whittle_metal4.h whittle_tg_fa_src.h
 	$(CC) -O2 -Wall -Wextra -Werror -fPIC -fobjc-arc -c -o $@ whittle_engine_metal.m
 
 # whittle_bpe.c is a separate TU: it touches no weights and whittle_engine.c is long
@@ -43,7 +43,7 @@ ios: build/ios/libwhittle_engine.a build/deps/ios/lib/libjpeg.a
 build/deps/ios/lib/libjpeg.a: tools/build_image_libs.sh
 	tools/build_image_libs.sh
 
-build/ios/libwhittle_engine.a: whittle_engine.c whittle_engine.h whittle_engine_metal.m whittle_engine_metal.h whittle_tg_fa_src.h
+build/ios/libwhittle_engine.a: whittle_engine.c whittle_engine.h whittle_engine_metal.m whittle_engine_metal.h whittle_metal4.h whittle_tg_fa_src.h
 	mkdir -p build/ios
 	$(CC) $(IOS_CFLAGS) -std=c11 -c -o build/ios/whittle_engine.o whittle_engine.c
 	$(CC) $(IOS_CFLAGS) -fobjc-arc -c -o build/ios/whittle_engine_metal.o whittle_engine_metal.m
@@ -55,7 +55,7 @@ MAC_CFLAGS := -O2 -Wall -Wextra -Werror -fPIC -target $(MAC_TARGET)
 
 mac: build/mac/libwhittle_engine.a
 
-build/mac/libwhittle_engine.a: whittle_engine.c whittle_engine.h whittle_engine_metal.m whittle_engine_metal.h whittle_tg_fa_src.h
+build/mac/libwhittle_engine.a: whittle_engine.c whittle_engine.h whittle_engine_metal.m whittle_engine_metal.h whittle_metal4.h whittle_tg_fa_src.h
 	mkdir -p build/mac
 	$(CC) $(MAC_CFLAGS) -std=c11 -c -o build/mac/whittle_engine.o whittle_engine.c
 	$(CC) $(MAC_CFLAGS) -fobjc-arc -c -o build/mac/whittle_engine_metal.o whittle_engine_metal.m
@@ -89,7 +89,7 @@ VISION_LD := -L$(JPEG_DIR)/lib -ljpeg -lpng16 -lz -framework Accelerate -framewo
 $(JPEG_DIR)/lib/libjpeg.a: tools/build_image_libs.sh
 	tools/build_image_libs.sh
 
-whittle_vision.o: whittle_vision.m whittle_vision.h whittle_image.h
+whittle_vision.o: whittle_vision.m whittle_vision.h whittle_image.h whittle_metal4.h
 	$(CC) -O2 -Wall -Wextra -Werror -fPIC -fobjc-arc -c -o $@ whittle_vision.m
 
 whittle_image.o: whittle_image.m whittle_image.h $(JPEG_DIR)/lib/libjpeg.a

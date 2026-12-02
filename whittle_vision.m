@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "whittle_vision.h"
+#include "whittle_metal4.h"
 
 #define VB_MAGIC "WHITLBIN"
 
@@ -1060,9 +1061,9 @@ static WVMetal *wv_metal_make(whittle_vision *v, char *err, size_t errn) {
     }
     /* the bf16 mode's kernels, where the GPU has matrix units (Apple10: M5, A19) */
     if (@available(macOS 26.0, iOS 26.0, *)) {
-        if ([m->dev supportsFamily:MTLGPUFamilyApple10]) {
+        if ([m->dev supportsFamily:WHITTLE_GPU_FAMILY_APPLE10]) {
             MTLCompileOptions *o4 = [MTLCompileOptions new];
-            o4.languageVersion = MTLLanguageVersion4_0;
+            o4.languageVersion = WHITTLE_MSL_VERSION_4_0;
             o4.mathMode = MTLMathModeSafe;
             NSError *me = nil;
             id<MTLLibrary> ml = [m->dev newLibraryWithSource:@(kVisionMmMSL) options:o4 error:&me];
