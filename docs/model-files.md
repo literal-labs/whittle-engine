@@ -20,10 +20,10 @@ Then download the files you want with the Hugging Face CLI. For example, the eng
 tower and the checksums:
 
 ```sh
-hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin whittle-9b-vision.whittlebin SHA256SUMS --local-dir ~/models/whittle
+hf download literal-labs/whittle-9b config.json whittle-9b-WTG2_0.whittlebin whittle-9b-vision.whittlebin SHA256SUMS --local-dir ~/models/whittle
 ```
 
-The engine needs one of the two model files. The rest are optional.
+The engine needs one of the two model files. The rest are optional. `config.json` is a small file that lists the model files; fetching it is how Hugging Face counts a download.
 
 | File | Size | For | sha256 |
 |---|---|---|---|

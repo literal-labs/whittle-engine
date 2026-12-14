@@ -54,7 +54,7 @@ it. To keep models somewhere else, set `WHITTLE_MODELS` (see
 [Where files go](docs/settings.md#where-files-go)).
 
 ```sh
-hf download literal-labs/whittle-9b whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir ~/models/whittle
+hf download literal-labs/whittle-9b config.json whittle-9b-WTG2_0.whittlebin SHA256SUMS --local-dir ~/models/whittle
 cd ~/models/whittle && shasum -a 256 -c --ignore-missing SHA256SUMS && cd -
 ```
 
